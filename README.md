@@ -40,7 +40,7 @@ Run a non-destructive live `GET /models` probe across active keys:
 python -m minusgateway probe
 ```
 
-Start the gateway HTTP server:
+Start the gateway HTTP server (which also serves the built-in browser Web UI at `http://127.0.0.1:8000/`):
 
 ```bash
 python -m minusgateway serve
@@ -99,8 +99,9 @@ llm = ChatOpenAI(
 print(llm.invoke("Hello!").content)
 ```
 
-## API Endpoints
+## API & Web Endpoints
 
+- `GET /` (ClickUp-styled browser Web UI console with Provider Grid, Catalog Explorer, Slot Inspector, Live Playground, and SSE Event Log)
 - `GET /livez` (unauthenticated process liveness)
 - `GET /readyz` (readiness check against active accounts and SQLite)
 - `GET /health` (provider counts, degraded diagnostics, uptime, request totals)

@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>minusgateway | Unified Multi-Key LLM Gateway</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='2' y='2' width='24' height='24' rx='7' fill='%23292d34'/%3E%3Cpath d='M8.5 19L14 8.5L19.5 19H8.5Z' stroke='%2312d0fa' stroke-width='2.2' fill='none'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&family=Sometype+Mono:wght@500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/ui/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to gateway workspace</a>
+
+    <header class="top-nav" id="top-nav">
+      <div class="nav-inner">
+        <a class="brand-lockup" href="#overview" aria-label="minusgateway Home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
+              <defs>
+                <linearGradient id="cu-prism" x1="0%" y1="100%" x2="100%" y2="0%">
+                  <stop offset="0%" stop-color="#fa12e3" />
+                  <stop offset="50%" stop-color="#7612fa" />
+                  <stop offset="100%" stop-color="#12d0fa" />
+                </linearGradient>
+              </defs>
+              <rect x="2" y="2" width="24" height="24" rx="7" stroke="url(#cu-prism)" stroke-width="2.5" />
+              <path d="M8.5 17.5L14 8.5L19.5 17.5H8.5Z" stroke="url(#cu-prism)" stroke-width="2.1" stroke-linejoin="round" />
+            </svg>
+          </span>
+          <span class="brand-name">minusgateway</span>
+          <span class="badge-accent" id="version-badge">GATEWAY</span>
+        </a>
+
+        <nav class="nav-links" aria-label="Primary sections">
+          <a class="nav-link" href="#overview">Overview</a>
+          <a class="nav-link" href="#providers">Providers</a>
+          <a class="nav-link" href="#catalog">Catalog &amp; Quotas</a>
+          <a class="nav-link" href="#playground">Playground</a>
+          <a class="nav-link" href="#events">Events</a>
+        </nav>
+
+        <div class="nav-actions">
+          <span class="badge-pill status-pill" id="nav-status-pill" role="status" aria-live="polite">
+            <span class="status-glyph" aria-hidden="true">[o]</span>
+            <span id="nav-status-label">Offline / Lock</span>
+          </span>
+          <button type="button" class="btn btn-secondary btn-compact" id="nav-auth-toggle" aria-expanded="false" aria-controls="auth-drawer">
+            Connect Key
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content">
+      <section class="hero-band" id="overview">
+        <div class="container">
+          <div class="hero-copy">
+            <span class="badge-accent">OPENAI-COMPATIBLE MULTI-KEY CONTROL PLANE</span>
+            <h1 class="hero-title">One endpoint. Every live model.</h1>
+            <p class="hero-subtitle">
+              Unified OpenAI API routing, single-writer SQLite GCRA quotas, circuit-breaker key failover,
+              and live SSE observability across Gemini, NVIDIA NIM, Cloudflare Workers AI, and OpenCode.
+            </p>
+            <div class="hero-cta-row">
+              <a class="btn btn-primary" href="#catalog">Explore Model Catalog</a>
+              <a class="btn btn-gradient" href="#playground">Launch Live Playground</a>
+            </div>
+          </div>
+
+          <section class="auth-panel card-feature" id="auth-drawer" aria-labelledby="auth-heading">
+            <div class="auth-header-row">
+              <div>
+                <span class="badge-accent">SESSION CREDENTIAL</span>
+                <h2 class="heading-sm" id="auth-heading">Connect Workspace Key</h2>
+                <p class="body-sm muted-copy" id="auth-helper">
+                  Enter your <code>GATEWAY_API_KEY</code> to unlock live model discovery, quota headroom meters,
+                  SSE event streaming, and the browser playground. Stored only in this tab's <code>sessionStorage</code>.
+                </p>
+              </div>
+              <div class="auth-quick-meta" id="connected-kpis">
+                <div class="kpi-chip">
+                  <span class="kpi-label">Active Providers</span>
+                  <strong class="kpi-value" id="kpi-providers">-</strong>
+                </div>
+                <div class="kpi-chip">
+                  <span class="kpi-label">Live Models</span>
+                  <strong class="kpi-value" id="kpi-models">-</strong>
+                </div>
+                <div class="kpi-chip">
+                  <span class="kpi-label">Requests / Failovers</span>
+                  <strong class="kpi-value" id="kpi-requests">-</strong>
+                </div>
+                <div class="kpi-chip">
+                  <span class="kpi-label">In-Flight</span>
+                  <strong class="kpi-value" id="kpi-inflight">-</strong>
+                </div>
+              </div>
+            </div>
+
+            <form class="auth-form" id="auth-form" novalidate>
+              <div class="input-group">
+                <label class="sr-only" for="gateway-key-input">Gateway API Key</label>
+                <input
+                  id="gateway-key-input"
+                  class="text-input mono-input"
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="Enter GATEWAY_API_KEY (e.g. mgw-...)"
+                  aria-describedby="auth-feedback"
+                />
+              </div>
+              <button type="submit" class="btn btn-primary btn-input-match" id="connect-btn">
+                Connect
+              </button>
+              <button type="button" class="btn btn-secondary btn-input-match" id="refresh-now-btn" hidden>
+                Refresh All
+              </button>
+              <button type="button" class="btn btn-tertiary btn-input-match" id="disconnect-btn" hidden>
+                Disconnect
+              </button>
+            </form>
+            <p class="auth-feedback body-sm" id="auth-feedback" role="status" aria-live="polite"></p>
+          </section>
+        </div>
+      </section>
+
+      <section class="section-band" id="providers">
+        <div class="container">
+          <div class="section-header-inline">
+            <div>
+              <span class="badge-accent">CONNECTED FLEET</span>
+              <h2 class="display-lg section-heading">Provider Workspace Grid</h2>
+              <p class="body-md muted-copy">
+                Select any provider tile to filter the catalog and inspect individual pooled API keys.
+              </p>
+            </div>
+            <div class="degraded-pill-wrap" id="degraded-banner" hidden aria-live="polite"></div>
+          </div>
+
+          <div class="provider-grid" id="provider-grid" aria-label="Configured providers">
+            <article class="card-tile provider-tile" data-provider="gemini">
+              <div class="provider-tile-top">
+                <span class="app-icon-chip chip-blue" aria-hidden="true">GM</span>
+                <span class="badge-pill">Awaiting key</span>
+              </div>
+              <h3 class="heading-sm">Google Gemini</h3>
+              <p class="body-sm muted-copy">Connect to view live key slots &amp; catalog count.</p>
+            </article>
+            <article class="card-tile provider-tile" data-provider="nvidia">
+              <div class="provider-tile-top">
+                <span class="app-icon-chip chip-green" aria-hidden="true">NV</span>
+                <span class="badge-pill">Awaiting key</span>
+              </div>
+              <h3 class="heading-sm">NVIDIA NIM</h3>
+              <p class="body-sm muted-copy">Connect to view live key slots &amp; catalog count.</p>
+            </article>
+            <article class="card-tile provider-tile" data-provider="cloudflare">
+              <div class="provider-tile-top">
+                <span class="app-icon-chip chip-orange" aria-hidden="true">CF</span>
+                <span class="badge-pill">Awaiting key</span>
+              </div>
+              <h3 class="heading-sm">Cloudflare Workers AI</h3>
+              <p class="body-sm muted-copy">Connect to view live key slots &amp; catalog count.</p>
+            </article>
+            <article class="card-tile provider-tile" data-provider="opencode">
+              <div class="provider-tile-top">
+                <span class="app-icon-chip chip-purple" aria-hidden="true">OC</span>
+                <span class="badge-pill">Awaiting key</span>
+              </div>
+              <h3 class="heading-sm">OpenCode Inference</h3>
+              <p class="body-sm muted-copy">Connect to view live key slots &amp; catalog count.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-band" id="catalog">
+        <div class="container">
+          <div class="card-section catalog-shell">
+            <div class="catalog-top-bar">
+              <div>
+                <span class="badge-accent">LIVE DIRECTORY &amp; GCRA QUOTAS</span>
+                <h2 class="display-md section-heading">Model Catalog &amp; Capacity Explorer</h2>
+                <p class="body-sm muted-copy" id="catalog-summary-line">
+                  Full upstream catalog exposed with zero tier gating. Search by model ID, provider, or circuit state.
+                </p>
+              </div>
+              <div class="catalog-top-actions">
+                <button type="button" class="btn btn-secondary" id="toggle-active-only" aria-pressed="false">
+                  Show Active Only
+                </button>
+                <button type="button" class="btn btn-secondary" id="admin-refresh-btn">
+                  Force Catalog Sync
+                </button>
+              </div>
+            </div>
+
+            <div class="catalog-controls">
+              <div class="search-field-wrap">
+                <label class="sr-only" for="catalog-search">Search models</label>
+                <input
+                  id="catalog-search"
+                  class="text-input"
+                  type="search"
+                  placeholder="Search 200+ models (e.g. gemini, llama, @cf/, nemotron, big-pickle)..."
+                />
+              </div>
+              <div class="provider-filter-row" id="provider-filter-pills" role="group" aria-label="Filter by provider">
+                <button type="button" class="filter-chip is-selected" data-filter-provider="all" aria-pressed="true">
+                  All Providers
+                </button>
+              </div>
+            </div>
+
+            <div class="catalog-workspace-grid">
+              <div class="catalog-table-card card-feature">
+                <div class="table-scroll">
+                  <table class="data-table" aria-label="Models and pooled quota headroom">
+                    <thead>
+                      <tr>
+                        <th scope="col">Model ID</th>
+                        <th scope="col">Provider</th>
+                        <th scope="col">RPM &amp; RPD</th>
+                        <th scope="col">TTFT</th>
+                        <th scope="col">Circuit</th>
+                      </tr>
+                    </thead>
+                    <tbody id="catalog-tbody">
+                      <tr>
+                        <td colspan="5" class="empty-cell">
+                          Connect your gateway API key above to inspect live models and quota capacity.
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div class="table-footer-bar">
+                  <span class="body-sm muted-copy" id="catalog-count-label">0 models displayed</span>
+                  <div class="pagination-row" id="catalog-pagination">
+                    <button type="button" class="btn btn-secondary btn-compact" id="prev-page-btn" disabled>Prev</button>
+                    <span class="body-sm" id="page-indicator">Page 1 / 1</span>
+                    <button type="button" class="btn btn-secondary btn-compact" id="next-page-btn" disabled>Next</button>
+                  </div>
+                </div>
+              </div>
+
+              <aside class="inspector-card card-feature" id="model-inspector" aria-labelledby="inspector-title">
+                <span class="badge-accent">SLOT &amp; CODE INSPECTOR</span>
+                <h3 class="heading-md inspector-model-title" id="inspector-title">Select a Model</h3>
+                <p class="body-sm muted-copy" id="inspector-meta">
+                  Click any row to inspect pooled API keys, cooldown timers, and copy-ready SDK snippets.
+                </p>
+
+                <div class="inspector-slots" id="inspector-slots"></div>
+
+                <div class="code-box-wrap">
+                  <div class="code-tabs" role="tablist" aria-label="SDK integration snippet">
+                    <button type="button" class="code-tab is-active" role="tab" aria-selected="true" data-snippet-lang="langchain">
+                      LangChain
+                    </button>
+                    <button type="button" class="code-tab" role="tab" aria-selected="false" data-snippet-lang="openai">
+                      OpenAI SDK
+                    </button>
+                    <button type="button" class="code-tab" role="tab" aria-selected="false" data-snippet-lang="curl">
+                      cURL
+                    </button>
+                  </div>
+                  <pre class="code-pre"><code id="sdk-snippet-code"></code></pre>
+                  <div class="inspector-actions">
+                    <button type="button" class="btn btn-secondary" id="copy-snippet-btn">Copy Snippet</button>
+                    <button type="button" class="btn btn-primary" id="send-to-playground-btn">Test in Playground</button>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-band" id="playground">
+        <div class="container">
+          <div class="card-feature-panel playground-panel">
+            <div class="playground-header">
+              <div>
+                <span class="badge-accent">INTERACTIVE INFERENCE WORKBENCH</span>
+                <h2 class="display-md section-heading">Live Gateway Playground</h2>
+                <p class="body-sm muted-copy">
+                  Execute streamed or standard completions through <code>/v1/chat/completions</code> and inspect gateway routing headers in real time.
+                </p>
+              </div>
+              <div class="playground-badges" id="pg-routing-headers">
+                <span class="badge-pill">No request sent yet</span>
+              </div>
+            </div>
+
+            <form class="playground-grid" id="playground-form">
+              <div class="pg-controls-col">
+                <div class="field-block">
+                  <label class="field-label" for="pg-model-input">Target Model ID</label>
+                  <input
+                    id="pg-model-input"
+                    class="text-input mono-input"
+                    type="text"
+                    list="pg-model-datalist"
+                    value="models/gemini-2.5-flash-lite"
+                    placeholder="Select or type any catalog model ID..."
+                    required
+                  />
+                  <datalist id="pg-model-datalist"></datalist>
+                </div>
+
+                <div class="pg-row-2">
+                  <div class="field-block">
+                    <label class="field-label" for="pg-max-tokens">Max Tokens</label>
+                    <input
+                      id="pg-max-tokens"
+                      class="text-input"
+                      type="number"
+                      min="1"
+                      max="16384"
+                      value="256"
+                    />
+                  </div>
+                  <div class="field-block pg-checkbox-block">
+                    <label class="field-label" for="pg-stream-toggle">Streaming Mode</label>
+                    <label class="toggle-label" for="pg-stream-toggle">
+                      <input id="pg-stream-toggle" type="checkbox" checked />
+                      <span>Stream SSE chunks</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="field-block">
+                  <label class="field-label" for="pg-system-input">System Prompt (optional)</label>
+                  <input
+                    id="pg-system-input"
+                    class="text-input"
+                    type="text"
+                    placeholder="Concise, helpful systems assistant."
+                  />
+                </div>
+
+                <div class="field-block">
+                  <label class="field-label" for="pg-prompt-input">User Prompt</label>
+                  <textarea
+                    id="pg-prompt-input"
+                    class="text-input text-area"
+                    rows="4"
+                    placeholder="Ask anything to verify upstream routing..."
+                    required
+                  >Explain GCRA rate limiting in two concise sentences.</textarea>
+                </div>
+
+                <div class="pg-submit-row">
+                  <button type="submit" class="btn btn-primary" id="pg-run-btn">Send Request</button>
+                  <button type="button" class="btn btn-secondary" id="pg-stop-btn" disabled>Abort Stream</button>
+                </div>
+              </div>
+
+              <div class="pg-output-col">
+                <div class="pg-output-header">
+                  <span class="heading-sm">Response Output</span>
+                  <span class="body-sm mono-copy" id="pg-timing-label">TTFT: - | Total: -</span>
+                </div>
+                <div class="pg-response-surface" id="pg-response-box" aria-live="polite">
+                  Ready. Choose any model and click Send Request to test live routing.
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-band" id="events">
+        <div class="container">
+          <div class="card-section events-shell">
+            <div class="catalog-top-bar">
+              <div>
+                <span class="badge-accent">REAL-TIME AUDIT LOG</span>
+                <h2 class="display-md section-heading">Live Gateway Event Stream</h2>
+                <p class="body-sm muted-copy">
+                  Authenticated <code>/v1/events</code> stream displaying lease acquisitions, failovers, latency telemetry, and circuit state transitions.
+                </p>
+              </div>
+              <div class="catalog-top-actions">
+                <button type="button" class="btn btn-secondary" id="events-pause-btn" aria-pressed="false">
+                  Pause Feed
+                </button>
+                <button type="button" class="btn btn-secondary" id="events-clear-btn">
+                  Clear View
+                </button>
+              </div>
+            </div>
+
+            <div class="table-scroll events-table-wrap">
+              <table class="data-table" aria-label="Live gateway events">
+                <thead>
+                  <tr>
+                    <th scope="col">Time</th>
+                    <th scope="col">Event</th>
+                    <th scope="col">Provider</th>
+                    <th scope="col">Account Slot</th>
+                    <th scope="col">Model</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Detail</th>
+                  </tr>
+                </thead>
+                <tbody id="events-tbody">
+                  <tr>
+                    <td colspan="7" class="empty-cell">
+                      No events recorded in view yet. Inference requests will stream here automatically.
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer-region">
+      <div class="container footer-grid">
+        <div>
+          <div class="brand-lockup footer-brand">
+            <span class="brand-name">minusgateway</span>
+          </div>
+          <p class="body-sm muted-copy footer-note">
+            Single-node OpenAI-compatible pooling gateway backed by SQLite WAL, GCRA pacing, and pinned-DNS SSRF protection.
+          </p>
+        </div>
+        <div>
+          <h3 class="heading-sm footer-heading">Endpoints</h3>
+          <ul class="footer-list">
+            <li><a class="footer-link" href="/livez" target="_blank" rel="noopener noreferrer">GET /livez</a></li>
+            <li><a class="footer-link" href="/readyz" target="_blank" rel="noopener noreferrer">GET /readyz</a></li>
+            <li><a class="footer-link" href="/health" target="_blank" rel="noopener noreferrer">GET /health</a></li>
+          </ul>
+        </div>
+        <div>
+          <h3 class="heading-sm footer-heading">CLI Commands</h3>
+          <ul class="footer-list mono-copy body-sm">
+            <li>python -m minusgateway serve</li>
+            <li>python -m minusgateway tui</li>
+            <li>python -m minusgateway probe</li>
+          </ul>
+        </div>
+      </div>
+    </footer>
+
+    <script type="module" src="/ui/app.js"></script>
+  </body>
+</html>

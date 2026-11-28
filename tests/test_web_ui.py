@@ -1,0 +1,129 @@
+"""Security, asset delivery, and ClickUp design-token tests for the minusgateway Web UI."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+import httpx
+import pytest
+
+from minusgateway.app import create_app
+from minusgateway.config import load_config
+
+WEB_DIR = Path("minusgateway/web")
+
+
+def _build_web_test_config(tmp_path: Path):
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                'GATEWAY_API_KEY="mgw-webui-test-key"',
+                'GATEWAY_SQLITE_PATH=":memory:"',
+                'LANGFUSE_ENABLED="false"',
+                'GEMINI_API_URL="https://gemini.mock/v1beta/openai/"',
+                'GEMINI_API_KEYS="AIzaWebUiMock00001"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return load_config(config_path="gateway.yaml", env_path=env_file, process_env={})
+
+
+def test_web_ui_assets_satisfy_design_tokens_security_and_clean_formatting() -> None:
+    index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    styles_css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
+    app_js = (WEB_DIR / "app.js").read_text(encoding="utf-8")
+
+    for name, content in (("index.html", index_html), ("styles.css", styles_css), ("app.js", app_js)):
+        assert "\u2014" not in content, f"Em-dash found in {name}"
+        assert not any(ord(ch) > 0x1F300 for ch in content), f"Emoji found in {name}"
+        for forbidden_secret in ("AIzaSy", "nvapi-", "oc_sk_", "cfut_", "mgw-minusgateway"):
+            assert forbidden_secret not in content, f"Secret pattern {forbidden_secret} leaked in {name}"
+
+    # Strict XSS prevention: never inject raw HTML strings into DOM in app.js or inline scripts in HTML
+    assert "innerHTML" not in app_js
+    assert "outerHTML" not in app_js
+    assert "document.write" not in app_js
+    assert not re.search(r"<script(?![^>]*src=)", index_html, re.IGNORECASE)
+
+    # ClickUp DESIGN.md token alignment checks
+    for required_token in (
+        "#ffffff",
+        "#f8f9fa",
+        "#292d34",
+        "#7612fa",
+        "263deg",
+        "#fa12e3",
+        "#12d0fa",
+        "Plus Jakarta Sans",
+        "Inter",
+        "Sometype Mono",
+        "18, 43, 165",
+        "0.25s cubic-bezier(0.5, 0, 0.5, 1)",
+    ):
+        assert required_token in styles_css, f"Missing ClickUp design token: {required_token}"
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        check_res = subprocess.run(
+            [node_bin, "--check", str(WEB_DIR / "app.js")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert check_res.returncode == 0, check_res.stderr
+
+
+async def test_web_ui_routes_headers_and_path_traversal_protection(tmp_path: Path) -> None:
+    cfg = _build_web_test_config(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "models/gemini-2.5-flash", "owned_by": "google"}]},
+            )
+        return httpx.Response(404)
+
+    app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://gateway.local",
+        ) as client:
+            index_resp = await client.get("/")
+            assert index_resp.status_code == 200
+            assert "text/html" in index_resp.headers["content-type"]
+            assert index_resp.headers["x-content-type-options"] == "nosniff"
+            assert index_resp.headers["x-frame-options"] == "DENY"
+            assert "script-src 'self'" in index_resp.headers["content-security-policy"]
+            assert "One endpoint. Every live model." in index_resp.text
+
+            css_resp = await client.get("/ui/styles.css")
+            assert css_resp.status_code == 200
+            assert "text/css" in css_resp.headers["content-type"]
+            assert "--gradient-cta" in css_resp.text
+
+            js_resp = await client.get("/ui/app.js")
+            assert js_resp.status_code == 200
+            assert "javascript" in js_resp.headers["content-type"]
+            assert "runPlaygroundRequest" in js_resp.text
+
+            for bad_path in ("/ui/missing.js", "/ui/index.html", "/ui/../../pyproject.toml", "/ui/app.py"):
+                bad_resp = await client.get(bad_path)
+                assert bad_resp.status_code == 404
+
+            # Protected API endpoints still enforce authentication
+            unauth_models = await client.get("/v1/models")
+            assert unauth_models.status_code == 401
+            auth_models = await client.get(
+                "/v1/models",
+                headers={"Authorization": "Bearer mgw-webui-test-key"},
+            )
+            assert auth_models.status_code == 200
+            assert auth_models.json()["data"][0]["id"] == "models/gemini-2.5-flash"

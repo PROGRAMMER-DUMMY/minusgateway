@@ -34,6 +34,9 @@ minusgateway = "minusgateway.cli:app"
 where = ["."]
 include = ["minusgateway*"]
 
+[tool.setuptools.package-data]
+minusgateway = ["web/*.html", "web/*.css", "web/*.js", "tui/styles/*.tcss"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

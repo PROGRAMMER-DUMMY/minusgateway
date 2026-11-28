@@ -17,7 +17,7 @@ import uuid
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 import httpx
 from starlette.datastructures import MutableHeaders
@@ -43,6 +43,38 @@ from minusgateway.security import (
 from minusgateway.telemetry import TelemetryRecorder
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_WEB_DIR = Path(__file__).resolve().parent / "web"
+_WEB_ASSETS: dict[str, str] = {
+    "styles.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+}
+_WEB_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
+_WEB_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": _WEB_CSP,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def _read_web_asset(filename: str) -> bytes | None:
+    candidate = _WEB_DIR / filename
+    if candidate.is_symlink() or not candidate.is_file():
+        return None
+    resolved = candidate.resolve()
+    if resolved.parent != _WEB_DIR.resolve():
+        return None
+    return resolved.read_bytes()
 
 
 @dataclass(slots=True)
@@ -455,6 +487,53 @@ def create_app(
                 }
             },
         )
+
+    @app.get("/", include_in_schema=False)
+    async def web_console_index() -> Response:
+        content = _read_web_asset("index.html")
+        if content is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": "Web console index asset not found.",
+                        "type": "not_found_error",
+                        "code": "web_asset_missing",
+                    }
+                },
+            )
+        return HTMLResponse(
+            content=content.decode("utf-8"),
+            headers=_WEB_SECURITY_HEADERS,
+        )
+
+    @app.get("/ui/{asset_name}", include_in_schema=False)
+    async def web_console_asset(asset_name: str) -> Response:
+        media_type = _WEB_ASSETS.get(asset_name)
+        if media_type is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": "Asset not found.",
+                        "type": "not_found_error",
+                        "code": "web_asset_missing",
+                    }
+                },
+            )
+        content = _read_web_asset(asset_name)
+        if content is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": "Asset file missing on disk.",
+                        "type": "not_found_error",
+                        "code": "web_asset_missing",
+                    }
+                },
+            )
+        return Response(content=content, media_type=media_type, headers=_WEB_SECURITY_HEADERS)
 
     @app.get("/livez")
     async def livez() -> dict[str, Any]:
