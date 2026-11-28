@@ -1,0 +1,156 @@
+"""Core data models for minusgateway configuration, catalog, providers, and quota tracking."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(slots=True)
+class ModelQuotaSpec:
+    """Per-key rate-limit budget for a model (used for headroom-first key rotation)."""
+
+    rpm: int = 15
+    tpm: int = 250000
+    rpd: int = 500
+    context_window: int = 131072
+
+
+@dataclass(slots=True)
+class ProviderSpec:
+    """Declarative specification for a built-in or YAML-configured provider."""
+
+    slug: str
+    protocol: str = "openai-compat"
+    base_url: str = ""
+    url_template: str | None = None
+    url_env_var: str | None = None
+    env_vars: tuple[str, ...] = ()
+    required_env_vars: tuple[str, ...] = ()
+    auth_type: str = "bearer"
+    static_headers: dict[str, str] = field(default_factory=dict)
+    required_prefix: str | None = None
+    strip_provider_prefix: bool = False
+    infer_prefixes: tuple[str, ...] = ()
+    infer_suffixes: tuple[str, ...] = ()
+    infer_priority: int = 50
+    drop_params: tuple[str, ...] = ()
+    supports_stream_options: bool = True
+    allow_local: bool = False
+    defaults: ModelQuotaSpec = field(default_factory=ModelQuotaSpec)
+    priority: int = 1
+
+
+@dataclass(slots=True)
+class DegradedProvider:
+    """Diagnostic record when a configured provider key cannot activate (e.g., missing account ID)."""
+
+    provider: str
+    reason: str
+    missing_vars: tuple[str, ...] = ()
+    source_var: str = ""
+
+
+@dataclass(slots=True)
+class AccountSlot:
+    """Single borrowed or owned upstream API key bound to a quota bucket."""
+
+    id: str
+    provider: str
+    base_url: str
+    api_key: str
+    quota_group: str
+    priority: int = 1
+    enabled: bool = True
+    source_var: str = ""
+    protocol: str = "openai-compat"
+    headers: dict[str, str] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def masked_key(self) -> str:
+        """Return a redacted representation safe for CLI tables."""
+        if len(self.api_key) <= 10:
+            return f"{self.api_key[:2]}...{self.api_key[-2:]}"
+        return f"{self.api_key[:6]}...{self.api_key[-4:]}"
+
+    @property
+    def key_fingerprint(self) -> str:
+        """Return a non-reversible 8-char SHA-256 prefix for HTTP/telemetry APIs."""
+        return hashlib.sha256(self.api_key.encode("utf-8")).hexdigest()[:8]
+
+
+@dataclass(slots=True)
+class CatalogModel:
+    """Single model entry discovered from an upstream provider's /models catalog."""
+
+    id: str
+    providers: list[str]
+    owned_by: str
+    created: int = 1700000000
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class ServerSettings:
+    """HTTP server and runtime gateway settings."""
+
+    host: str = "127.0.0.1"
+    port: int = 8000
+    sqlite_path: str = "data/gateway_quotas.db"
+    request_timeout_seconds: float = 120.0
+    stream_total_timeout_seconds: float = 600.0
+    max_failover_attempts: int = 24
+    catalog_ttl_seconds: float = 300.0
+    catalog_fetch_timeout_seconds: float = 6.0
+    max_request_body_bytes: int = 10 * 1024 * 1024
+    cors_origins: tuple[str, ...] = ()
+    allow_local_providers: bool = False
+    allowed_local_cidrs: tuple[str, ...] = ()
+    metrics_enabled: bool = True
+
+
+@dataclass(slots=True)
+class LangfuseSettings:
+    """Optional Langfuse telemetry credentials."""
+
+    enabled: bool = False
+    public_key: str = ""
+    secret_key: str = ""
+    base_url: str = "https://cloud.langfuse.com"
+    capture_content: bool = False
+
+
+@dataclass(slots=True)
+class GatewayConfig:
+    """Complete resolved runtime configuration for minusgateway."""
+
+    server: ServerSettings
+    client_keys: set[str]
+    accounts: list[AccountSlot]
+    provider_defaults: dict[str, ModelQuotaSpec]
+    model_limits: dict[str, ModelQuotaSpec]
+    langfuse: LangfuseSettings
+    providers: dict[str, ProviderSpec] = field(default_factory=dict)
+    degraded_providers: list[DegradedProvider] = field(default_factory=list)
+    admin_keys: set[str] = field(default_factory=set)
+
+    def spec_for(self, provider: str, model: str) -> ModelQuotaSpec:
+        """Return rate-limit spec for a model or fall back to provider defaults."""
+        if model in self.model_limits:
+            return self.model_limits[model]
+        prov_spec = self.providers.get(provider)
+        if prov_spec and prov_spec.required_prefix and not model.startswith(prov_spec.required_prefix):
+            prefixed = f"{prov_spec.required_prefix}{model}"
+            if prefixed in self.model_limits:
+                return self.model_limits[prefixed]
+        elif provider == "gemini" and not model.startswith("models/"):
+            prefixed = f"models/{model}"
+            if prefixed in self.model_limits:
+                return self.model_limits[prefixed]
+        if prov_spec is not None:
+            return prov_spec.defaults
+        if provider in self.provider_defaults:
+            return self.provider_defaults[provider]
+        return self.provider_defaults.get("openai-compat", ModelQuotaSpec())

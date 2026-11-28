@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "minusgateway"
+version = "0.2.0"
+description = "Unified OpenAI-compatible multi-key pooling gateway"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.7.0",
+    "PyYAML>=6.0",
+    "langfuse>=5.0.0",
+    "prometheus-client>=0.20.0",
+    "textual>=0.80.0",
+    "rich>=13.0.0",
+    "typer>=0.12.0",
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+minusgateway = "minusgateway.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["minusgateway*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"
+addopts = "--basetemp=.pytest_tmp"

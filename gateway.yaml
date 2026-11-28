@@ -1,0 +1,97 @@
+# Non-secret server and per-model rate-limit hints for minusgateway.
+# There is no tier or pool gating: the full live /models catalog from every
+# configured provider in .env is exposed directly on /v1/models.
+
+server:
+  host: "127.0.0.1"
+  port: 8000
+  sqlite_path: "data/gateway_quotas.db"
+  request_timeout_seconds: 120.0
+  max_failover_attempts: 12
+  catalog_ttl_seconds: 300.0
+
+# Default per-key rate limits when a catalog model has no explicit entry below.
+provider_defaults:
+  gemini:
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    context_window: 1048576
+  nvidia:
+    rpm: 40
+    tpm: 250000
+    rpd: 10000
+    context_window: 131072
+  openai-compat:
+    rpm: 30
+    tpm: 200000
+    rpd: 5000
+    context_window: 131072
+
+# Optional per-model rate-limit hints (used purely for headroom-first key rotation).
+model_limits:
+  "models/gemini-3.5-flash-lite":
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    context_window: 1048576
+  "models/gemini-3.1-flash-lite":
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    context_window: 1048576
+  "models/gemini-3.1-flash-lite-preview":
+    rpm: 15
+    tpm: 250000
+    rpd: 500
+    context_window: 1048576
+  "models/gemini-4-hydrogen":
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    context_window: 1048576
+  "models/gemini-3.8-flash":
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    context_window: 1048576
+  "models/gemini-3.6-flash":
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    context_window: 1048576
+  "models/gemini-3-flash-preview":
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    context_window: 1048576
+  "models/gemini-2.5-flash":
+    rpm: 5
+    tpm: 250000
+    rpd: 20
+    context_window: 1048576
+  "models/gemini-2.5-flash-lite":
+    rpm: 10
+    tpm: 250000
+    rpd: 20
+    context_window: 1048576
+  "models/gemma-4-31b-it":
+    rpm: 30
+    tpm: 16000
+    rpd: 14400
+    context_window: 262144
+  "models/gemma-4-26b-a4b-it":
+    rpm: 30
+    tpm: 16000
+    rpd: 14400
+    context_window: 262144
+  "models/gemini-embedding-2":
+    rpm: 100
+    tpm: 250000
+    rpd: 1000
+    context_window: 8192
+  "models/gemini-embedding-001":
+    rpm: 100
+    tpm: 250000
+    rpd: 1000
+    context_window: 2048
