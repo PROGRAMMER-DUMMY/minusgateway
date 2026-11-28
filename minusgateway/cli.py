@@ -1,46 +1,607 @@
-"""CLI utilities to serve, inspect, list models, and probe minusgateway keys."""
+"""CLI utilities to serve, inspect, validate, and probe minusgateway providers."""
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
+import json
+import os
 from pathlib import Path
+import re
+import tempfile
+from typing import Any
 
 import httpx
+from pydantic import ValidationError
+from rich.console import Console
+from rich.syntax import Syntax
+from rich.table import Table
 import typer
 import uvicorn
-from rich.console import Console
-from rich.table import Table
+import yaml
 
 from minusgateway.app import create_app
-from minusgateway.catalog import ModelCatalog
-from minusgateway.config import load_config
+from minusgateway.config import _build_server_settings, load_config
+from minusgateway.env_parser import merge_env, resolve_accounts
+from minusgateway.models import (
+    AccountSlot,
+    CatalogModel,
+    DegradedProvider,
+    GatewayConfig,
+    LangfuseSettings,
+    ProviderSpec,
+    ServerSettings,
+)
+from minusgateway.providers.base import ProviderAdapter
+from minusgateway.providers.registry import BUILTIN_ADAPTERS, ProviderRegistry
+from minusgateway.security import (
+    SSRFBlockedError,
+    build_hardened_async_client,
+    scrub_secrets,
+    validate_provider_url,
+)
 
 app = typer.Typer(help="Unified OpenAI-compatible multi-key pooling gateway.")
+provider_app = typer.Typer(help="Inspect, scaffold, and validate gateway providers.")
+app.add_typer(provider_app, name="provider")
 console = Console()
+
+_CLI_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
+_CLI_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,48}_API_KEYS?$")
+_DOTENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_TEMPLATE_VAR_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+_RESERVED_SLUGS = frozenset({"gateway", "langfuse", "admin", "all", "default"})
+_ALLOWED_AUTH_TYPES = frozenset({"bearer", "x-api-key", "api-key", "none"})
+
+
+def _format_json_masked_key(api_key: str) -> str:
+    """Return a heavily redacted key suffix safe for JSON output."""
+    if len(api_key) < 8:
+        return "****"
+    return f"****{api_key[-4:]}"
+
+
+def _known_secrets_for_config(cfg: GatewayConfig) -> list[str]:
+    return [acc.api_key for acc in cfg.accounts] + list(cfg.client_keys)
+
+
+def _registry_from_config(cfg: GatewayConfig) -> ProviderRegistry:
+    if cfg.providers:
+        return ProviderRegistry(specs=cfg.providers)
+    return ProviderRegistry.builtin()
+
+
+def _resolve_slot_spec_and_adapter(
+    registry: ProviderRegistry,
+    acc: AccountSlot,
+) -> tuple[ProviderSpec, ProviderAdapter]:
+    spec = registry.get_spec(acc.provider) or ProviderSpec(
+        slug=acc.provider,
+        protocol=acc.protocol,
+        base_url=acc.base_url,
+    )
+    return spec, registry.get_adapter(spec.protocol)
+
+
+def _render_degraded_providers(degraded: list[DegradedProvider]) -> None:
+    if not degraded:
+        return
+    table = Table(title="Degraded / Unconfigured Providers")
+    table.add_column("Provider", no_wrap=True)
+    table.add_column("Reason", overflow="fold")
+    table.add_column("Missing Vars", no_wrap=True)
+    table.add_column("Source", no_wrap=True)
+    for item in degraded:
+        table.add_row(
+            item.provider,
+            scrub_secrets(item.reason),
+            ", ".join(item.missing_vars) or "-",
+            item.source_var or "-",
+        )
+    console.print(table)
+
+
+def _build_status_payload(cfg: GatewayConfig) -> dict[str, Any]:
+    return {
+        "accounts": [
+            {
+                "id": acc.id,
+                "provider": acc.provider,
+                "quota_group": acc.quota_group,
+                "key_fingerprint": acc.key_fingerprint,
+                "masked_key": _format_json_masked_key(acc.api_key),
+                "source_var": acc.source_var,
+            }
+            for acc in cfg.accounts
+        ],
+        "providers": [
+            {
+                "slug": spec.slug,
+                "protocol": spec.protocol,
+                "base_url": spec.base_url,
+                "url_template": spec.url_template,
+                "env_vars": list(spec.env_vars),
+                "required_env_vars": list(spec.required_env_vars),
+            }
+            for spec in cfg.providers.values()
+        ],
+        "degraded_providers": [
+            {
+                "provider": item.provider,
+                "reason": scrub_secrets(item.reason),
+                "missing_vars": list(item.missing_vars),
+                "source_var": item.source_var,
+            }
+            for item in cfg.degraded_providers
+        ],
+    }
+
+
+async def _get_hardened_client(
+    clients: dict[bool, httpx.AsyncClient],
+    stack: AsyncExitStack,
+    cfg: GatewayConfig,
+    spec: ProviderSpec,
+) -> httpx.AsyncClient:
+    allow_local = bool(spec.allow_local or cfg.server.allow_local_providers)
+    existing = clients.get(allow_local)
+    if existing is not None:
+        return existing
+    client = build_hardened_async_client(
+        timeout=httpx.Timeout(10.0, connect=5.0),
+        allow_local=allow_local,
+        allowed_cidrs=cfg.server.allowed_local_cidrs,
+        gateway_port=cfg.server.port,
+    )
+    entered = await stack.enter_async_context(client)
+    clients[allow_local] = entered
+    return entered
+
+
+async def _send_models_request(
+    client: httpx.AsyncClient,
+    adapter: ProviderAdapter,
+    slot: AccountSlot,
+    spec: ProviderSpec,
+) -> list[CatalogModel]:
+    req = adapter.build_models_request(slot, spec)
+    if req.json_body is not None:
+        resp = await client.request(req.method, req.url, headers=req.headers, json=req.json_body)
+    else:
+        resp = await client.request(req.method, req.url, headers=req.headers)
+    if resp.status_code != 200:
+        raise httpx.HTTPStatusError(
+            f"Upstream returned HTTP {resp.status_code}",
+            request=resp.request,
+            response=resp,
+        )
+    payload = resp.json()
+    if not isinstance(payload, dict):
+        raise ValueError("Upstream /models response must be a JSON object")
+    return adapter.parse_models_response(payload, spec)
+
+
+def _assert_not_symlink(path: Path, label: str) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink {label}: {path}")
+
+
+def _atomic_write_text(target: Path, content: str, *, mode: int | None = None) -> None:
+    _assert_not_symlink(target, "target file")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+            newline="\n",
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None and os.name != "nt":
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+        if mode is not None and os.name != "nt":
+            os.chmod(target, mode)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_yaml_mapping(config_path: Path, *, required: bool = False) -> dict[str, Any]:
+    _assert_not_symlink(config_path, "config file")
+    if not config_path.exists():
+        if required:
+            raise FileNotFoundError(f"Config file not found: {config_path}")
+        return {}
+    loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError(f"Invalid gateway config in {config_path}: top-level YAML must be a mapping")
+    return loaded
+
+
+def _validate_provider_add_inputs(
+    *,
+    slug: str,
+    base_url: str,
+    env_var: str | None,
+    protocol: str,
+    auth_type: str | None,
+    allow_local: bool,
+    gateway_port: int | None,
+    allowed_cidrs: tuple[str, ...],
+) -> tuple[str, str, list[str], str]:
+    cleaned_slug = slug.strip()
+    if cleaned_slug in _RESERVED_SLUGS:
+        raise ValueError(f"Reserved provider slug '{cleaned_slug}' is not allowed.")
+    if not _CLI_SLUG_RE.match(cleaned_slug):
+        raise ValueError(
+            f"Invalid slug '{slug}'. Must match ^[a-z][a-z0-9-]{{1,31}}$."
+        )
+
+    if protocol not in BUILTIN_ADAPTERS:
+        allowed = ", ".join(sorted(BUILTIN_ADAPTERS))
+        raise ValueError(f"Unsupported protocol '{protocol}'. Allowed: {allowed}")
+
+    if auth_type is not None and auth_type not in _ALLOWED_AUTH_TYPES:
+        allowed_auth = ", ".join(sorted(_ALLOWED_AUTH_TYPES))
+        raise ValueError(f"Unsupported auth_type '{auth_type}'. Allowed: {allowed_auth}")
+
+    env_prefix = cleaned_slug.upper().replace("-", "_")
+    if env_var is None:
+        primary_env_var = f"{env_prefix}_API_KEYS"
+        env_vars = [primary_env_var, f"{env_prefix}_API_KEY"]
+    else:
+        primary_env_var = env_var.strip()
+        env_vars = [primary_env_var]
+
+    for candidate in env_vars:
+        if (
+            candidate.startswith("GATEWAY_")
+            or candidate.startswith("LANGFUSE_")
+            or candidate.endswith("_PROXY")
+        ):
+            raise ValueError(f"Blocked environment variable name '{candidate}'.")
+        if not _CLI_ENV_VAR_RE.match(candidate):
+            raise ValueError(
+                f"Invalid env_var '{candidate}'. Must match ^[A-Z][A-Z0-9_]{{2,48}}_API_KEYS?$."
+            )
+
+    validated_url = validate_provider_url(
+        base_url,
+        allow_local=allow_local,
+        gateway_port=gateway_port,
+        allowed_cidrs=allowed_cidrs,
+    )
+    return cleaned_slug, primary_env_var, env_vars, validated_url
+
+
+def _render_dotenv_update(
+    env_path: Path,
+    env_var: str,
+    secret_value: str | None,
+) -> tuple[str, str]:
+    _assert_not_symlink(env_path, ".env file")
+    existing_lines: list[str] = []
+    if env_path.exists():
+        existing_lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    active_prefix = f"{env_var}="
+    comment_prefix = f"# {env_var}="
+    updated_lines: list[str] = []
+    found_active = False
+    found_comment = False
+
+    if secret_value is not None:
+        new_line = f'{env_var}="{secret_value}"'
+        for line in existing_lines:
+            stripped = line.strip()
+            if stripped.startswith(active_prefix) or stripped.startswith(comment_prefix):
+                if not found_active:
+                    updated_lines.append(new_line)
+                    found_active = True
+                continue
+            updated_lines.append(line)
+        if not found_active:
+            updated_lines.append(new_line)
+        preview = f'{env_var}="****"'
+    else:
+        scaffold_line = f'# {env_var}=""'
+        for line in existing_lines:
+            stripped = line.strip()
+            if stripped.startswith(active_prefix):
+                found_active = True
+            elif stripped.startswith(comment_prefix):
+                found_comment = True
+            updated_lines.append(line)
+        if not found_active and not found_comment:
+            updated_lines.append(scaffold_line)
+        preview = scaffold_line
+
+    rendered = "\n".join(updated_lines).rstrip("\n") + "\n"
+    return rendered, preview
+
+
+def audit_dotenv_syntax(env_path: Path) -> tuple[list[str], list[str]]:
+    """Audit .env syntax, delimiters, quotes, and line endings without printing secrets."""
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    if env_path.is_symlink():
+        errors.append(f"Refusing symlink env file: {env_path}")
+        return errors, warnings
+
+    if not env_path.exists():
+        warnings.append(f"Env file not found: {env_path} (skipping .env syntax check)")
+        return errors, warnings
+
+    raw_bytes = env_path.read_bytes()
+    if b"\x00" in raw_bytes:
+        errors.append(f"{env_path}: contains NUL byte(s)")
+        return errors, warnings
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        errors.append(f"{env_path}: invalid UTF-8 encoding ({exc})")
+        return errors, warnings
+
+    normalized = raw_text.replace("\r\n", "\n")
+    if "\r" in normalized:
+        errors.append(f"{env_path}: contains bare CR line ending(s)")
+
+    for line_no, raw_line in enumerate(normalized.split("\n"), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            errors.append(f"{env_path} line {line_no}: missing '=' assignment delimiter")
+            continue
+
+        raw_key, raw_val = stripped.split("=", 1)
+        key_name = raw_key.strip()
+        if key_name.startswith("export "):
+            errors.append(f"{env_path} line {line_no}: unsupported 'export ' prefix")
+            continue
+        if not _DOTENV_KEY_RE.match(key_name):
+            errors.append(f"{env_path} line {line_no}: invalid environment variable name")
+            continue
+
+        val = raw_val.strip()
+        if (val.startswith('"') and (len(val) < 2 or not val.endswith('"'))) or (
+            val.startswith("'") and (len(val) < 2 or not val.endswith("'"))
+        ):
+            errors.append(f"{env_path} line {line_no} ({key_name}): unmatched quote delimiter")
+            continue
+
+        inner = val[1:-1] if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'") else val
+        if key_name == "EXTRA_OPENAI_PROVIDERS":
+            for item in [part.strip() for part in inner.split(",") if part.strip()]:
+                pieces = [p.strip() for p in item.split("|")]
+                if len(pieces) < 3 or not pieces[0] or not pieces[1] or not pieces[2]:
+                    errors.append(
+                        f"{env_path} line {line_no} ({key_name}): expected 'provider|base_url|key' format"
+                    )
+        elif key_name.endswith(("_API_KEY", "_API_KEYS")):
+            for item in [part.strip() for part in inner.split(",") if part.strip()]:
+                if "|" in item:
+                    grp, tok = item.split("|", 1)
+                    if not grp.strip() or not tok.strip():
+                        errors.append(
+                            f"{env_path} line {line_no} ({key_name}): empty group or key around '|' delimiter"
+                        )
+                    token = tok.strip()
+                else:
+                    token = item
+                if any(ch.isspace() for ch in token):
+                    errors.append(
+                        f"{env_path} line {line_no} ({key_name}): whitespace inside key token (check comma delimiter)"
+                    )
+
+    return errors, warnings
+
+
+def _validate_registry_urls(
+    registry: ProviderRegistry,
+    server: ServerSettings,
+    env_map: dict[str, str],
+) -> list[str]:
+    errors: list[str] = []
+    for spec in registry.all_specs():
+        allow_local = bool(spec.allow_local or server.allow_local_providers)
+        if spec.base_url:
+            try:
+                validate_provider_url(
+                    spec.base_url,
+                    allow_local=allow_local,
+                    gateway_port=server.port,
+                    allowed_cidrs=server.allowed_local_cidrs,
+                )
+            except SSRFBlockedError as exc:
+                errors.append(f"Provider '{spec.slug}' base_url failed SSRF validation: {scrub_secrets(str(exc))}")
+
+        if spec.url_template:
+            sample_rendered = _TEMPLATE_VAR_RE.sub("validate-placeholder", spec.url_template)
+            try:
+                validate_provider_url(
+                    sample_rendered,
+                    allow_local=allow_local,
+                    gateway_port=server.port,
+                    allowed_cidrs=server.allowed_local_cidrs,
+                )
+            except SSRFBlockedError as exc:
+                errors.append(
+                    f"Provider '{spec.slug}' url_template failed SSRF validation: {scrub_secrets(str(exc))}"
+                )
+
+        try:
+            resolved_url, _ = registry.resolve_provider_url(spec, env_map)
+            if resolved_url:
+                validate_provider_url(
+                    resolved_url,
+                    allow_local=allow_local,
+                    gateway_port=server.port,
+                    allowed_cidrs=server.allowed_local_cidrs,
+                )
+        except SSRFBlockedError as exc:
+            errors.append(
+                f"Provider '{spec.slug}' resolved URL failed SSRF validation: {scrub_secrets(str(exc))}"
+            )
+    return errors
+
+
+async def _run_models(cfg: GatewayConfig) -> tuple[list[CatalogModel], list[str]]:
+    registry = _registry_from_config(cfg)
+    known_secrets = _known_secrets_for_config(cfg)
+    by_provider_url: dict[tuple[str, str], list[AccountSlot]] = {}
+    for acc in cfg.accounts:
+        if acc.enabled:
+            by_provider_url.setdefault((acc.provider, acc.base_url.rstrip("/")), []).append(acc)
+
+    discovered: dict[str, CatalogModel] = {}
+    errors: list[str] = []
+
+    async with AsyncExitStack() as stack:
+        clients: dict[bool, httpx.AsyncClient] = {}
+        for (provider, _base_url), slots in by_provider_url.items():
+            last_error: str | None = None
+            fetched: list[CatalogModel] | None = None
+            for slot in slots:
+                spec, adapter = _resolve_slot_spec_and_adapter(registry, slot)
+                try:
+                    client = await _get_hardened_client(clients, stack, cfg, spec)
+                    fetched = await _send_models_request(client, adapter, slot, spec)
+                    break
+                except Exception as exc:
+                    last_error = scrub_secrets(str(exc), known_secrets=known_secrets)
+            if fetched is None:
+                if last_error:
+                    errors.append(f"{provider}: {last_error}")
+                continue
+            for item in fetched:
+                existing = discovered.get(item.id)
+                if existing is not None:
+                    for prov in item.providers:
+                        if prov not in existing.providers:
+                            existing.providers.append(prov)
+                else:
+                    discovered[item.id] = item
+
+    return list(discovered.values()), errors
+
+
+async def _run_probe(
+    cfg: GatewayConfig,
+    *,
+    provider_filter: str | None = None,
+) -> tuple[list[dict[str, str]], bool]:
+    registry = _registry_from_config(cfg)
+    known_secrets = _known_secrets_for_config(cfg)
+    rows: list[dict[str, str]] = []
+    all_ok = True
+
+    selected_accounts = [
+        acc for acc in cfg.accounts if provider_filter is None or acc.provider == provider_filter
+    ]
+
+    async with AsyncExitStack() as stack:
+        clients: dict[bool, httpx.AsyncClient] = {}
+        for acc in selected_accounts:
+            spec, adapter = _resolve_slot_spec_and_adapter(registry, acc)
+            try:
+                client = await _get_hardened_client(clients, stack, cfg, spec)
+                req = adapter.build_models_request(acc, spec)
+                if req.json_body is not None:
+                    resp = await client.request(req.method, req.url, headers=req.headers, json=req.json_body)
+                else:
+                    resp = await client.request(req.method, req.url, headers=req.headers)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    parsed = adapter.parse_models_response(payload, spec) if isinstance(payload, dict) else []
+                    rows.append(
+                        {
+                            "slot_id": acc.id,
+                            "provider": acc.provider,
+                            "masked_key": acc.masked_key,
+                            "status": "200",
+                            "model_count": str(len(parsed)),
+                        }
+                    )
+                else:
+                    all_ok = False
+                    rows.append(
+                        {
+                            "slot_id": acc.id,
+                            "provider": acc.provider,
+                            "masked_key": acc.masked_key,
+                            "status": str(resp.status_code),
+                            "model_count": "-",
+                        }
+                    )
+            except Exception as exc:
+                all_ok = False
+                scrubbed = scrub_secrets(str(exc), known_secrets=known_secrets)
+                rows.append(
+                    {
+                        "slot_id": acc.id,
+                        "provider": acc.provider,
+                        "masked_key": acc.masked_key,
+                        "status": f"ERR: {scrubbed}",
+                        "model_count": "-",
+                    }
+                )
+
+    return rows, all_ok
 
 
 @app.command()
 def serve(
     host: str | None = typer.Option(None, help="Bind host override."),
     port: int | None = typer.Option(None, help="Bind port override."),
-    config_path: Path = typer.Option(Path("gateway.yaml"), help="Path to gateway.yaml."),
-    env_path: Path = typer.Option(Path(".env"), help="Path to .env file."),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(Path(".env"), "--env-path", "--env", help="Path to .env file."),
 ) -> None:
     """Start the minusgateway HTTP server."""
     cfg = load_config(config_path=config_path, env_path=env_path)
     bind_host = host or cfg.server.host
     bind_port = port or cfg.server.port
     fastapi_app = create_app(config=cfg)
-    uvicorn.run(fastapi_app, host=bind_host, port=bind_port, log_level="info")
+    uvicorn.run(
+        fastapi_app,
+        host=bind_host,
+        port=bind_port,
+        log_level="info",
+        timeout_keep_alive=75,
+        timeout_graceful_shutdown=30,
+        limit_concurrency=500,
+        h11_max_incomplete_event_size=65536,
+    )
 
 
 @app.command()
 def status(
-    config_path: Path = typer.Option(Path("gateway.yaml"), help="Path to gateway.yaml."),
-    env_path: Path = typer.Option(Path(".env"), help="Path to .env file."),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(Path(".env"), "--env-path", "--env", help="Path to .env file."),
+    json_output: bool = typer.Option(False, "--json", help="Print status as JSON."),
 ) -> None:
     """Display parsed key pools and masked secrets from .env."""
     cfg = load_config(config_path=config_path, env_path=env_path)
+    if json_output:
+        typer.echo(json.dumps(_build_status_payload(cfg), indent=2))
+        return
 
     acc_table = Table(title="Configured Account Slots")
     acc_table.add_column("Slot ID")
@@ -51,60 +612,335 @@ def status(
     for acc in cfg.accounts:
         acc_table.add_row(acc.id, acc.provider, acc.quota_group, acc.masked_key, acc.source_var)
     console.print(acc_table)
+    _render_degraded_providers(cfg.degraded_providers)
 
 
 @app.command()
 def models(
-    config_path: Path = typer.Option(Path("gateway.yaml"), help="Path to gateway.yaml."),
-    env_path: Path = typer.Option(Path(".env"), help="Path to .env file."),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(Path(".env"), "--env-path", "--env", help="Path to .env file."),
 ) -> None:
     """Fetch and print the entire live model catalog exposed by minusgateway."""
     cfg = load_config(config_path=config_path, env_path=env_path)
+    catalog_models, errors = asyncio.run(_run_models(cfg))
 
-    async def _run() -> None:
-        catalog = ModelCatalog(ttl_seconds=cfg.server.catalog_ttl_seconds)
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            await catalog.ensure_fresh(cfg.accounts, client, force=True)
-        payload = catalog.list_openai_payload(cfg.accounts, [])
+    table = Table(title=f"Full Live Model Catalog ({len(catalog_models)} models)")
+    table.add_column("Model ID")
+    table.add_column("Providers")
+    table.add_column("Owned By")
+    for item in catalog_models:
+        table.add_row(item.id, ", ".join(item.providers), item.owned_by)
+    console.print(table)
 
-        table = Table(title=f"Full Live Model Catalog ({len(payload['data'])} models)")
-        table.add_column("Model ID")
-        table.add_column("Providers")
-        table.add_column("Owned By")
-        for item in payload["data"]:
-            providers = ", ".join(item.get("providers", []))
-            table.add_row(item["id"], providers, str(item.get("owned_by", "")))
-        console.print(table)
-
-    asyncio.run(_run())
+    for err in errors:
+        console.print(f"[yellow]Provider fetch warning ({err})[/yellow]")
+    _render_degraded_providers(cfg.degraded_providers)
 
 
 @app.command()
 def probe(
-    config_path: Path = typer.Option(Path("gateway.yaml"), help="Path to gateway.yaml."),
-    env_path: Path = typer.Option(Path(".env"), help="Path to .env file."),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(Path(".env"), "--env-path", "--env", help="Path to .env file."),
 ) -> None:
     """Run a non-destructive GET /models check across every configured key."""
     cfg = load_config(config_path=config_path, env_path=env_path)
+    rows, _ = asyncio.run(_run_probe(cfg))
 
-    async def _run() -> None:
-        table = Table(title="Upstream Key Probe (GET /models)")
-        table.add_column("Slot ID")
-        table.add_column("Provider")
-        table.add_column("Masked Key")
-        table.add_column("Status")
-        table.add_column("Model Count")
+    table = Table(title="Upstream Key Probe (GET /models)")
+    table.add_column("Slot ID")
+    table.add_column("Provider")
+    table.add_column("Masked Key")
+    table.add_column("Status")
+    table.add_column("Model Count")
+    for row in rows:
+        table.add_row(
+            row["slot_id"],
+            row["provider"],
+            row["masked_key"],
+            row["status"],
+            row["model_count"],
+        )
+    console.print(table)
+    _render_degraded_providers(cfg.degraded_providers)
 
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            for acc in cfg.accounts:
-                url = f"{acc.base_url.rstrip('/')}/models"
-                try:
-                    resp = await client.get(url, headers={"Authorization": f"Bearer {acc.api_key}"})
-                    count = str(len(resp.json().get("data", []))) if resp.status_code == 200 else "-"
-                    table.add_row(acc.id, acc.provider, acc.masked_key, str(resp.status_code), count)
-                except Exception as exc:
-                    table.add_row(acc.id, acc.provider, acc.masked_key, f"ERR: {exc}", "-")
 
-        console.print(table)
+@provider_app.command("list")
+def provider_list(
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print providers as JSON."),
+) -> None:
+    """List configured ProviderRegistry providers and their adapter protocols."""
+    try:
+        raw_yaml = _load_yaml_mapping(config_path, required=False)
+        registry, _ = ProviderRegistry.from_yaml_dict(raw_yaml)
+    except (ValidationError, ValueError, yaml.YAMLError) as exc:
+        console.print(f"[red]Error loading provider registry: {scrub_secrets(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
 
-    asyncio.run(_run())
+    specs = registry.all_specs()
+    if json_output:
+        payload = {
+            "providers": [
+                {
+                    "slug": spec.slug,
+                    "protocol": spec.protocol,
+                    "base_url": spec.base_url,
+                    "url_template": spec.url_template,
+                    "env_vars": list(spec.env_vars),
+                    "required_env_vars": list(spec.required_env_vars),
+                    "allow_local": spec.allow_local,
+                }
+                for spec in specs
+            ]
+        }
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    table = Table(title="Configured Providers (ProviderRegistry)")
+    table.add_column("Slug")
+    table.add_column("Protocol")
+    table.add_column("Base URL / Template")
+    table.add_column("Env Vars")
+    table.add_column("Required Vars")
+    for spec in specs:
+        table.add_row(
+            spec.slug,
+            spec.protocol,
+            spec.base_url or spec.url_template or spec.url_env_var or "-",
+            ", ".join(spec.env_vars) or "-",
+            ", ".join(spec.required_env_vars) or "-",
+        )
+    console.print(table)
+
+
+@provider_app.command("add")
+def provider_add(
+    slug: str = typer.Option(..., "--slug", help="Provider slug (lowercase letters, digits, hyphens)."),
+    base_url: str = typer.Option(..., "--base-url", help="Upstream provider base URL."),
+    env_var: str | None = typer.Option(
+        None, "--env-var", help="API key environment variable name (e.g. DEEPINFRA_API_KEYS)."
+    ),
+    protocol: str = typer.Option("openai-compat", "--protocol", help="Allowlisted adapter protocol."),
+    auth_type: str | None = typer.Option(
+        None, "--auth-type", help="Auth header type (bearer, x-api-key, api-key, none)."
+    ),
+    rpm: int = typer.Option(30, "--rpm", min=0, help="Default requests per minute per key."),
+    tpm: int = typer.Option(200000, "--tpm", min=0, help="Default tokens per minute per key."),
+    rpd: int = typer.Option(5000, "--rpd", min=0, help="Default requests per day per key."),
+    context_window: int = typer.Option(131072, "--context-window", min=1, help="Default context window."),
+    allow_local: bool = typer.Option(
+        False, "--allow-local", help="Allow local/loopback HTTP provider endpoints."
+    ),
+    apply: bool = typer.Option(
+        False, "--apply/--dry-run", help="Write changes atomically to disk (default: dry-run preview)."
+    ),
+    prompt_key: bool = typer.Option(
+        False,
+        "--prompt-key/--scaffold-only",
+        help="Prompt interactively for initial API key with hidden input instead of placeholder.",
+    ),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(Path(".env"), "--env-path", "--env", help="Path to .env file."),
+) -> None:
+    """Validate and scaffold a Tier 2 provider into gateway.yaml and .env (secret-blind)."""
+    if prompt_key and not apply:
+        console.print("[red]Error: --prompt-key requires --apply (use --scaffold-only for dry-run).[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        _assert_not_symlink(config_path, "config file")
+        _assert_not_symlink(env_path, ".env file")
+        raw_yaml = _load_yaml_mapping(config_path, required=False)
+        _, existing_schema = ProviderRegistry.from_yaml_dict(raw_yaml)
+        cleaned_slug, primary_env_var, env_vars, validated_url = _validate_provider_add_inputs(
+            slug=slug,
+            base_url=base_url,
+            env_var=env_var,
+            protocol=protocol,
+            auth_type=auth_type,
+            allow_local=allow_local,
+            gateway_port=existing_schema.server.port,
+            allowed_cidrs=tuple(existing_schema.server.allowed_local_cidrs),
+        )
+    except (ValidationError, SSRFBlockedError, ValueError, yaml.YAMLError) as exc:
+        console.print(f"[red]Validation failed: {scrub_secrets(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    env_prefix = cleaned_slug.upper().replace("-", "_")
+    provider_entry: dict[str, Any] = {
+        "protocol": protocol,
+        "base_url": validated_url,
+        "url_env_var": f"{env_prefix}_BASE_URL",
+        "env_vars": env_vars,
+        "defaults": {
+            "rpm": rpm,
+            "tpm": tpm,
+            "rpd": rpd,
+            "context_window": context_window,
+        },
+    }
+    if allow_local:
+        provider_entry["allow_local"] = True
+    if auth_type is not None:
+        provider_entry["auth_type"] = auth_type
+
+    updated_yaml = dict(raw_yaml)
+    providers_section = dict(updated_yaml.get("providers") or {})
+    providers_section[cleaned_slug] = provider_entry
+    updated_yaml["providers"] = providers_section
+
+    try:
+        ProviderRegistry.from_yaml_dict(updated_yaml)
+    except (ValidationError, ValueError) as exc:
+        console.print(f"[red]Resulting YAML schema invalid: {scrub_secrets(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    snippet = yaml.safe_dump({"providers": {cleaned_slug: provider_entry}}, sort_keys=False)
+
+    if not apply:
+        console.print(f"[bold]Dry-run preview for provider '{cleaned_slug}' (no files modified):[/bold]")
+        console.print(Syntax(snippet.rstrip(), "yaml"))
+        console.print(f".env scaffold line: # {primary_env_var}=\"\"")
+        console.print("Re-run with --apply to write changes atomically.")
+        return
+
+    secret_value: str | None = None
+    if prompt_key:
+        entered = typer.prompt(f"Enter API key for {primary_env_var}", hide_input=True).strip()
+        if not entered or any(ch in entered for ch in ("\r", "\n", "\x00", '"', "'")):
+            console.print("[red]Error: invalid or empty API key input.[/red]")
+            raise typer.Exit(code=1)
+        secret_value = entered
+
+    try:
+        yaml_text = yaml.safe_dump(updated_yaml, sort_keys=False, default_flow_style=False)
+        env_text, env_preview = _render_dotenv_update(env_path, primary_env_var, secret_value)
+        _atomic_write_text(config_path, yaml_text)
+        _atomic_write_text(env_path, env_text, mode=0o600)
+    except (OSError, ValueError) as exc:
+        console.print(f"[red]Failed to write files: {scrub_secrets(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]Added provider '{cleaned_slug}' to {config_path}.[/green]")
+    console.print(f"[green]Updated {env_path} ({env_preview}).[/green]")
+
+
+@provider_app.command("validate")
+def provider_validate(
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(Path(".env"), "--env-path", "--env", help="Path to .env file."),
+    probe_upstream: bool = typer.Option(
+        False, "--probe", help="Run hardened GET /models probe against configured providers."
+    ),
+    provider_slug: str | None = typer.Option(
+        None, "--provider", help="Optional provider slug filter."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Print validation report as JSON."),
+) -> None:
+    """Validate gateway.yaml schema, .env syntax, URL safety, symlinks, and optional probe."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    probe_rows: list[dict[str, str]] = []
+    registry: ProviderRegistry | None = None
+    server: ServerSettings | None = None
+    env_map: dict[str, str] = {}
+    accounts: list[AccountSlot] = []
+    degraded: list[DegradedProvider] = []
+
+    try:
+        raw_yaml = _load_yaml_mapping(config_path, required=True)
+        registry, yaml_schema = ProviderRegistry.from_yaml_dict(raw_yaml)
+    except (FileNotFoundError, ValidationError, ValueError, yaml.YAMLError) as exc:
+        errors.append(f"gateway.yaml validation error: {scrub_secrets(str(exc))}")
+        yaml_schema = None
+
+    env_errors, env_warnings = audit_dotenv_syntax(env_path)
+    errors.extend(env_errors)
+    warnings.extend(env_warnings)
+
+    if registry is not None and yaml_schema is not None:
+        env_map = merge_env(
+            env_path if (env_path.exists() and not env_path.is_symlink()) else None,
+            process_env={},
+            extra_runtime_vars=registry.runtime_env_vars(),
+        )
+        server = _build_server_settings(yaml_schema.server, env_map)
+        if provider_slug is not None and registry.get_spec(provider_slug) is None:
+            errors.append(f"Provider '{provider_slug}' is not registered in {config_path}")
+
+        errors.extend(_validate_registry_urls(registry, server, env_map))
+
+        if not env_errors:
+            try:
+                accounts, degraded = resolve_accounts(env_map, registry=registry, server=server)
+                for item in degraded:
+                    warnings.append(
+                        f"Degraded provider '{item.provider}': {scrub_secrets(item.reason)}"
+                    )
+            except (SSRFBlockedError, ValueError) as exc:
+                errors.append(f"Account resolution failed: {scrub_secrets(str(exc))}")
+
+    if probe_upstream and not errors and registry is not None and server is not None:
+        cfg = GatewayConfig(
+            server=server,
+            client_keys=set(),
+            accounts=accounts,
+            provider_defaults={},
+            model_limits={},
+            langfuse=LangfuseSettings(enabled=False),
+            providers=registry.specs_dict(),
+            degraded_providers=degraded,
+        )
+        matching_accounts = [
+            acc for acc in accounts if provider_slug is None or acc.provider == provider_slug
+        ]
+        if not matching_accounts:
+            errors.append(
+                f"No active accounts found to probe"
+                + (f" for provider '{provider_slug}'" if provider_slug else "")
+            )
+        else:
+            probe_rows, all_ok = asyncio.run(_run_probe(cfg, provider_filter=provider_slug))
+            if not all_ok:
+                errors.append("One or more upstream provider probes failed")
+
+    report = {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "probed": probe_rows,
+    }
+
+    if json_output:
+        typer.echo(json.dumps(report, indent=2))
+    else:
+        for warning in warnings:
+            console.print(f"[yellow]WARN: {warning}[/yellow]")
+        for err in errors:
+            console.print(f"[red]FAIL: {err}[/red]")
+        if probe_rows:
+            probe_table = Table(title="Provider Validate Probe")
+            probe_table.add_column("Slot ID")
+            probe_table.add_column("Provider")
+            probe_table.add_column("Status")
+            probe_table.add_column("Model Count")
+            for row in probe_rows:
+                probe_table.add_row(
+                    row["slot_id"], row["provider"], row["status"], row["model_count"]
+                )
+            console.print(probe_table)
+        if not errors:
+            console.print("[green]Validation passed.[/green]")
+
+    if errors:
+        raise typer.Exit(code=1)
