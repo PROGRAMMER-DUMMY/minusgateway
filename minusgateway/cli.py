@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 from typing import Any
 
@@ -39,6 +40,22 @@ from minusgateway.security import (
     build_hardened_async_client,
     scrub_secrets,
     validate_provider_url,
+)
+from minusgateway.tui.app import MinusGatewayTuiApp
+from minusgateway.tui.client import GatewayTuiClient
+from minusgateway.tui.state import (
+    TuiSnapshot,
+    event_row_from_dict,
+    filter_account_slots,
+    filter_model_pools,
+    format_circuit_badge,
+    format_compact_number,
+    format_connection_badge,
+    format_cooldown,
+    format_ms,
+    format_quota_triplet,
+    format_uptime,
+    snapshot_to_json_dict,
 )
 
 app = typer.Typer(help="Unified OpenAI-compatible multi-key pooling gateway.")
@@ -944,3 +961,227 @@ def provider_validate(
 
     if errors:
         raise typer.Exit(code=1)
+
+
+def _resolve_tui_base_url(cfg: GatewayConfig, url: str | None) -> str:
+    if url is not None and url.strip():
+        return url.strip().rstrip("/")
+    host = cfg.server.host.strip()
+    if host in ("", "0.0.0.0"):
+        connect_host = "127.0.0.1"
+    elif host == "::":
+        connect_host = "[::1]"
+    elif ":" in host and not host.startswith("["):
+        connect_host = f"[{host}]"
+    else:
+        connect_host = host
+    return f"http://{connect_host}:{cfg.server.port}"
+
+
+def _resolve_tui_api_key(cfg: GatewayConfig, api_key: str | None) -> str | None:
+    if api_key is not None:
+        cleaned = api_key.strip()
+        return cleaned or None
+    if cfg.admin_keys:
+        return sorted(cfg.admin_keys)[0]
+    if cfg.client_keys:
+        return sorted(cfg.client_keys)[0]
+    return None
+
+
+def _is_tui_interactive_tty() -> bool:
+    term = os.environ.get("TERM", "").strip().lower()
+    return bool(sys.stdout.isatty() and sys.stdin.isatty() and term != "dumb")
+
+
+def _build_tui_client(
+    *,
+    base_url: str,
+    api_key: str | None,
+    cfg: GatewayConfig,
+    offline: bool,
+) -> GatewayTuiClient:
+    return GatewayTuiClient(
+        base_url=base_url,
+        api_key=api_key,
+        sqlite_path=cfg.server.sqlite_path,
+        config=cfg,
+        force_offline=offline,
+    )
+
+
+async def _fetch_oneshot_tui_snapshot(client: GatewayTuiClient) -> TuiSnapshot:
+    async with client:
+        snapshot = await client.fetch_snapshot()
+        if snapshot.mode == "LIVE" and not snapshot.events:
+            raw_events = await client.fetch_recent_events(tail=25)
+            snapshot.events = [event_row_from_dict(item) for item in raw_events]
+        return snapshot
+
+
+def _render_tui_plain(snapshot: TuiSnapshot, *, no_color: bool) -> None:
+    term = os.environ.get("TERM", "").strip().lower()
+    disable_color = no_color or bool(os.environ.get("NO_COLOR")) or (term == "dumb")
+    plain_console = Console(no_color=disable_color, highlight=not disable_color)
+
+    badge = format_connection_badge(snapshot.mode)
+    req_str = str(snapshot.requests_total) if snapshot.requests_total is not None else "n/a"
+    fail_str = str(snapshot.failovers_total) if snapshot.failovers_total is not None else "n/a"
+    inflight_str = str(snapshot.active_requests) if snapshot.active_requests is not None else "n/a"
+    models_cnt = snapshot.catalog_model_count if snapshot.catalog_model_count is not None else len(snapshot.model_pools)
+    plain_console.print(
+        f"{badge} | url={snapshot.base_url or 'local'} | pt_date={snapshot.pt_date or '-'} | "
+        f"uptime={format_uptime(snapshot.uptime_seconds)} | models={models_cnt} | "
+        f"requests={req_str} | failovers={fail_str} | inflight={inflight_str}",
+        markup=False,
+    )
+
+    if snapshot.degraded_providers:
+        deg_table = Table(title="Degraded Providers")
+        deg_table.add_column("Provider")
+        deg_table.add_column("Reason")
+        deg_table.add_column("Missing Vars")
+        for item in snapshot.degraded_providers:
+            deg_table.add_row(item.provider, item.reason, ", ".join(item.missing_vars) or "-")
+        plain_console.print(deg_table)
+
+    pools = filter_model_pools(snapshot, show_all=True)
+    pool_table = Table(title=f"Model Pools ({len(pools)})")
+    pool_table.add_column("Model")
+    pool_table.add_column("Providers")
+    pool_table.add_column("RPM")
+    pool_table.add_column("TPM")
+    pool_table.add_column("RPD")
+    pool_table.add_column("Tokens")
+    pool_table.add_column("InFlight")
+    pool_table.add_column("Circuit")
+    pool_table.add_column("Cooldown")
+    for row in pools:
+        pool_table.add_row(
+            row.model,
+            ", ".join(row.providers) or "-",
+            format_quota_triplet(row.rpm_used, row.rpm_limit, row.rpm_remaining),
+            format_quota_triplet(row.tpm_used, row.tpm_limit, row.tpm_remaining, compact=True),
+            format_quota_triplet(row.rpd_used, row.rpd_limit, row.rpd_remaining),
+            format_compact_number(row.daily_tokens_used),
+            "n/a" if row.in_flight is None else str(row.in_flight),
+            format_circuit_badge(row.circuit_state),
+            format_cooldown(row.cooldown_seconds),
+        )
+    plain_console.print(pool_table)
+
+    slots = filter_account_slots(snapshot, show_all=True)
+    slot_table = Table(title=f"Account Slots ({len(slots)})")
+    slot_table.add_column("Slot")
+    slot_table.add_column("Provider")
+    slot_table.add_column("Model")
+    slot_table.add_column("RPM")
+    slot_table.add_column("TPM")
+    slot_table.add_column("RPD")
+    slot_table.add_column("Tokens")
+    slot_table.add_column("InFlight")
+    slot_table.add_column("Circuit")
+    slot_table.add_column("Cooldown")
+    for row in slots:
+        slot_table.add_row(
+            row.slot_id,
+            row.provider,
+            row.model,
+            format_quota_triplet(row.rpm_used, row.rpm_limit, row.rpm_remaining),
+            format_quota_triplet(row.tpm_used, row.tpm_limit, row.tpm_remaining, compact=True),
+            format_quota_triplet(row.rpd_used, row.rpd_limit, row.rpd_remaining),
+            format_compact_number(row.daily_tokens_used),
+            "n/a" if row.in_flight is None else str(row.in_flight),
+            format_circuit_badge(row.circuit_state),
+            format_cooldown(row.cooldown_seconds, row.cooldown_reason),
+        )
+    plain_console.print(slot_table)
+
+    if snapshot.events:
+        ev_table = Table(title=f"Recent Events ({len(snapshot.events)})")
+        ev_table.add_column("Time")
+        ev_table.add_column("Event")
+        ev_table.add_column("Provider")
+        ev_table.add_column("Slot")
+        ev_table.add_column("Model")
+        ev_table.add_column("Status")
+        ev_table.add_column("Detail")
+        for ev in snapshot.events[-20:]:
+            detail = (
+                f"cd {format_cooldown(ev.cooldown_seconds)}"
+                if ev.cooldown_seconds
+                else (format_ms(ev.latency_ms) if ev.latency_ms is not None else (ev.reason or "-"))
+            )
+            ev_table.add_row(
+                ev.timestamp_str,
+                ev.event_type,
+                ev.provider or "-",
+                ev.account_id or "-",
+                ev.model or "-",
+                str(ev.status_code) if ev.status_code else "-",
+                detail,
+            )
+        plain_console.print(ev_table)
+
+    if snapshot.error_message:
+        plain_console.print(f"Note: {snapshot.error_message}", markup=False)
+
+
+@app.command()
+def tui(
+    url: str | None = typer.Option(
+        None, "--url", help="Gateway base URL (defaults to GATEWAY_HOST/GATEWAY_PORT)."
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="Gateway Bearer key (auto-reads from .env client keys if omitted)."
+    ),
+    plain: bool = typer.Option(
+        False, "--plain", help="Render non-interactive Rich/ASCII tables and exit."
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Print snapshot as pure JSON (zero ANSI) and exit."
+    ),
+    offline: bool = typer.Option(
+        False, "--offline", help="Read local SQLite ledger read-only without HTTP requests."
+    ),
+    refresh: float = typer.Option(
+        1.0, "--refresh", min=0.2, help="Dashboard refresh interval in seconds."
+    ),
+    no_color: bool = typer.Option(
+        False, "--no-color", help="Disable terminal color output."
+    ),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(
+        Path(".env"), "--env-path", "--env", help="Path to .env file."
+    ),
+) -> None:
+    """Launch the hybrid live/offline observability TUI dashboard."""
+    cfg = load_config(config_path=config_path, env_path=env_path)
+    resolved_url = _resolve_tui_base_url(cfg, url)
+    resolved_key = _resolve_tui_api_key(cfg, api_key)
+    client = _build_tui_client(
+        base_url=resolved_url,
+        api_key=resolved_key,
+        cfg=cfg,
+        offline=offline,
+    )
+
+    if json_output:
+        snapshot = asyncio.run(_fetch_oneshot_tui_snapshot(client))
+        typer.echo(json.dumps(snapshot_to_json_dict(snapshot), indent=2))
+        return
+
+    if plain or not _is_tui_interactive_tty():
+        snapshot = asyncio.run(_fetch_oneshot_tui_snapshot(client))
+        _render_tui_plain(snapshot, no_color=no_color)
+        return
+
+    tui_app = MinusGatewayTuiApp(
+        client=client,
+        refresh_interval=refresh,
+        initial_offline=offline,
+        no_color=no_color,
+    )
+    tui_app.run()

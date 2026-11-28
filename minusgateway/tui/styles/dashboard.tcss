@@ -1,0 +1,206 @@
+/* Layout and token-based styling for the minusgateway TUI dashboard. */
+
+Screen {
+    background: $background;
+    color: $text;
+}
+
+.hidden {
+    display: none;
+}
+
+#min-size-overlay {
+    width: 100%;
+    height: 100%;
+    align: center middle;
+    padding: 1 2;
+}
+
+#min-size-box {
+    width: auto;
+    max-width: 64;
+    height: auto;
+    border: round $warning;
+    background: $surface;
+    padding: 1 2;
+    text-align: center;
+}
+
+#main-workspace {
+    width: 100%;
+    height: 100%;
+    layout: vertical;
+}
+
+#status-bar {
+    height: 1;
+    width: 100%;
+    background: $panel;
+    color: $text;
+    padding: 0 1;
+}
+
+#degraded-banner {
+    height: auto;
+    max-height: 3;
+    width: 100%;
+    background: $warning 18%;
+    color: $text;
+    border-left: heavy $warning;
+    padding: 0 1;
+}
+
+#filter-bar {
+    height: 3;
+    width: 100%;
+    background: $surface;
+    padding: 0 1;
+}
+
+#filter-input {
+    width: 100%;
+}
+
+#tab-bar {
+    height: 1;
+    width: 100%;
+    background: $surface;
+    color: $text-muted;
+    padding: 0 1;
+}
+
+#body-grid {
+    width: 100%;
+    height: 1fr;
+    padding: 0 1;
+}
+
+.layout-wide #body-grid {
+    layout: horizontal;
+}
+
+.layout-wide #left-pane {
+    width: 46%;
+    height: 100%;
+    padding: 0 1 0 0;
+    layout: vertical;
+}
+
+.layout-wide #right-pane {
+    width: 1fr;
+    height: 100%;
+    layout: vertical;
+}
+
+.layout-compact #body-grid {
+    layout: vertical;
+}
+
+.layout-compact #left-pane {
+    width: 100%;
+    height: 1fr;
+    layout: vertical;
+}
+
+.layout-compact #right-pane {
+    width: 100%;
+    height: 1fr;
+    layout: vertical;
+}
+
+.section-card {
+    border: round $border;
+    background: $surface;
+    padding: 0;
+    margin-bottom: 0;
+}
+
+#pools-section {
+    height: 1fr;
+}
+
+#latency-panel {
+    height: 6;
+    border: round $border;
+    background: $surface;
+    padding: 0 1;
+    margin-top: 1;
+}
+
+#slots-section {
+    height: 1fr;
+}
+
+#events-section {
+    height: 12;
+    margin-top: 1;
+}
+
+.layout-compact #events-section {
+    height: 1fr;
+    margin-top: 0;
+}
+
+.section-title {
+    height: 1;
+    width: 100%;
+    background: $panel;
+    color: $text;
+    text-style: bold;
+    padding: 0 1;
+}
+
+DataTable {
+    width: 100%;
+    height: 1fr;
+}
+
+DataTable > .datatable--header {
+    text-style: bold;
+    color: $text-muted;
+    background: $panel;
+}
+
+Sparkline {
+    height: 1;
+    width: 100%;
+}
+
+#latency-caption {
+    height: 1;
+    color: $text-muted;
+}
+
+.sparkline-row {
+    height: 1;
+    width: 100%;
+}
+
+.spark-label {
+    width: 10;
+    color: $text-muted;
+}
+
+.spark-widget {
+    width: 1fr;
+}
+
+HelpModal {
+    align: center middle;
+}
+
+#help-dialog {
+    width: 68;
+    max-width: 92%;
+    height: auto;
+    max-height: 28;
+    border: round $accent;
+    background: $surface;
+    padding: 1 2;
+}
+
+#help-title {
+    text-style: bold;
+    color: $accent;
+    margin-bottom: 1;
+}
