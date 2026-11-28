@@ -3,19 +3,14 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from pathlib import Path
 
-from minusgateway.models import AccountSlot
+from minusgateway.models import AccountSlot, DegradedProvider, ProviderSpec, ServerSettings
+from minusgateway.providers.registry import ProviderRegistry
+from minusgateway.security import validate_provider_url
 
-DEFAULT_PROVIDER_URLS: dict[str, str] = {
-    "gemini": "https://generativelanguage.googleapis.com/v1beta/openai/",
-    "nvidia": "https://integrate.api.nvidia.com/v1",
-    "groq": "https://api.groq.com/openai/v1",
-    "openrouter": "https://openrouter.ai/api/v1",
-    "cerebras": "https://api.cerebras.ai/v1",
-    "together": "https://api.together.xyz/v1",
-    "openai": "https://api.openai.com/v1",
-}
+DEFAULT_PROVIDER_URLS: dict[str, str] = ProviderRegistry.builtin().provider_urls()
 
 GATEWAY_RUNTIME_VARS: tuple[str, ...] = (
     "GATEWAY_API_KEY",
@@ -28,6 +23,7 @@ GATEWAY_RUNTIME_VARS: tuple[str, ...] = (
     "LANGFUSE_PUBLIC_KEY",
     "LANGFUSE_SECRET_KEY",
     "LANGFUSE_BASE_URL",
+    "LANGFUSE_CAPTURE_CONTENT",
 )
 
 
@@ -54,12 +50,13 @@ def merge_env(
     env_path: Path | None = None,
     process_env: dict[str, str] | None = None,
     include_os_provider_keys: bool = False,
+    extra_runtime_vars: Iterable[str] = (),
 ) -> dict[str, str]:
     """Load .env values and apply safe process environment overrides.
 
-    When a .env file exists, unrelated provider keys sitting in the host shell
-    (e.g. a global OPENROUTER_API_KEY or OPENAI_API_KEY) are NOT imported unless
-    GATEWAY_INCLUDE_OS_ENV=true or include_os_provider_keys=True.
+    When a .env file exists, unrelated provider API keys sitting in the host shell
+    are not imported unless GATEWAY_INCLUDE_OS_ENV=true or include_os_provider_keys=True,
+    while gateway runtime vars and provider url/required env vars are allowed through.
     """
     has_env_file = env_path is not None and env_path.exists()
     merged = read_dotenv_map(env_path)
@@ -75,7 +72,9 @@ def merge_env(
             if val is not None:
                 merged[key] = val
     else:
-        for key in GATEWAY_RUNTIME_VARS:
+        builtin_runtime_vars = ProviderRegistry.builtin().runtime_env_vars()
+        allowed_vars = dict.fromkeys([*GATEWAY_RUNTIME_VARS, *builtin_runtime_vars, *extra_runtime_vars])
+        for key in allowed_vars:
             if key in source and source[key] is not None:
                 merged[key] = source[key]
     return merged
@@ -114,115 +113,160 @@ def extract_client_keys(env_map: dict[str, str]) -> set[str]:
     return keys
 
 
-def parse_extra_openai_providers(env_map: dict[str, str]) -> list[AccountSlot]:
+def parse_extra_openai_providers(
+    env_map: dict[str, str],
+    *,
+    registry: ProviderRegistry | None = None,
+    server: ServerSettings | None = None,
+) -> list[AccountSlot]:
     """Parse EXTRA_OPENAI_PROVIDERS entries formatted as 'provider|base_url|key'."""
+    active_registry = registry or ProviderRegistry.builtin()
     slots: list[AccountSlot] = []
     seen: set[tuple[str, str]] = set()
     for idx, item in enumerate(split_csv_items(env_map.get("EXTRA_OPENAI_PROVIDERS"))):
         parts = [p.strip() for p in item.split("|")]
         if len(parts) < 3 or not parts[0] or not parts[1] or not parts[2]:
             continue
-        provider, base_url, api_key = parts[0].lower(), parts[1], parts[2]
+        provider, raw_base_url, api_key = parts[0].lower(), parts[1], parts[2]
         group = parts[3] if len(parts) >= 4 and parts[3] else f"{provider}-proj-{idx}"
         dedupe_key = (provider, api_key)
         if dedupe_key in seen:
             continue
+        spec = active_registry.get_spec(provider)
+        allow_local = (spec.allow_local if spec else False) or (
+            server.allow_local_providers if server else False
+        )
+        validated_url = validate_provider_url(
+            raw_base_url,
+            allow_local=allow_local,
+            gateway_port=server.port if server else None,
+            allowed_cidrs=server.allowed_local_cidrs if server else (),
+        )
         seen.add(dedupe_key)
         slots.append(
             AccountSlot(
                 id=f"{provider}-{idx}",
                 provider=provider,
-                base_url=base_url,
+                base_url=validated_url,
                 api_key=api_key,
                 quota_group=group,
                 priority=2,
                 source_var="EXTRA_OPENAI_PROVIDERS",
+                protocol=spec.protocol if spec else "openai-compat",
             )
         )
     return slots
 
 
-def _collect_provider_entries(
-    env_map: dict[str, str],
-    provider: str,
-    var_names: tuple[str, ...],
+def _collect_key_tokens(env_map: dict[str, str], var_names: tuple[str, ...]) -> list[tuple[str, str]]:
+    """Collect (var_name, raw_entry) tuples in order across provider env vars."""
+    entries: list[tuple[str, str]] = []
+    for var_name in var_names:
+        for raw_entry in split_csv_items(env_map.get(var_name)):
+            entries.append((var_name, raw_entry))
+    return entries
+
+
+def _collect_provider_slots(
+    *,
+    spec: ProviderSpec,
+    entries: list[tuple[str, str]],
     base_url: str,
-    priority: int,
 ) -> list[AccountSlot]:
     slots: list[AccountSlot] = []
     seen_keys: set[str] = set()
     slot_idx = 0
 
-    for var_name in var_names:
-        for raw_entry in split_csv_items(env_map.get(var_name)):
-            group, api_key = parse_tagged_key_entry(
-                raw_entry=raw_entry,
-                provider=provider,
-                index=slot_idx,
+    for var_name, raw_entry in entries:
+        group, api_key = parse_tagged_key_entry(
+            raw_entry=raw_entry,
+            provider=spec.slug,
+            index=slot_idx,
+        )
+        if not api_key or api_key in seen_keys:
+            continue
+        seen_keys.add(api_key)
+        slots.append(
+            AccountSlot(
+                id=f"{spec.slug}-{slot_idx}",
+                provider=spec.slug,
+                base_url=base_url,
+                api_key=api_key,
+                quota_group=group,
+                priority=spec.priority,
+                source_var=var_name,
+                protocol=spec.protocol,
             )
-            if not api_key or api_key in seen_keys:
-                continue
-            seen_keys.add(api_key)
-            slots.append(
-                AccountSlot(
-                    id=f"{provider}-{slot_idx}",
-                    provider=provider,
-                    base_url=base_url,
-                    api_key=api_key,
-                    quota_group=group,
-                    priority=priority,
-                    source_var=var_name,
-                )
-            )
-            slot_idx += 1
+        )
+        slot_idx += 1
 
     return slots
 
 
-def extract_accounts(env_map: dict[str, str]) -> list[AccountSlot]:
-    """Build deduplicated provider account slots from .env variables."""
+def resolve_accounts(
+    env_map: dict[str, str],
+    *,
+    registry: ProviderRegistry | None = None,
+    server: ServerSettings | None = None,
+) -> tuple[list[AccountSlot], list[DegradedProvider]]:
+    """Resolve active AccountSlots and DegradedProvider diagnostics using ProviderRegistry."""
+    active_registry = registry or ProviderRegistry.builtin()
     accounts: list[AccountSlot] = []
+    degraded: list[DegradedProvider] = []
 
-    gemini_url = env_map.get("GEMINI_API_URL") or DEFAULT_PROVIDER_URLS["gemini"]
-    accounts.extend(
-        _collect_provider_entries(
-            env_map=env_map,
-            provider="gemini",
-            var_names=("GEMINI_API_KEYS", "GEMINI_API_KEY"),
-            base_url=gemini_url,
-            priority=1,
-        )
-    )
+    for spec in active_registry.all_specs():
+        entries = _collect_key_tokens(env_map, spec.env_vars)
+        if not entries:
+            continue
 
-    nvidia_url = env_map.get("NVIDIA_BASE_URL") or DEFAULT_PROVIDER_URLS["nvidia"]
-    accounts.extend(
-        _collect_provider_entries(
-            env_map=env_map,
-            provider="nvidia",
-            var_names=("NVIDIA_API_KEYS", "NVIDIA_API_KEY"),
-            base_url=nvidia_url,
-            priority=1,
-        )
-    )
-
-    for provider in ("groq", "openrouter", "cerebras", "together", "openai"):
-        upper = provider.upper()
-        default_url = DEFAULT_PROVIDER_URLS[provider]
-        base_url = env_map.get(f"{upper}_BASE_URL") or default_url
-        accounts.extend(
-            _collect_provider_entries(
-                env_map=env_map,
-                provider=provider,
-                var_names=(f"{upper}_API_KEYS", f"{upper}_API_KEY"),
-                base_url=base_url,
-                priority=1,
+        raw_url, missing_vars = active_registry.resolve_provider_url(spec, env_map)
+        source_var = entries[0][0]
+        if missing_vars:
+            degraded.append(
+                DegradedProvider(
+                    provider=spec.slug,
+                    reason=f"Missing required environment variable(s): {', '.join(missing_vars)}",
+                    missing_vars=missing_vars,
+                    source_var=source_var,
+                )
             )
+            continue
+
+        if not raw_url:
+            degraded.append(
+                DegradedProvider(
+                    provider=spec.slug,
+                    reason="No upstream base_url or url_env_var configured",
+                    missing_vars=(),
+                    source_var=source_var,
+                )
+            )
+            continue
+
+        allow_local = spec.allow_local or (server.allow_local_providers if server else False)
+        validated_url = validate_provider_url(
+            raw_url,
+            allow_local=allow_local,
+            gateway_port=server.port if server else None,
+            allowed_cidrs=server.allowed_local_cidrs if server else (),
         )
+        accounts.extend(_collect_provider_slots(spec=spec, entries=entries, base_url=validated_url))
 
     existing = {(acc.provider, acc.api_key) for acc in accounts}
-    for extra in parse_extra_openai_providers(env_map):
+    for extra in parse_extra_openai_providers(env_map, registry=active_registry, server=server):
         if (extra.provider, extra.api_key) not in existing:
             accounts.append(extra)
             existing.add((extra.provider, extra.api_key))
 
+    return accounts, degraded
+
+
+def extract_accounts(
+    env_map: dict[str, str],
+    *,
+    registry: ProviderRegistry | None = None,
+    server: ServerSettings | None = None,
+) -> list[AccountSlot]:
+    """Build deduplicated provider account slots from .env variables."""
+    accounts, _ = resolve_accounts(env_map, registry=registry, server=server)
     return accounts

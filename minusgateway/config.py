@@ -2,18 +2,28 @@
 
 from __future__ import annotations
 
+import logging
+import secrets
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from minusgateway.env_parser import extract_accounts, extract_client_keys, merge_env
+from minusgateway.env_parser import extract_client_keys, merge_env, resolve_accounts
 from minusgateway.models import (
     GatewayConfig,
     LangfuseSettings,
     ModelQuotaSpec,
     ServerSettings,
 )
+from minusgateway.providers.registry import (
+    NVIDIA_MODEL_PREFIXES,
+    ProviderRegistry,
+    ServerConfigYaml,
+)
+from minusgateway.security import is_loopback_bind_host
+
+logger = logging.getLogger("minusgateway.config")
 
 DEFAULT_PROVIDER_LIMITS: dict[str, dict[str, Any]] = {
     "gemini": {"rpm": 15, "tpm": 250000, "rpd": 500, "context_window": 1048576},
@@ -37,20 +47,6 @@ DEFAULT_MODEL_LIMITS: dict[str, dict[str, Any]] = {
     "models/gemini-embedding-001": {"rpm": 100, "tpm": 250000, "rpd": 1000, "context_window": 2048},
 }
 
-NVIDIA_MODEL_PREFIXES = (
-    "nvidia/",
-    "moonshotai/",
-    "mistralai/",
-    "z-ai/",
-    "minimaxai/",
-    "stepfun-ai/",
-    "poolside/",
-    "bigcode/",
-    "fastino/",
-    "snowflake/",
-    "google/gemma-3-",
-)
-
 
 def _parse_quota_spec(raw: dict[str, Any]) -> ModelQuotaSpec:
     return ModelQuotaSpec(
@@ -61,10 +57,22 @@ def _parse_quota_spec(raw: dict[str, Any]) -> ModelQuotaSpec:
     )
 
 
-def build_provider_defaults(raw_defaults: dict[str, Any] | None = None) -> dict[str, ModelQuotaSpec]:
-    """Merge YAML provider default limits with built-in defaults."""
-    merged = {**DEFAULT_PROVIDER_LIMITS, **(raw_defaults or {})}
-    return {provider: _parse_quota_spec(spec) for provider, spec in merged.items()}
+def build_provider_defaults(
+    raw_defaults: dict[str, Any] | None = None,
+    *,
+    registry: ProviderRegistry | None = None,
+) -> dict[str, ModelQuotaSpec]:
+    """Merge registry provider defaults and YAML provider_defaults."""
+    active_registry = registry or ProviderRegistry.builtin()
+    result: dict[str, ModelQuotaSpec] = {
+        provider: _parse_quota_spec(spec)
+        for provider, spec in DEFAULT_PROVIDER_LIMITS.items()
+    }
+    for spec in active_registry.all_specs():
+        result[spec.slug] = spec.defaults
+    for provider, raw_spec in (raw_defaults or {}).items():
+        result[provider] = _parse_quota_spec(raw_spec)
+    return result
 
 
 def build_model_limits(raw_limits: dict[str, Any] | None = None) -> dict[str, ModelQuotaSpec]:
@@ -73,46 +81,56 @@ def build_model_limits(raw_limits: dict[str, Any] | None = None) -> dict[str, Mo
     return {model_id: _parse_quota_spec(spec) for model_id, spec in merged.items()}
 
 
-def normalize_model_for_provider(provider: str, model: str) -> str:
-    """Normalize shorthand Gemini model IDs and strip optional 'provider:' prefix."""
-    if ":" in model:
-        prefix, rest = model.split(":", 1)
-        if prefix.lower() == provider:
-            model = rest
-    if provider == "gemini" and not model.startswith("models/"):
-        return f"models/{model}"
-    return model
+def normalize_model_for_provider(
+    provider: str,
+    model: str,
+    *,
+    registry: ProviderRegistry | None = None,
+) -> str:
+    """Normalize shorthand model IDs using the provider's spec and adapter."""
+    active_registry = registry or ProviderRegistry.builtin()
+    return active_registry.normalize_model(provider, model)
 
 
-def infer_provider_for_model(model: str, available_providers: set[str]) -> str | None:
+def infer_provider_for_model(
+    model: str,
+    available_providers: set[str],
+    *,
+    registry: ProviderRegistry | None = None,
+) -> str | None:
     """Infer upstream provider from a model identifier when catalog lookup misses."""
-    lower = model.lower()
-    if ":" in model:
-        prefix = model.split(":", 1)[0].lower()
-        if prefix in available_providers:
-            return prefix
+    active_registry = registry or ProviderRegistry.builtin()
+    return active_registry.infer_provider(model, available_providers)
 
-    if lower.startswith("models/") or lower.startswith("gemini-") or lower.startswith("gemma-"):
-        return "gemini" if "gemini" in available_providers else None
 
-    if lower.startswith(NVIDIA_MODEL_PREFIXES):
-        return "nvidia" if "nvidia" in available_providers else None
+def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str]) -> ServerSettings:
+    return ServerSettings(
+        host=env_map.get("GATEWAY_HOST") or server_yaml.host,
+        port=int(env_map.get("GATEWAY_PORT") or server_yaml.port),
+        sqlite_path=env_map.get("GATEWAY_SQLITE_PATH") or server_yaml.sqlite_path,
+        request_timeout_seconds=server_yaml.request_timeout_seconds,
+        stream_total_timeout_seconds=server_yaml.stream_total_timeout_seconds,
+        max_failover_attempts=server_yaml.max_failover_attempts,
+        catalog_ttl_seconds=server_yaml.catalog_ttl_seconds,
+        catalog_fetch_timeout_seconds=server_yaml.catalog_fetch_timeout_seconds,
+        max_request_body_bytes=server_yaml.max_request_body_bytes,
+        cors_origins=tuple(server_yaml.cors_origins),
+        allow_local_providers=server_yaml.allow_local_providers,
+        allowed_local_cidrs=tuple(server_yaml.allowed_local_cidrs),
+        metrics_enabled=server_yaml.metrics_enabled,
+    )
 
-    if lower.endswith(":free") or lower.startswith(
-        ("openrouter/", "openai/", "anthropic/", "deepseek/", "qwen/", "meta-llama/")
-    ):
-        if "openrouter" in available_providers:
-            return "openrouter"
 
-    if "/" in model:
-        for provider in ("nvidia", "openrouter", "groq", "together"):
-            if provider in available_providers:
-                return provider
-
-    for provider in ("gemini", "nvidia", "groq", "openrouter", "cerebras", "together", "openai"):
-        if provider in available_providers:
-            return provider
-    return None
+def _resolve_client_keys(env_map: dict[str, str], host: str) -> set[str]:
+    client_keys = extract_client_keys(env_map)
+    if client_keys:
+        return client_keys
+    if not is_loopback_bind_host(host):
+        raise ValueError(
+            f"Refusing to bind non-loopback host '{host}' without GATEWAY_API_KEY or GATEWAY_API_KEYS configured."
+        )
+    logger.warning("No GATEWAY_API_KEY configured on loopback host '%s'; generated ephemeral dev key.", host)
+    return {f"mgw-dev-{secrets.token_urlsafe(18)}"}
 
 
 def load_config(
@@ -121,34 +139,31 @@ def load_config(
     process_env: dict[str, str] | None = None,
     include_os_provider_keys: bool = False,
 ) -> GatewayConfig:
-    """Load gateway YAML config and merge dynamic .env account slots."""
+    """Load validated gateway YAML config and merge dynamic .env account slots."""
     cfg_path = Path(config_path)
     raw_yaml: dict[str, Any] = {}
     if cfg_path.exists():
-        raw_yaml = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if loaded is not None:
+            if not isinstance(loaded, dict):
+                raise ValueError(f"Invalid gateway config in {cfg_path}: top-level YAML must be a mapping")
+            raw_yaml = loaded
+
+    registry, yaml_schema = ProviderRegistry.from_yaml_dict(raw_yaml)
 
     resolved_env = Path(env_path) if env_path is not None else None
     env_map = merge_env(
         resolved_env,
         process_env=process_env,
         include_os_provider_keys=include_os_provider_keys,
+        extra_runtime_vars=registry.runtime_env_vars(),
     )
 
-    raw_server = raw_yaml.get("server", {})
-    server = ServerSettings(
-        host=env_map.get("GATEWAY_HOST") or str(raw_server.get("host", "127.0.0.1")),
-        port=int(env_map.get("GATEWAY_PORT") or raw_server.get("port", 8000)),
-        sqlite_path=env_map.get("GATEWAY_SQLITE_PATH") or str(raw_server.get("sqlite_path", "data/gateway_quotas.db")),
-        request_timeout_seconds=float(raw_server.get("request_timeout_seconds", 120.0)),
-        max_failover_attempts=int(raw_server.get("max_failover_attempts", 12)),
-        catalog_ttl_seconds=float(raw_server.get("catalog_ttl_seconds", 300.0)),
-    )
-
-    client_keys = extract_client_keys(env_map)
-    if not client_keys:
-        client_keys = {"mgw-local-dev-key"}
+    server = _build_server_settings(yaml_schema.server, env_map)
+    client_keys = _resolve_client_keys(env_map, server.host)
 
     lf_enabled_raw = env_map.get("LANGFUSE_ENABLED", "true").strip().lower()
+    lf_capture_raw = env_map.get("LANGFUSE_CAPTURE_CONTENT", "false").strip().lower()
     lf_pub = env_map.get("LANGFUSE_PUBLIC_KEY", "").strip()
     lf_sec = env_map.get("LANGFUSE_SECRET_KEY", "").strip()
     lf_url = env_map.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com").strip()
@@ -157,10 +172,11 @@ def load_config(
         public_key=lf_pub,
         secret_key=lf_sec,
         base_url=lf_url,
+        capture_content=lf_capture_raw in {"1", "true", "yes", "on"},
     )
 
-    accounts = extract_accounts(env_map)
-    provider_defaults = build_provider_defaults(raw_yaml.get("provider_defaults"))
+    accounts, degraded_providers = resolve_accounts(env_map, registry=registry, server=server)
+    provider_defaults = build_provider_defaults(raw_yaml.get("provider_defaults"), registry=registry)
     model_limits = build_model_limits(raw_yaml.get("model_limits"))
 
     return GatewayConfig(
@@ -170,4 +186,6 @@ def load_config(
         provider_defaults=provider_defaults,
         model_limits=model_limits,
         langfuse=langfuse,
+        providers=registry.specs_dict(),
+        degraded_providers=degraded_providers,
     )

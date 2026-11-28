@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from minusgateway.env_parser import (
     extract_accounts,
     extract_client_keys,
     merge_env,
     parse_tagged_key_entry,
     read_dotenv_map,
+    resolve_accounts,
     split_csv_items,
 )
+from minusgateway.security import SSRFBlockedError
 
 
 def test_split_csv_items_handles_quotes_and_spaces() -> None:
@@ -33,6 +37,7 @@ def test_extract_accounts_deduplicates_and_reads_extra_providers(tmp_path: Path)
                 'GEMINI_API_KEY="AIzaKey0"',
                 'GEMINI_API_KEYS="AIzaKey0,alice|AIzaKey1,alice|AIzaKey2,bob|AIzaKey3"',
                 'NVIDIA_API_KEY="nvapi-0, nvapi-1"',
+                'OPENCODE_API_KEY="oc_sk_test_0"',
                 'EXTRA_OPENAI_PROVIDERS="groq|https://api.groq.com/openai/v1|gsk_1"',
                 'GATEWAY_API_KEY="mgw-main"',
                 'GATEWAY_API_KEYS="mgw-main,mgw-voice"',
@@ -46,6 +51,7 @@ def test_extract_accounts_deduplicates_and_reads_extra_providers(tmp_path: Path)
 
     gemini_slots = [a for a in accounts if a.provider == "gemini"]
     nvidia_slots = [a for a in accounts if a.provider == "nvidia"]
+    opencode_slots = [a for a in accounts if a.provider == "opencode"]
     groq_slots = [a for a in accounts if a.provider == "groq"]
 
     assert [s.api_key for s in gemini_slots] == ["AIzaKey0", "AIzaKey1", "AIzaKey2", "AIzaKey3"]
@@ -56,6 +62,11 @@ def test_extract_accounts_deduplicates_and_reads_extra_providers(tmp_path: Path)
 
     assert [s.api_key for s in nvidia_slots] == ["nvapi-0", "nvapi-1"]
     assert [s.quota_group for s in nvidia_slots] == ["nvidia-proj-0", "nvidia-proj-1"]
+
+    assert len(opencode_slots) == 1
+    assert opencode_slots[0].base_url == "https://opencode.ai/inference/v1"
+    assert opencode_slots[0].api_key == "oc_sk_test_0"
+
     assert len(groq_slots) == 1
     assert groq_slots[0].base_url == "https://api.groq.com/openai/v1"
 
@@ -68,6 +79,7 @@ def test_merge_env_ignores_unconfigured_os_provider_keys_when_dotenv_exists(tmp_
 
     fake_os_env = {
         "OPENROUTER_API_KEY": "sk-or-should-not-leak",
+        "OPENCODE_API_KEY": "oc_sk_should_not_leak",
         "GATEWAY_PORT": "9001",
     }
 
@@ -78,4 +90,41 @@ def test_merge_env_ignores_unconfigured_os_provider_keys_when_dotenv_exists(tmp_
 
     merged_with_os = merge_env(env_file, process_env=fake_os_env, include_os_provider_keys=True)
     accounts_with_os = extract_accounts(merged_with_os)
-    assert {a.provider for a in accounts_with_os} == {"gemini", "openrouter"}
+    assert {a.provider for a in accounts_with_os} == {"gemini", "openrouter", "opencode"}
+
+
+def test_merge_env_imports_provider_required_and_url_vars_without_leaking_keys(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text('CLOUDFLARE_API_KEY="cfut_from_dotenv"', encoding="utf-8")
+
+    fake_os_env = {
+        "CLOUDFLARE_ACCOUNT_ID": "acct-from-os-env",
+        "OPENCODE_BASE_URL": "https://opencode.mock/inference/v1",
+        "OPENROUTER_API_KEY": "sk-or-should-not-leak",
+    }
+
+    merged = merge_env(env_file, process_env=fake_os_env)
+    accounts, degraded = resolve_accounts(merged)
+    assert degraded == []
+    assert len(accounts) == 1
+    assert accounts[0].provider == "cloudflare"
+    assert accounts[0].base_url == "https://api.cloudflare.com/client/v4/accounts/acct-from-os-env/ai/v1"
+    assert merged["OPENCODE_BASE_URL"] == "https://opencode.mock/inference/v1"
+    assert "OPENROUTER_API_KEY" not in merged
+
+
+def test_resolve_accounts_isolates_missing_required_vars_and_blocks_ssrf_urls() -> None:
+    accounts, degraded = resolve_accounts({"CLOUDFLARE_API_KEY": "cfut_missing_acct"})
+    assert accounts == []
+    assert len(degraded) == 1
+    assert degraded[0].provider == "cloudflare"
+    assert degraded[0].missing_vars == ("CLOUDFLARE_ACCOUNT_ID",)
+    assert degraded[0].source_var == "CLOUDFLARE_API_KEY"
+
+    with pytest.raises(SSRFBlockedError):
+        extract_accounts(
+            {
+                "GEMINI_API_KEY": "AIzaBadUrl",
+                "GEMINI_API_URL": "http://169.254.169.254/latest",
+            }
+        )

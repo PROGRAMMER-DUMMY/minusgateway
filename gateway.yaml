@@ -7,8 +7,47 @@ server:
   port: 8000
   sqlite_path: "data/gateway_quotas.db"
   request_timeout_seconds: 120.0
-  max_failover_attempts: 12
+  max_failover_attempts: 24
   catalog_ttl_seconds: 300.0
+
+# Declarative provider definitions (data-only YAML merged over built-in defaults).
+providers:
+  opencode:
+    protocol: "openai-compat"
+    base_url: "https://opencode.ai/inference/v1"
+    url_env_var: "OPENCODE_BASE_URL"
+    env_vars:
+      - "OPENCODE_API_KEYS"
+      - "OPENCODE_API_KEY"
+    infer_prefixes:
+      - "opencode/"
+      - "big-pickle"
+    infer_suffixes:
+      - "-free"
+    infer_priority: 45
+    defaults:
+      rpm: 20
+      tpm: 200000
+      rpd: 200
+      context_window: 200000
+  cloudflare:
+    protocol: "openai-compat"
+    url_template: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+    url_env_var: "CLOUDFLARE_BASE_URL"
+    env_vars:
+      - "CLOUDFLARE_API_KEYS"
+      - "CLOUDFLARE_API_KEY"
+    required_env_vars:
+      - "CLOUDFLARE_ACCOUNT_ID"
+    infer_prefixes:
+      - "@cf/"
+      - "@hf/"
+    infer_priority: 40
+    defaults:
+      rpm: 300
+      tpm: 250000
+      rpd: 1000
+      context_window: 131072
 
 # Default per-key rate limits when a catalog model has no explicit entry below.
 provider_defaults:
