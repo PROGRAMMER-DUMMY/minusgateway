@@ -1,15 +1,24 @@
-"""End-to-end FastAPI gateway tests for full live model catalog and key rotation."""
+"""End-to-end FastAPI gateway tests for control plane, SSE events, security, and key rotation."""
 
 from __future__ import annotations
 
+import ast
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import replace
 import json
+from pathlib import Path
+import re
 from typing import Any
 
 import httpx
+import pytest
 
+from minusgateway import __version__
 from minusgateway.app import create_app
 from minusgateway.catalog import ModelCatalog
 from minusgateway.config import load_config
+from minusgateway.models import GatewayConfig
 
 MOCK_GEMINI_MODELS = [
     {"id": "models/gemini-3.5-flash-lite", "object": "model", "owned_by": "google"},
@@ -30,22 +39,20 @@ MOCK_NVIDIA_MODELS = [
 ]
 
 
-def _build_test_config(tmp_path):
+def _build_test_config(tmp_path: Path, extra_env_lines: list[str] | None = None) -> GatewayConfig:
+    lines = [
+        'GATEWAY_API_KEY="mgw-test-key"',
+        'GATEWAY_SQLITE_PATH=":memory:"',
+        'LANGFUSE_ENABLED="false"',
+        'GEMINI_API_URL="https://gemini.mock/v1beta/openai/"',
+        'GEMINI_API_KEYS="AIzaMock0,AIzaMock1"',
+        'NVIDIA_BASE_URL="https://nvidia.mock/v1"',
+        'NVIDIA_API_KEY="nvapi-mock-0, nvapi-mock-1"',
+    ]
+    if extra_env_lines:
+        lines.extend(extra_env_lines)
     env_file = tmp_path / ".env"
-    env_file.write_text(
-        "\n".join(
-            [
-                'GATEWAY_API_KEY="mgw-test-key"',
-                'GATEWAY_SQLITE_PATH=":memory:"',
-                'LANGFUSE_ENABLED="false"',
-                'GEMINI_API_URL="https://gemini.mock/v1beta/openai/"',
-                'GEMINI_API_KEYS="AIzaMock0,AIzaMock1"',
-                'NVIDIA_BASE_URL="https://nvidia.mock/v1"',
-                'NVIDIA_API_KEY="nvapi-mock-0, nvapi-mock-1"',
-            ]
-        ),
-        encoding="utf-8",
-    )
+    env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return load_config(config_path="gateway.yaml", env_path=env_file, process_env={})
 
 
@@ -58,7 +65,147 @@ def _mock_models_route(request: httpx.Request) -> httpx.Response | None:
     return None
 
 
-async def test_auth_and_full_catalog_exposed_on_v1_models(tmp_path) -> None:
+def _parse_sse_events(raw_text: str) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    blocks = [block for block in raw_text.replace("\r\n", "\n").split("\n\n") if block.strip()]
+    for block in blocks:
+        ev_id: str | None = None
+        ev_name: str | None = None
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith(":"):
+                continue
+            if line.startswith("id:"):
+                ev_id = line[3:].strip()
+            elif line.startswith("event:"):
+                ev_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+        if data_lines:
+            events.append(
+                {
+                    "id": ev_id,
+                    "event": ev_name,
+                    "data": json.loads("\n".join(data_lines)),
+                }
+            )
+    return events
+
+
+def _assert_no_inline_imports(source_path: Path) -> None:
+    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for child in ast.walk(node):
+                assert not isinstance(child, (ast.Import, ast.ImportFrom)), (
+                    f"Inline import found inside {node.name} in {source_path}"
+                )
+
+
+def test_app_and_auth_have_no_inline_imports_or_em_dashes() -> None:
+    for path in (Path("minusgateway/app.py"), Path("minusgateway/auth.py"), Path(__file__)):
+        _assert_no_inline_imports(path)
+        text = path.read_text(encoding="utf-8")
+        assert "\u2014" not in text
+        assert "\u2013" not in text
+
+
+async def test_livez_readyz_and_health_auth_split_with_degraded_cloudflare(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_BASE_URL", raising=False)
+
+    cfg = _build_test_config(tmp_path, extra_env_lines=['CLOUDFLARE_API_KEY="cfut_missing_acct_99"'])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        models_resp = _mock_models_route(request)
+        if models_resp is not None:
+            return models_resp
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "model": "models/gemini-3.5-flash-lite",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+            },
+        )
+
+    app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.local"
+        ) as client:
+            live = await client.get("/livez")
+            assert live.status_code == 200
+            assert live.json() == {"status": "alive", "version": __version__}
+
+            ready = await client.get("/readyz")
+            assert ready.status_code == 200
+            assert ready.json() == {"status": "ready", "active_requests": 0}
+
+            health_anon = await client.get("/health")
+            assert health_anon.status_code == 200
+            assert health_anon.json() == {"status": "ok", "version": __version__}
+
+            health_bad = await client.get("/health", headers={"Authorization": "Bearer wrong"})
+            assert health_bad.status_code == 200
+            assert health_bad.json() == {"status": "ok", "version": __version__}
+
+            chat_resp = await client.post(
+                "/v1/chat/completions",
+                headers={"x-api-key": "mgw-test-key"},
+                json={
+                    "model": "models/gemini-3.5-flash-lite",
+                    "messages": [{"role": "user", "content": "ping"}],
+                },
+            )
+            assert chat_resp.status_code == 200
+
+            health_auth = await client.get("/health", headers={"x-api-key": "mgw-test-key"})
+            assert health_auth.status_code == 200
+            hdata = health_auth.json()
+            assert hdata["status"] == "ok"
+            assert hdata["version"] == __version__
+            assert hdata["providers"] == {"gemini": 2, "nvidia": 2}
+            assert hdata["catalog_model_count"] == 7
+            assert hdata["requests_total"] == 1
+            assert hdata["failovers_total"] == 0
+            assert hdata["active_requests"] == 0
+            assert hdata["langfuse_enabled"] is False
+            assert isinstance(hdata["uptime_seconds"], float)
+            assert hdata["degraded_providers"] == [
+                {
+                    "provider": "cloudflare",
+                    "reason": "Missing required environment variable(s): CLOUDFLARE_ACCOUNT_ID",
+                    "missing_vars": ["CLOUDFLARE_ACCOUNT_ID"],
+                    "source_var": "CLOUDFLARE_API_KEY",
+                }
+            ]
+
+            app.state.runtime.shutting_down = True
+            ready_down = await client.get("/readyz")
+            assert ready_down.status_code == 503
+            assert ready_down.json()["status"] == "shutting_down"
+            app.state.runtime.shutting_down = False
+
+    empty_env = tmp_path / "empty.env"
+    empty_env.write_text('GATEWAY_API_KEY="mgw-only-key"\nGATEWAY_SQLITE_PATH=":memory:"\n', encoding="utf-8")
+    empty_cfg = load_config(config_path="gateway.yaml", env_path=empty_env, process_env={})
+    empty_app = create_app(config=empty_cfg, transport=httpx.MockTransport(handler))
+    async with empty_app.router.lifespan_context(empty_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=empty_app), base_url="http://gateway.local"
+        ) as client:
+            ready_empty = await client.get("/readyz")
+            assert ready_empty.status_code == 503
+            assert ready_empty.json()["reason"] == "no_enabled_accounts"
+
+
+async def test_auth_and_full_catalog_exposed_on_v1_models_and_model_lookup(tmp_path: Path) -> None:
     cfg = _build_test_config(tmp_path)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -72,16 +219,13 @@ async def test_auth_and_full_catalog_exposed_on_v1_models(tmp_path) -> None:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://gateway.local"
         ) as client:
-            health = await client.get("/health")
-            assert health.status_code == 200
-            assert health.json()["providers"] == {"gemini": 2, "nvidia": 2}
-            assert health.json()["catalog_model_count"] == 7
-
             no_auth = await client.get("/v1/models")
             assert no_auth.status_code == 401
+            assert no_auth.json()["error"]["code"] == "missing_api_key"
 
             bad_auth = await client.get("/v1/models", headers={"Authorization": "Bearer wrong"})
             assert bad_auth.status_code == 401
+            assert bad_auth.json()["error"]["code"] == "invalid_api_key"
 
             ok_auth = await client.get("/v1/models", headers={"Authorization": "Bearer mgw-test-key"})
             assert ok_auth.status_code == 200
@@ -100,8 +244,379 @@ async def test_auth_and_full_catalog_exposed_on_v1_models(tmp_path) -> None:
             assert kimi["context_window"] == 1048576
             assert kimi["providers"] == ["nvidia"]
 
+            slash_path = await client.get(
+                "/v1/models/models/gemini-3.5-flash-lite",
+                headers={"Authorization": "Bearer mgw-test-key"},
+            )
+            assert slash_path.status_code == 200
+            assert slash_path.json()["id"] == "models/gemini-3.5-flash-lite"
 
-async def test_429_failover_rotates_across_provider_keys_for_selected_model(tmp_path) -> None:
+            encoded_slash = await client.get(
+                "/v1/models/models%2Fgemini-3.5-flash-lite",
+                headers={"x-api-key": "mgw-test-key"},
+            )
+            assert encoded_slash.status_code == 200
+            assert encoded_slash.json()["id"] == "models/gemini-3.5-flash-lite"
+
+            trailing_slash = await client.get(
+                "/v1/models/",
+                headers={"Authorization": "Bearer mgw-test-key"},
+            )
+            assert trailing_slash.status_code == 200
+            assert trailing_slash.json()["object"] == "list"
+            assert {item["id"] for item in trailing_slash.json()["data"]} == ids
+
+            missing_model = await client.get(
+                "/v1/models/does-not-exist",
+                headers={"Authorization": "Bearer mgw-test-key"},
+            )
+            assert missing_model.status_code == 404
+            assert missing_model.json()["error"]["code"] == "model_not_found"
+            assert missing_model.json()["error"]["type"] == "invalid_request_error"
+
+
+async def test_metrics_quotas_enrichment_and_sse_events_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_BASE_URL", raising=False)
+
+    cfg = _build_test_config(tmp_path, extra_env_lines=['CLOUDFLARE_API_KEY="cfut_degraded_quotas"'])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        models_resp = _mock_models_route(request)
+        if models_resp is not None:
+            return models_resp
+        token = request.headers["Authorization"].replace("Bearer ", "")
+        body = json.loads(request.content.decode("utf-8"))
+        if token == "nvapi-mock-0":
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-metrics",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 6, "completion_tokens": 3, "total_tokens": 9},
+            },
+        )
+
+    app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.local"
+        ) as client:
+            headers = {"Authorization": "Bearer mgw-test-key"}
+
+            unauth_metrics = await client.get("/metrics")
+            assert unauth_metrics.status_code == 401
+
+            r1 = await client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": "moonshotai/kimi-k3.1-pro", "messages": [{"role": "user", "content": "nvidia"}]},
+            )
+            assert r1.status_code == 200
+
+            r2 = await client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": "models/gemini-3.5-flash-lite", "messages": [{"role": "user", "content": "gemini"}]},
+            )
+            assert r2.status_code == 200
+
+            metrics_resp = await client.get("/metrics", headers=headers)
+            assert metrics_resp.status_code == 200
+            assert "minusgateway_requests_total" in metrics_resp.text
+            assert "minusgateway_failovers_total" in metrics_resp.text
+
+            quotas_resp = await client.get("/v1/quotas", headers=headers)
+            assert quotas_resp.status_code == 200
+            qdata = quotas_resp.json()
+            assert qdata["requests_total"] == 2
+            assert qdata["failovers_total"] == 1
+            assert isinstance(qdata["uptime_seconds"], float)
+            assert len(qdata["degraded_providers"]) == 1
+            assert qdata["degraded_providers"][0]["provider"] == "cloudflare"
+            assert set(qdata["model_latencies"].keys()) == set(qdata["pooled_models"].keys())
+            kimi_lat = qdata["model_latencies"]["moonshotai/kimi-k3.1-pro"]
+            assert len(kimi_lat["latency_samples"]) == 1
+            assert kimi_lat["latency_p50_ms"] is not None
+
+            async with asyncio.timeout(5.0):
+                async with client.stream("GET", "/v1/events?follow=false", headers=headers) as sse_all:
+                    assert sse_all.status_code == 200
+                    body_all = (await sse_all.aread()).decode("utf-8")
+            parsed_all = _parse_sse_events(body_all)
+            assert len(parsed_all) >= 4
+            all_seq_ids = [int(ev["id"]) for ev in parsed_all]
+            assert all_seq_ids == sorted(all_seq_ids)
+
+            cutoff_id = parsed_all[1]["id"]
+            async with asyncio.timeout(5.0):
+                async with client.stream(
+                    "GET",
+                    "/v1/events?follow=false",
+                    headers={**headers, "Last-Event-ID": str(cutoff_id)},
+                ) as sse_since:
+                    assert sse_since.status_code == 200
+                    body_since = (await sse_since.aread()).decode("utf-8")
+            parsed_since = _parse_sse_events(body_since)
+            assert all(int(ev["id"]) > int(cutoff_id) for ev in parsed_since)
+            assert len(parsed_since) == len(parsed_all) - 2
+
+            async with asyncio.timeout(5.0):
+                async with client.stream(
+                    "GET",
+                    "/v1/events?follow=false&provider=nvidia",
+                    headers=headers,
+                ) as sse_nv:
+                    body_nv = (await sse_nv.aread()).decode("utf-8")
+            parsed_nv = _parse_sse_events(body_nv)
+            assert parsed_nv
+            assert all(ev["data"]["provider"] in ("", "nvidia") for ev in parsed_nv)
+            assert not any(ev["data"]["provider"] == "gemini" for ev in parsed_nv)
+
+            async with asyncio.timeout(5.0):
+                async with client.stream(
+                    "GET",
+                    "/v1/events?follow=false&max_events=2",
+                    headers=headers,
+                ) as sse_capped:
+                    body_capped = (await sse_capped.aread()).decode("utf-8")
+            assert len(_parse_sse_events(body_capped)) == 2
+
+            bus = app.state.runtime.event_bus
+
+            async def _publish_live() -> None:
+                await asyncio.sleep(0.03)
+                bus.publish("request.completed", provider="nvidia", resolved_model="moonshotai/kimi-k3.1-pro")
+                bus.publish("request.completed", provider="nvidia", resolved_model="moonshotai/kimi-k3.1-pro")
+
+            pub_task = asyncio.create_task(_publish_live())
+            async with asyncio.timeout(5.0):
+                async with client.stream(
+                    "GET",
+                    "/v1/events?follow=true&tail=0&max_events=2&provider=nvidia",
+                    headers=headers,
+                ) as sse_live:
+                    body_live = (await sse_live.aread()).decode("utf-8")
+            await pub_task
+            parsed_live = _parse_sse_events(body_live)
+            assert len(parsed_live) == 2
+            assert len(bus._subscribers) == 0
+
+    no_metrics_cfg = replace(cfg, server=replace(cfg.server, metrics_enabled=False))
+    no_metrics_app = create_app(config=no_metrics_cfg, transport=httpx.MockTransport(handler))
+    async with no_metrics_app.router.lifespan_context(no_metrics_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=no_metrics_app), base_url="http://gateway.local"
+        ) as client:
+            disabled_resp = await client.get("/metrics", headers={"Authorization": "Bearer mgw-test-key"})
+            assert disabled_resp.status_code == 404
+
+
+async def test_request_hardening_body_limit_json_errors_request_id_hop_and_cors(tmp_path: Path) -> None:
+    base_cfg = _build_test_config(tmp_path)
+    cfg = replace(
+        base_cfg,
+        server=replace(
+            base_cfg.server,
+            max_request_body_bytes=256,
+            cors_origins=("https://console.example",),
+        ),
+    )
+    seen_request_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        models_resp = _mock_models_route(request)
+        if models_resp is not None:
+            return models_resp
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-hard",
+                "object": "chat.completion",
+                "model": "models/gemini-3.5-flash-lite",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+
+    app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.local"
+        ) as client:
+            headers = {
+                "Authorization": "Bearer mgw-test-key",
+                "Origin": "https://console.example",
+            }
+
+            oversized = await client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={"model": "models/gemini-3.5-flash-lite", "messages": [{"role": "user", "content": "x" * 400}]},
+            )
+            assert oversized.status_code == 413
+            assert oversized.json()["error"]["code"] == "payload_too_large"
+            assert oversized.headers.get("access-control-allow-origin") == "https://console.example"
+            assert oversized.headers.get("access-control-allow-credentials") == "true"
+            assert re.fullmatch(r"req_[0-9a-f]{12}", oversized.headers["x-request-id"])
+
+            async def _chunked_big_body() -> AsyncIterator[bytes]:
+                yield b'{"model":"models/gemini-3.5-flash-lite","messages":[{"role":"user","content":"'
+                yield b"a" * 300
+                yield b'"}]}'
+
+            chunked_oversized = await client.post(
+                "/v1/chat/completions",
+                headers={**headers, "Content-Type": "application/json"},
+                content=_chunked_big_body(),
+            )
+            assert chunked_oversized.status_code == 413
+
+            bad_utf8 = await client.post(
+                "/v1/chat/completions",
+                headers={**headers, "Content-Type": "application/json"},
+                content=b"\xff\xfe\xfd",
+            )
+            assert bad_utf8.status_code == 400
+            assert bad_utf8.json()["error"]["type"] == "invalid_request_error"
+
+            bad_json = await client.post(
+                "/v1/embeddings",
+                headers={**headers, "Content-Type": "application/json"},
+                content=b"{broken-json",
+            )
+            assert bad_json.status_code == 400
+            assert bad_json.json()["error"]["type"] == "invalid_request_error"
+
+            non_dict = await client.post(
+                "/v1/chat/completions",
+                headers={**headers, "Content-Type": "application/json"},
+                content=b"[1, 2, 3]",
+            )
+            assert non_dict.status_code == 400
+            assert non_dict.json()["error"]["type"] == "invalid_request_error"
+
+            valid_req_id = await client.post(
+                "/v1/chat/completions",
+                headers={**headers, "X-Request-ID": "trace-abc_123"},
+                json={"model": "models/gemini-3.5-flash-lite", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert valid_req_id.status_code == 200
+            assert valid_req_id.headers["x-request-id"] == "trace-abc_123"
+            seen_request_ids.extend(
+                ev["request_id"] for ev in app.state.runtime.event_bus.recent(limit=20) if ev["request_id"]
+            )
+            assert "trace-abc_123" in seen_request_ids
+
+            for bad_id in ("bad space", "../traversal", "a" * 65):
+                replaced = await client.get("/livez", headers={"X-Request-ID": bad_id})
+                assert replaced.status_code == 200
+                assert replaced.headers["x-request-id"] != bad_id
+                assert re.fullmatch(r"req_[0-9a-f]{12}", replaced.headers["x-request-id"])
+
+            hop_chat = await client.post(
+                "/v1/chat/completions",
+                headers={**headers, "X-MinusGateway-Hop": "1"},
+                json={"model": "models/gemini-3.5-flash-lite", "messages": [{"role": "user", "content": "loop"}]},
+            )
+            assert hop_chat.status_code == 508
+            assert hop_chat.json()["error"]["code"] == "loop_detected"
+
+            hop_emb = await client.post(
+                "/v1/embeddings",
+                headers={**headers, "X-MinusGateway-Hop": "1"},
+                json={"model": "models/gemini-embedding-2", "input": "loop"},
+            )
+            assert hop_emb.status_code == 508
+            assert hop_emb.json()["error"]["code"] == "loop_detected"
+
+    wildcard_cfg = replace(base_cfg, server=replace(base_cfg.server, cors_origins=("*",)))
+    wildcard_app = create_app(config=wildcard_cfg, transport=httpx.MockTransport(handler))
+    async with wildcard_app.router.lifespan_context(wildcard_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=wildcard_app), base_url="http://gateway.local"
+        ) as client:
+            cors_resp = await client.get("/livez", headers={"Origin": "https://any.origin"})
+            assert cors_resp.headers.get("access-control-allow-origin") == "*"
+            assert cors_resp.headers.get("access-control-allow-credentials") != "true"
+
+
+async def test_admin_vs_inference_role_split_and_refresh_gating(tmp_path: Path) -> None:
+    base_cfg = _build_test_config(tmp_path)
+    cfg = replace(
+        base_cfg,
+        client_keys={"mgw-infer-only", "mgw-admin-only"},
+        admin_keys={"mgw-admin-only"},
+    )
+    model_fetch_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal model_fetch_calls
+        if request.method == "GET" and str(request.url).endswith("/models"):
+            model_fetch_calls += 1
+        models_resp = _mock_models_route(request)
+        if models_resp is not None:
+            return models_resp
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-role",
+                "object": "chat.completion",
+                "model": "models/gemini-3.5-flash-lite",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+            },
+        )
+
+    app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        initial_fetches = model_fetch_calls
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.local"
+        ) as client:
+            infer_headers = {"Authorization": "Bearer mgw-infer-only"}
+            admin_headers = {"Authorization": "Bearer mgw-admin-only"}
+
+            assert (await client.get("/health", headers=infer_headers)).status_code == 200
+            assert "providers" in (await client.get("/health", headers=infer_headers)).json()
+            assert (await client.get("/metrics", headers=infer_headers)).status_code == 200
+
+            infer_models = await client.get("/v1/models?refresh=true", headers=infer_headers)
+            assert infer_models.status_code == 200
+            assert model_fetch_calls == initial_fetches
+
+            infer_chat = await client.post(
+                "/v1/chat/completions",
+                headers=infer_headers,
+                json={"model": "models/gemini-3.5-flash-lite", "messages": [{"role": "user", "content": "ok"}]},
+            )
+            assert infer_chat.status_code == 200
+
+            infer_quotas = await client.get("/v1/quotas", headers=infer_headers)
+            assert infer_quotas.status_code == 403
+            assert infer_quotas.json()["error"]["code"] == "admin_required"
+
+            infer_events = await client.get("/v1/events?follow=false", headers=infer_headers)
+            assert infer_events.status_code == 403
+            assert infer_events.json()["error"]["code"] == "admin_required"
+
+            admin_models = await client.get("/v1/models?refresh=true", headers=admin_headers)
+            assert admin_models.status_code == 200
+            assert model_fetch_calls > initial_fetches
+
+            assert (await client.get("/v1/quotas", headers=admin_headers)).status_code == 200
+            async with asyncio.timeout(5.0):
+                async with client.stream("GET", "/v1/events?follow=false", headers=admin_headers) as sse_admin:
+                    assert sse_admin.status_code == 200
+
+
+async def test_429_failover_rotates_across_provider_keys_for_selected_model(tmp_path: Path) -> None:
     cfg = _build_test_config(tmp_path)
     seen_calls: list[tuple[str, str, str]] = []
 
@@ -153,9 +668,20 @@ async def test_429_failover_rotates_across_provider_keys_for_selected_model(tmp_
             ]
 
 
-async def test_streaming_429_failover_with_gemini_shorthand_model(tmp_path) -> None:
+async def test_streaming_429_failover_and_active_requests_tracking(tmp_path: Path) -> None:
     cfg = _build_test_config(tmp_path)
     calls: list[tuple[str, str]] = []
+    observed_active_during_stream: list[int] = []
+    app_ref: dict[str, Any] = {}
+
+    class _ObservableStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            observed_active_during_stream.append(app_ref["app"].state.runtime.active_requests)
+            yield b'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hi "}}]}\n\n'
+            await asyncio.sleep(0.01)
+            observed_active_during_stream.append(app_ref["app"].state.runtime.active_requests)
+            yield b'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}\n\n'
+            yield b"data: [DONE]\n\n"
 
     def handler(request: httpx.Request) -> httpx.Response:
         models_resp = _mock_models_route(request)
@@ -168,39 +694,43 @@ async def test_streaming_429_failover_with_gemini_shorthand_model(tmp_path) -> N
         if token == "AIzaMock0":
             return httpx.Response(429, json={"error": {"message": "busy"}})
 
-        sse = (
-            'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hi "}}]}\n\n'
-            'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}\n\n'
-            "data: [DONE]\n\n"
-        ).encode("utf-8")
-        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_ObservableStream(),
+        )
 
     app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    app_ref["app"] = app
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://gateway.local"
         ) as client:
-            resp = await client.post(
-                "/v1/chat/completions",
-                headers={"Authorization": "Bearer mgw-test-key"},
-                json={
-                    "model": "gemini-4-hydrogen",
-                    "stream": True,
-                    "messages": [{"role": "user", "content": "stream test"}],
-                },
-            )
+            async with asyncio.timeout(5.0):
+                resp = await client.post(
+                    "/v1/chat/completions",
+                    headers={"Authorization": "Bearer mgw-test-key"},
+                    json={
+                        "model": "gemini-4-hydrogen",
+                        "stream": True,
+                        "messages": [{"role": "user", "content": "stream test"}],
+                    },
+                )
             assert resp.status_code == 200
             assert resp.headers["x-gateway-account"] == "gemini-1"
             assert resp.headers["x-gateway-model"] == "models/gemini-4-hydrogen"
             assert "hi " in resp.text
             assert "[DONE]" in resp.text
+            assert observed_active_during_stream == [1, 1]
+            assert app.state.runtime.active_requests == 0
+            assert app.state.runtime._drained.is_set()
             assert calls == [
                 ("AIzaMock0", "models/gemini-4-hydrogen"),
                 ("AIzaMock1", "models/gemini-4-hydrogen"),
             ]
 
 
-async def test_embeddings_endpoint_routes_across_keys(tmp_path) -> None:
+async def test_embeddings_endpoint_routes_across_keys(tmp_path: Path) -> None:
     cfg = _build_test_config(tmp_path)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -230,9 +760,10 @@ async def test_embeddings_endpoint_routes_across_keys(tmp_path) -> None:
             )
             assert resp.status_code == 200
             assert resp.json()["data"][0]["embedding"] == [0.1, 0.2, 0.3]
+            assert app.state.runtime.active_requests == 0
 
 
-def test_catalog_resolve_supports_provider_prefix_and_openrouter(tmp_path) -> None:
+def test_catalog_resolve_supports_provider_prefix_and_openrouter(tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(
@@ -260,3 +791,54 @@ def test_catalog_resolve_supports_provider_prefix_and_openrouter(tmp_path) -> No
     assert catalog.resolve("gemini-3.5-flash-lite", cfg.accounts) == [
         ("gemini", "models/gemini-3.5-flash-lite")
     ]
+
+
+async def test_lifespan_shutdown_unblocks_sse_and_waits_for_drain(tmp_path: Path) -> None:
+    cfg = _build_test_config(tmp_path)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        models_resp = _mock_models_route(request)
+        if models_resp is not None:
+            return models_resp
+        return httpx.Response(404)
+
+    app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    sse_status: list[int] = []
+
+    async with app.router.lifespan_context(app):
+        runtime = app.state.runtime
+        runtime.acquire()
+
+        async def _release_soon() -> None:
+            await asyncio.sleep(0.03)
+            runtime.release()
+
+        async def _consume_sse() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://gateway.local"
+            ) as client:
+                async with asyncio.timeout(5.0):
+                    async with client.stream(
+                        "GET",
+                        "/v1/events?follow=true&tail=0",
+                        headers={"Authorization": "Bearer mgw-test-key"},
+                    ) as resp:
+                        sse_status.append(resp.status_code)
+                        await resp.aread()
+
+        release_task = asyncio.create_task(_release_soon())
+        sse_task = asyncio.create_task(_consume_sse())
+
+        for _ in range(50):
+            if len(runtime.event_bus._subscribers) == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert len(runtime.event_bus._subscribers) == 1
+
+    await release_task
+    await sse_task
+    assert sse_status == [200]
+    assert runtime.shutting_down is True
+    assert runtime.active_requests == 0
+    assert len(runtime.event_bus._subscribers) == 0
+
