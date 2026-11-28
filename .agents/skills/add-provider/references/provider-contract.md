@@ -6,7 +6,7 @@ Each entry under `providers.<slug>` is validated strictly (`extra="forbid"`) by 
 
 | Field | Type | Default / Notes |
 |---|---|---|
-| `protocol` | `str` | Must exist in `BUILTIN_ADAPTERS` (currently `openai-compat`) |
+| `protocol` | `str` | Must exist in `BUILTIN_ADAPTERS` (`openai-compat`, `cloudflare-ai`) |
 | `base_url` | `str` | Static upstream base URL (required if no `url_template` or `url_env_var`) |
 | `url_template` | `str \| None` | Template with `{ENV_VAR}` placeholders |
 | `url_env_var` | `str \| None` | Non-secret env var allowing URL override |

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 from pydantic import ValidationError
 
+from minusgateway.catalog import ModelCatalog
 from minusgateway.config import infer_provider_for_model, load_config, normalize_model_for_provider
 from minusgateway.models import AccountSlot, ModelQuotaSpec, ProviderSpec
 from minusgateway.providers import (
     BUILTIN_ADAPTERS,
+    CloudflareAIAdapter,
     GatewayYamlSchema,
     OpenAICompatAdapter,
     ProviderAdapter,
@@ -336,3 +339,107 @@ def test_non_loopback_bind_requires_configured_client_key_and_loopback_generates
     assert key_a != "mgw-local-dev-key"
     assert len(key_a) >= 24
     assert key_a != key_b
+
+
+async def test_cloudflare_ai_adapter_models_search_and_catalog_integration() -> None:
+    assert "cloudflare-ai" in BUILTIN_ADAPTERS
+    adapter = CloudflareAIAdapter()
+    assert isinstance(adapter, ProviderAdapter)
+
+    spec = ProviderRegistry.builtin().get_spec("cloudflare")
+    assert spec is not None
+    assert spec.protocol == "cloudflare-ai"
+
+    slot = AccountSlot(
+        id="cloudflare-0",
+        provider="cloudflare",
+        protocol="cloudflare-ai",
+        base_url="https://api.cloudflare.com/client/v4/accounts/acct-123/ai/v1",
+        api_key="cfut_secret_token_9999",
+        quota_group="cloudflare-proj-0",
+    )
+    models_req = adapter.build_models_request(slot, spec)
+    assert models_req.method == "GET"
+    assert models_req.url == "https://api.cloudflare.com/client/v4/accounts/acct-123/ai/models/search?per_page=100"
+    assert models_req.headers["Authorization"] == "Bearer cfut_secret_token_9999"
+    assert models_req.headers["X-MinusGateway-Hop"] == "1"
+
+    proxy_slot = AccountSlot(
+        id="cloudflare-proxy",
+        provider="cloudflare",
+        protocol="cloudflare-ai",
+        base_url="https://cloudflare.mock/v1",
+        api_key="cfut_proxy_0001",
+        quota_group="cloudflare-proj-1",
+    )
+    assert adapter.build_models_request(proxy_slot, spec).url == "https://cloudflare.mock/v1/models"
+
+    parsed = adapter.parse_models_response(
+        {
+            "success": True,
+            "result": [
+                {
+                    "name": "@cf/meta/llama-3.1-8b-instruct-fast",
+                    "description": "Fast Llama 3.1 8B",
+                    "task": {"name": "Text Generation"},
+                    "properties": [
+                        {"property_id": "context_window", "value": "131072"},
+                    ],
+                },
+                {
+                    "name": "@cf/baai/bge-base-en-v1.5",
+                    "task": {"name": "Text Embeddings"},
+                },
+            ],
+        },
+        spec,
+    )
+    assert [m.id for m in parsed] == [
+        "@cf/meta/llama-3.1-8b-instruct-fast",
+        "@cf/baai/bge-base-en-v1.5",
+    ]
+    assert parsed[0].owned_by == "cloudflare"
+    assert parsed[0].metadata["context_window"] == 131072
+    assert parsed[0].metadata["task"] == "Text Generation"
+
+    fallback_openai = adapter.parse_models_response({"data": [{"id": "@cf/openai/gpt-oss-20b"}]}, spec)
+    assert [m.id for m in fallback_openai] == ["@cf/openai/gpt-oss-20b"]
+
+    chat_req = adapter.build_chat_request(
+        {"model": "@cf/meta/llama-3.1-8b-instruct-fast", "messages": [{"role": "user", "content": "hi"}]},
+        slot,
+        spec,
+        "@cf/meta/llama-3.1-8b-instruct-fast",
+        include_stream_usage=True,
+    )
+    assert chat_req.url == "https://api.cloudflare.com/client/v4/accounts/acct-123/ai/v1/chat/completions"
+
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": [
+                    {
+                        "name": "@cf/meta/llama-3.1-8b-instruct-fast",
+                        "task": {"name": "Text Generation"},
+                    }
+                ],
+            },
+        )
+
+    catalog = ModelCatalog(registry=ProviderRegistry.builtin())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        catalog_models = await catalog.ensure_fresh([slot], client, force=True)
+
+    assert seen_urls == [
+        "https://api.cloudflare.com/client/v4/accounts/acct-123/ai/models/search?per_page=100"
+    ]
+    assert "@cf/meta/llama-3.1-8b-instruct-fast" in catalog_models
+    assert catalog.resolve("@cf/meta/llama-3.1-8b-instruct-fast", [slot]) == [
+        ("cloudflare", "@cf/meta/llama-3.1-8b-instruct-fast")
+    ]
+

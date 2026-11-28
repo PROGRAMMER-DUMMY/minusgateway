@@ -9,12 +9,14 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from minusgateway.models import ModelQuotaSpec, ProviderSpec
+from minusgateway.providers.adapters.cloudflare import CloudflareAIAdapter
 from minusgateway.providers.adapters.openai_compat import OpenAICompatAdapter
 from minusgateway.providers.base import ProviderAdapter
 from minusgateway.security import SSRFBlockedError
 
 BUILTIN_ADAPTERS: dict[str, ProviderAdapter] = {
     "openai-compat": OpenAICompatAdapter(),
+    "cloudflare-ai": CloudflareAIAdapter(),
 }
 
 NVIDIA_MODEL_PREFIXES: tuple[str, ...] = (
@@ -95,7 +97,7 @@ BUILTIN_PROVIDER_SPECS: dict[str, ProviderSpec] = {
     ),
     "cloudflare": ProviderSpec(
         slug="cloudflare",
-        protocol="openai-compat",
+        protocol="cloudflare-ai",
         base_url="",
         url_template="https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
         url_env_var="CLOUDFLARE_BASE_URL",

@@ -31,7 +31,7 @@ providers:
       rpd: 200
       context_window: 200000
   cloudflare:
-    protocol: "openai-compat"
+    protocol: "cloudflare-ai"
     url_template: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
     url_env_var: "CLOUDFLARE_BASE_URL"
     env_vars:

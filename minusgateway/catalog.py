@@ -188,9 +188,13 @@ class ModelCatalog:
                 if resp.status_code != 200:
                     continue
                 payload = resp.json()
-                if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                if not isinstance(payload, dict):
                     continue
-                return adapter.parse_models_response(payload, spec)
+                if isinstance(payload.get("data"), list):
+                    return adapter.parse_models_response(payload, spec)
+                parsed = adapter.parse_models_response(payload, spec)
+                if parsed or isinstance(payload.get("result"), list):
+                    return parsed
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
