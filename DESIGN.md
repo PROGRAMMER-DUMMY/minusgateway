@@ -14,64 +14,71 @@ colors:
   smoke-muted: "#b9b9b7"
 typography:
   display:
-    fontFamily: "OTSono, Sono, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
-    fontSize: "clamp(36px, 4.8vw, 60px)"
+    fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "26px"
     fontWeight: 500
-    lineHeight: 1.04
-    letterSpacing: "-0.03em"
-  display-lg:
-    fontFamily: "OTSono, Sono, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
-    fontSize: "clamp(28px, 3vw, 38px)"
-    fontWeight: 500
-    lineHeight: 1.14
-    letterSpacing: "-0.03em"
-  headline:
-    fontFamily: "OTSono, Sono, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
-    fontSize: "clamp(24px, 2.5vw, 31px)"
-    fontWeight: 500
-    lineHeight: 1.16
+    lineHeight: 1.15
     letterSpacing: "-0.028em"
-  title:
-    fontFamily: "OTSono, Sono, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+  display-lg:
+    fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
     fontSize: "21px"
     fontWeight: 500
-    lineHeight: 1.24
+    lineHeight: 1.2
     letterSpacing: "-0.024em"
-  title-sm:
-    fontFamily: "OTSono, Sono, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
-    fontSize: "17px"
+  headline:
+    fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "16px"
     fontWeight: 500
     lineHeight: 1.3
-    letterSpacing: "-0.02em"
-  body:
-    fontFamily: "OTSono, Sono, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
-    fontSize: "16px"
-    fontWeight: 400
-    lineHeight: 1.5
+    letterSpacing: "-0.014em"
+  title:
+    fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "15px"
+    fontWeight: 500
+    lineHeight: 1.32
     letterSpacing: "-0.012em"
-  body-sm:
-    fontFamily: "OTSono, Sono, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+  title-sm:
+    fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "14px"
+    fontWeight: 500
+    lineHeight: 1.35
+    letterSpacing: "-0.01em"
+  body:
+    fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
     fontSize: "14px"
     fontWeight: 400
     lineHeight: 1.48
-    letterSpacing: "-0.01em"
-  label:
-    fontFamily: "OTSono, Sono, Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
-    fontSize: "12px"
-    fontWeight: 500
-    lineHeight: 1.3
-    letterSpacing: "0.06em"
-  mono:
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+    letterSpacing: "-0.008em"
+  body-sm:
+    fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
     fontSize: "13px"
     fontWeight: 400
-    lineHeight: 1.5
+    lineHeight: 1.44
+    letterSpacing: "-0.004em"
+  label:
+    fontFamily: "Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+    fontSize: "11px"
+    fontWeight: 500
+    lineHeight: 1.3
+    letterSpacing: "0.05em"
+  brand:
+    fontFamily: "Sono, Inter, ui-sans-serif, system-ui, sans-serif"
+    fontSize: "16px"
+    fontWeight: 500
+    lineHeight: 1.2
+    letterSpacing: "-0.03em"
+  mono:
+    fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+    fontSize: "12.5px"
+    fontWeight: 400
+    lineHeight: 1.45
     letterSpacing: "0em"
 rounded:
-  cards: "28px"
+  cards: "12px"
   buttons: "28px"
-  inner: "18px"
-  inputs: "8px"
+  controls: "8px"
+  inner: "8px"
+  inputs: "6px"
   pills: "9999px"
 spacing:
   xs: "8px"

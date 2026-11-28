@@ -51,6 +51,8 @@ _WEB_ASSETS: dict[str, str] = {
     "app.js": "application/javascript; charset=utf-8",
 }
 _WEB_FONTS: dict[str, str] = {
+    "inter-latin.woff2": "font/woff2",
+    "inter-latin-ext.woff2": "font/woff2",
     "sono-latin.woff2": "font/woff2",
     "sono-latin-ext.woff2": "font/woff2",
 }

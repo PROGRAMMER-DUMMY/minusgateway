@@ -352,17 +352,18 @@ async def test_self_hosted_font_routes_csp_and_traversal_protection(tmp_path: Pa
             assert "style-src 'self'" in csp
             assert "font-src 'self'" in csp
 
-            latin_resp = await client.get("/ui/fonts/sono-latin.woff2")
-            assert latin_resp.status_code == 200
-            assert latin_resp.headers["content-type"] == "font/woff2"
-            assert latin_resp.headers["x-content-type-options"] == "nosniff"
-            assert latin_resp.headers["x-frame-options"] == "DENY"
-            assert len(latin_resp.content) > 1000
-
-            ext_resp = await client.get("/ui/fonts/sono-latin-ext.woff2")
-            assert ext_resp.status_code == 200
-            assert ext_resp.headers["content-type"] == "font/woff2"
-            assert len(ext_resp.content) > 1000
+            for font_name in (
+                "inter-latin.woff2",
+                "inter-latin-ext.woff2",
+                "sono-latin.woff2",
+                "sono-latin-ext.woff2",
+            ):
+                font_resp = await client.get(f"/ui/fonts/{font_name}")
+                assert font_resp.status_code == 200
+                assert font_resp.headers["content-type"] == "font/woff2"
+                assert font_resp.headers["x-content-type-options"] == "nosniff"
+                assert font_resp.headers["x-frame-options"] == "DENY"
+                assert len(font_resp.content) > 1000
 
             for bad_path in (
                 "/ui/fonts/../../pyproject.toml",
