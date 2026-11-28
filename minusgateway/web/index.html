@@ -3,6 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="description"
+      content="Unified OpenAI-compatible multi-key pooling gateway with GCRA quota pacing, circuit-breaker failover, and live SSE observability."
+    />
     <title>minusgateway | Unified Multi-Key LLM Gateway</title>
     <link
       rel="icon"
@@ -22,7 +26,7 @@
 
     <header class="top-nav" id="top-nav">
       <div class="nav-inner">
-        <a class="brand-lockup" href="#overview" aria-label="minusgateway Home">
+        <a class="brand-lockup" href="#overview">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
               <defs>
@@ -51,10 +55,10 @@
         <div class="nav-actions">
           <span class="badge-pill status-pill" id="nav-status-pill" role="status" aria-live="polite">
             <span class="status-glyph" aria-hidden="true">[o]</span>
-            <span id="nav-status-label">Offline / Lock</span>
+            <span id="nav-status-label">Not Connected</span>
           </span>
-          <button type="button" class="btn btn-secondary btn-compact" id="nav-auth-toggle" aria-expanded="false" aria-controls="auth-drawer">
-            Connect Key
+          <button type="button" class="btn btn-secondary btn-compact" id="nav-auth-toggle" aria-expanded="true" aria-controls="auth-drawer">
+            Workspace Key
           </button>
         </div>
       </div>
@@ -64,11 +68,10 @@
       <section class="hero-band" id="overview">
         <div class="container">
           <div class="hero-copy">
-            <span class="badge-accent">OPENAI-COMPATIBLE MULTI-KEY CONTROL PLANE</span>
             <h1 class="hero-title">One endpoint. Every live model.</h1>
             <p class="hero-subtitle">
               Unified OpenAI API routing, single-writer SQLite GCRA quotas, circuit-breaker key failover,
-              and live SSE observability across Gemini, NVIDIA NIM, Cloudflare Workers AI, and OpenCode.
+              and live SSE observability across Gemini, NVIDIA NIM, Cloudflare Workers AI, and&nbsp;OpenCode.
             </p>
             <div class="hero-cta-row">
               <a class="btn btn-primary" href="#catalog">Explore Model Catalog</a>
@@ -76,48 +79,56 @@
             </div>
           </div>
 
-          <section class="auth-panel card-feature" id="auth-drawer" aria-labelledby="auth-heading">
+          <section class="auth-panel" id="auth-drawer" aria-labelledby="auth-heading">
             <div class="auth-header-row">
-              <div>
-                <span class="badge-accent">SESSION CREDENTIAL</span>
-                <h2 class="heading-sm" id="auth-heading">Connect Workspace Key</h2>
+              <div class="auth-copy-col">
+                <h2 class="heading-md" id="auth-heading">Connect Workspace Key</h2>
                 <p class="body-sm muted-copy" id="auth-helper">
                   Enter your <code>GATEWAY_API_KEY</code> to unlock live model discovery, quota headroom meters,
                   SSE event streaming, and the browser playground. Stored only in this tab's <code>sessionStorage</code>.
                 </p>
               </div>
-              <div class="auth-quick-meta" id="connected-kpis">
-                <div class="kpi-chip">
-                  <span class="kpi-label">Active Providers</span>
-                  <strong class="kpi-value" id="kpi-providers">-</strong>
+              <dl class="kpi-strip" id="connected-kpis">
+                <div class="kpi-stat">
+                  <dt class="kpi-label">Active Providers</dt>
+                  <dd class="kpi-value" id="kpi-providers">-</dd>
                 </div>
-                <div class="kpi-chip">
-                  <span class="kpi-label">Live Models</span>
-                  <strong class="kpi-value" id="kpi-models">-</strong>
+                <div class="kpi-stat">
+                  <dt class="kpi-label">Live Models</dt>
+                  <dd class="kpi-value" id="kpi-models">-</dd>
                 </div>
-                <div class="kpi-chip">
-                  <span class="kpi-label">Requests / Failovers</span>
-                  <strong class="kpi-value" id="kpi-requests">-</strong>
+                <div class="kpi-stat">
+                  <dt class="kpi-label">Req / Failover</dt>
+                  <dd class="kpi-value" id="kpi-requests">-</dd>
                 </div>
-                <div class="kpi-chip">
-                  <span class="kpi-label">In-Flight</span>
-                  <strong class="kpi-value" id="kpi-inflight">-</strong>
+                <div class="kpi-stat">
+                  <dt class="kpi-label">In-Flight</dt>
+                  <dd class="kpi-value" id="kpi-inflight">-</dd>
                 </div>
-              </div>
+              </dl>
             </div>
 
             <form class="auth-form" id="auth-form" novalidate>
-              <div class="input-group">
+              <div class="input-group key-input-wrap">
                 <label class="sr-only" for="gateway-key-input">Gateway API Key</label>
                 <input
                   id="gateway-key-input"
-                  class="text-input mono-input"
+                  class="text-input mono-input key-field-input"
                   type="password"
                   autocomplete="off"
                   spellcheck="false"
                   placeholder="Enter GATEWAY_API_KEY (e.g. mgw-...)"
                   aria-describedby="auth-feedback"
                 />
+                <button
+                  type="button"
+                  class="key-visibility-btn"
+                  id="toggle-key-visibility"
+                  aria-pressed="false"
+                  aria-label="Show gateway API key"
+                >
+                  Show
+                </button>
               </div>
               <button type="submit" class="btn btn-primary btn-input-match" id="connect-btn">
                 Connect
@@ -138,161 +149,187 @@
         <div class="container">
           <div class="section-header-inline">
             <div>
-              <span class="badge-accent">CONNECTED FLEET</span>
-              <h2 class="display-lg section-heading">Provider Workspace Grid</h2>
+              <h2 class="display-lg section-heading">Provider Workspace</h2>
               <p class="body-md muted-copy">
-                Select any provider tile to filter the catalog and inspect individual pooled API keys.
+                Select any provider tile to filter the catalog and inspect pooled API key slots.
               </p>
             </div>
             <div class="degraded-pill-wrap" id="degraded-banner" hidden aria-live="polite"></div>
           </div>
 
           <div class="provider-grid" id="provider-grid" aria-label="Configured providers">
-            <article class="card-tile provider-tile" data-provider="gemini">
+            <button type="button" class="card-tile provider-tile" data-provider="gemini" aria-pressed="false">
               <div class="provider-tile-top">
                 <span class="app-icon-chip chip-blue" aria-hidden="true">GM</span>
                 <span class="badge-pill">Awaiting key</span>
               </div>
               <h3 class="heading-sm">Google Gemini</h3>
               <p class="body-sm muted-copy">Connect to view live key slots &amp; catalog count.</p>
-            </article>
-            <article class="card-tile provider-tile" data-provider="nvidia">
+              <div class="provider-tile-stats">
+                <span>0 models</span>
+                <span class="mono-copy">gemini</span>
+              </div>
+            </button>
+            <button type="button" class="card-tile provider-tile" data-provider="nvidia" aria-pressed="false">
               <div class="provider-tile-top">
                 <span class="app-icon-chip chip-green" aria-hidden="true">NV</span>
                 <span class="badge-pill">Awaiting key</span>
               </div>
               <h3 class="heading-sm">NVIDIA NIM</h3>
               <p class="body-sm muted-copy">Connect to view live key slots &amp; catalog count.</p>
-            </article>
-            <article class="card-tile provider-tile" data-provider="cloudflare">
+              <div class="provider-tile-stats">
+                <span>0 models</span>
+                <span class="mono-copy">nvidia</span>
+              </div>
+            </button>
+            <button type="button" class="card-tile provider-tile" data-provider="cloudflare" aria-pressed="false">
               <div class="provider-tile-top">
                 <span class="app-icon-chip chip-orange" aria-hidden="true">CF</span>
                 <span class="badge-pill">Awaiting key</span>
               </div>
               <h3 class="heading-sm">Cloudflare Workers AI</h3>
               <p class="body-sm muted-copy">Connect to view live key slots &amp; catalog count.</p>
-            </article>
-            <article class="card-tile provider-tile" data-provider="opencode">
+              <div class="provider-tile-stats">
+                <span>0 models</span>
+                <span class="mono-copy">cloudflare</span>
+              </div>
+            </button>
+            <button type="button" class="card-tile provider-tile" data-provider="opencode" aria-pressed="false">
               <div class="provider-tile-top">
                 <span class="app-icon-chip chip-purple" aria-hidden="true">OC</span>
                 <span class="badge-pill">Awaiting key</span>
               </div>
               <h3 class="heading-sm">OpenCode Inference</h3>
               <p class="body-sm muted-copy">Connect to view live key slots &amp; catalog count.</p>
-            </article>
+              <div class="provider-tile-stats">
+                <span>0 models</span>
+                <span class="mono-copy">opencode</span>
+              </div>
+            </button>
           </div>
         </div>
       </section>
 
-      <section class="section-band" id="catalog">
+      <section class="section-band section-band-tinted" id="catalog">
         <div class="container">
-          <div class="card-section catalog-shell">
-            <div class="catalog-top-bar">
-              <div>
-                <span class="badge-accent">LIVE DIRECTORY &amp; GCRA QUOTAS</span>
-                <h2 class="display-md section-heading">Model Catalog &amp; Capacity Explorer</h2>
-                <p class="body-sm muted-copy" id="catalog-summary-line">
-                  Full upstream catalog exposed with zero tier gating. Search by model ID, provider, or circuit state.
-                </p>
+          <div class="catalog-top-bar">
+            <div>
+              <h2 class="display-md section-heading">Model Catalog &amp; Capacity</h2>
+              <p class="body-sm muted-copy" id="catalog-summary-line">
+                Full upstream catalog exposed with zero tier gating. Press <code>/</code> to search by model ID, provider, or circuit state.
+              </p>
+            </div>
+            <div class="catalog-top-actions">
+              <button type="button" class="btn btn-secondary" id="toggle-active-only" aria-pressed="false">
+                Show Active Only
+              </button>
+              <button type="button" class="btn btn-secondary" id="admin-refresh-btn">
+                Force Catalog Sync
+              </button>
+            </div>
+          </div>
+
+          <div class="catalog-controls">
+            <div class="search-field-wrap">
+              <label class="sr-only" for="catalog-search">Search models</label>
+              <input
+                id="catalog-search"
+                class="text-input search-input"
+                type="search"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Search 200+ models (e.g. gemini, llama, @cf/, nemotron, big-pickle)..."
+              />
+              <span class="search-adornments">
+                <kbd class="kbd-hint" id="catalog-search-kbd" aria-hidden="true">/</kbd>
+                <button
+                  type="button"
+                  class="search-clear-btn"
+                  id="catalog-search-clear"
+                  hidden
+                  aria-label="Clear search query"
+                >
+                  Clear
+                </button>
+              </span>
+            </div>
+            <div class="provider-filter-row" id="provider-filter-pills" role="group" aria-label="Filter by provider">
+              <button type="button" class="filter-chip is-selected" data-filter-provider="all" aria-pressed="true">
+                All Providers (0)
+              </button>
+            </div>
+          </div>
+
+          <div class="catalog-workspace-grid">
+            <div class="catalog-table-card">
+              <div class="table-scroll">
+                <table class="data-table" aria-label="Models and pooled quota headroom">
+                  <thead>
+                    <tr>
+                      <th scope="col">Model ID</th>
+                      <th scope="col">Provider</th>
+                      <th scope="col">RPM &amp; RPD</th>
+                      <th scope="col">TTFT</th>
+                      <th scope="col">Circuit</th>
+                    </tr>
+                  </thead>
+                  <tbody id="catalog-tbody">
+                    <tr>
+                      <td colspan="5" class="empty-cell">
+                        Connect your gateway API key above to inspect live models and quota capacity.
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
-              <div class="catalog-top-actions">
-                <button type="button" class="btn btn-secondary" id="toggle-active-only" aria-pressed="false">
-                  Show Active Only
-                </button>
-                <button type="button" class="btn btn-secondary" id="admin-refresh-btn">
-                  Force Catalog Sync
-                </button>
+              <div class="table-footer-bar">
+                <span class="body-sm muted-copy tabular-num" id="catalog-count-label">0 models displayed</span>
+                <div class="pagination-row" id="catalog-pagination">
+                  <button type="button" class="btn btn-secondary btn-compact" id="prev-page-btn" disabled>Prev</button>
+                  <span class="body-sm tabular-num" id="page-indicator">Page 1 / 1</span>
+                  <button type="button" class="btn btn-secondary btn-compact" id="next-page-btn" disabled>Next</button>
+                </div>
               </div>
             </div>
 
-            <div class="catalog-controls">
-              <div class="search-field-wrap">
-                <label class="sr-only" for="catalog-search">Search models</label>
-                <input
-                  id="catalog-search"
-                  class="text-input"
-                  type="search"
-                  placeholder="Search 200+ models (e.g. gemini, llama, @cf/, nemotron, big-pickle)..."
-                />
-              </div>
-              <div class="provider-filter-row" id="provider-filter-pills" role="group" aria-label="Filter by provider">
-                <button type="button" class="filter-chip is-selected" data-filter-provider="all" aria-pressed="true">
-                  All Providers
-                </button>
-              </div>
-            </div>
-
-            <div class="catalog-workspace-grid">
-              <div class="catalog-table-card card-feature">
-                <div class="table-scroll">
-                  <table class="data-table" aria-label="Models and pooled quota headroom">
-                    <thead>
-                      <tr>
-                        <th scope="col">Model ID</th>
-                        <th scope="col">Provider</th>
-                        <th scope="col">RPM &amp; RPD</th>
-                        <th scope="col">TTFT</th>
-                        <th scope="col">Circuit</th>
-                      </tr>
-                    </thead>
-                    <tbody id="catalog-tbody">
-                      <tr>
-                        <td colspan="5" class="empty-cell">
-                          Connect your gateway API key above to inspect live models and quota capacity.
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <div class="table-footer-bar">
-                  <span class="body-sm muted-copy" id="catalog-count-label">0 models displayed</span>
-                  <div class="pagination-row" id="catalog-pagination">
-                    <button type="button" class="btn btn-secondary btn-compact" id="prev-page-btn" disabled>Prev</button>
-                    <span class="body-sm" id="page-indicator">Page 1 / 1</span>
-                    <button type="button" class="btn btn-secondary btn-compact" id="next-page-btn" disabled>Next</button>
-                  </div>
-                </div>
-              </div>
-
-              <aside class="inspector-card card-feature" id="model-inspector" aria-labelledby="inspector-title">
-                <span class="badge-accent">SLOT &amp; CODE INSPECTOR</span>
+            <aside class="inspector-card" id="model-inspector" aria-labelledby="inspector-title">
+              <div class="inspector-header">
                 <h3 class="heading-md inspector-model-title" id="inspector-title">Select a Model</h3>
                 <p class="body-sm muted-copy" id="inspector-meta">
-                  Click any row to inspect pooled API keys, cooldown timers, and copy-ready SDK snippets.
+                  Select any row to inspect pooled API keys, cooldown timers, and copy-ready SDK&nbsp;snippets.
                 </p>
+              </div>
 
-                <div class="inspector-slots" id="inspector-slots"></div>
+              <div class="inspector-slots" id="inspector-slots"></div>
 
-                <div class="code-box-wrap">
-                  <div class="code-tabs" role="tablist" aria-label="SDK integration snippet">
-                    <button type="button" class="code-tab is-active" role="tab" aria-selected="true" data-snippet-lang="langchain">
-                      LangChain
-                    </button>
-                    <button type="button" class="code-tab" role="tab" aria-selected="false" data-snippet-lang="openai">
-                      OpenAI SDK
-                    </button>
-                    <button type="button" class="code-tab" role="tab" aria-selected="false" data-snippet-lang="curl">
-                      cURL
-                    </button>
-                  </div>
-                  <pre class="code-pre"><code id="sdk-snippet-code"></code></pre>
-                  <div class="inspector-actions">
-                    <button type="button" class="btn btn-secondary" id="copy-snippet-btn">Copy Snippet</button>
-                    <button type="button" class="btn btn-primary" id="send-to-playground-btn">Test in Playground</button>
-                  </div>
+              <div class="code-box-wrap">
+                <div class="code-tabs" role="tablist" aria-label="SDK integration snippet">
+                  <button type="button" class="code-tab is-active" role="tab" aria-selected="true" data-snippet-lang="langchain">
+                    LangChain
+                  </button>
+                  <button type="button" class="code-tab" role="tab" aria-selected="false" data-snippet-lang="openai">
+                    OpenAI SDK
+                  </button>
+                  <button type="button" class="code-tab" role="tab" aria-selected="false" data-snippet-lang="curl">
+                    cURL
+                  </button>
                 </div>
-              </aside>
-            </div>
+                <pre class="code-pre"><code id="sdk-snippet-code"></code></pre>
+                <div class="inspector-actions">
+                  <button type="button" class="btn btn-secondary" id="copy-snippet-btn">Copy Snippet</button>
+                  <button type="button" class="btn btn-primary" id="send-to-playground-btn">Test in Playground</button>
+                </div>
+              </div>
+            </aside>
           </div>
         </div>
       </section>
 
       <section class="section-band" id="playground">
         <div class="container">
-          <div class="card-feature-panel playground-panel">
+          <div class="playground-panel">
             <div class="playground-header">
               <div>
-                <span class="badge-accent">INTERACTIVE INFERENCE WORKBENCH</span>
                 <h2 class="display-md section-heading">Live Gateway Playground</h2>
                 <p class="body-sm muted-copy">
                   Execute streamed or standard completions through <code>/v1/chat/completions</code> and inspect gateway routing headers in real time.
@@ -324,7 +361,7 @@
                     <label class="field-label" for="pg-max-tokens">Max Tokens</label>
                     <input
                       id="pg-max-tokens"
-                      class="text-input"
+                      class="text-input tabular-num"
                       type="number"
                       min="1"
                       max="16384"
@@ -370,60 +407,59 @@
               <div class="pg-output-col">
                 <div class="pg-output-header">
                   <span class="heading-sm">Response Output</span>
-                  <span class="body-sm mono-copy" id="pg-timing-label">TTFT: - | Total: -</span>
+                  <div class="pg-output-meta">
+                    <span class="body-sm mono-copy tabular-num" id="pg-timing-label">TTFT: - | Total: -</span>
+                    <button type="button" class="btn btn-tertiary btn-compact" id="pg-clear-btn">Clear</button>
+                  </div>
                 </div>
-                <div class="pg-response-surface" id="pg-response-box" aria-live="polite">
-                  Ready. Choose any model and click Send Request to test live routing.
-                </div>
+                <div class="pg-response-surface" id="pg-response-box" aria-live="polite">Ready. Choose any model and click Send Request to test live routing.</div>
               </div>
             </form>
           </div>
         </div>
       </section>
 
-      <section class="section-band" id="events">
+      <section class="section-band section-band-tinted" id="events">
         <div class="container">
-          <div class="card-section events-shell">
-            <div class="catalog-top-bar">
-              <div>
-                <span class="badge-accent">REAL-TIME AUDIT LOG</span>
-                <h2 class="display-md section-heading">Live Gateway Event Stream</h2>
-                <p class="body-sm muted-copy">
-                  Authenticated <code>/v1/events</code> stream displaying lease acquisitions, failovers, latency telemetry, and circuit state transitions.
-                </p>
-              </div>
-              <div class="catalog-top-actions">
-                <button type="button" class="btn btn-secondary" id="events-pause-btn" aria-pressed="false">
-                  Pause Feed
-                </button>
-                <button type="button" class="btn btn-secondary" id="events-clear-btn">
-                  Clear View
-                </button>
-              </div>
+          <div class="catalog-top-bar">
+            <div>
+              <h2 class="display-md section-heading">Live Gateway Event Stream</h2>
+              <p class="body-sm muted-copy">
+                Authenticated <code>/v1/events</code> stream displaying lease acquisitions, failovers, latency telemetry, and circuit state transitions.
+              </p>
             </div>
+            <div class="catalog-top-actions">
+              <span class="badge-pill status-pill" id="events-sse-badge" role="status">SSE Standby</span>
+              <button type="button" class="btn btn-secondary" id="events-pause-btn" aria-pressed="false">
+                Pause Feed
+              </button>
+              <button type="button" class="btn btn-secondary" id="events-clear-btn">
+                Clear View
+              </button>
+            </div>
+          </div>
 
-            <div class="table-scroll events-table-wrap">
-              <table class="data-table" aria-label="Live gateway events">
-                <thead>
-                  <tr>
-                    <th scope="col">Time</th>
-                    <th scope="col">Event</th>
-                    <th scope="col">Provider</th>
-                    <th scope="col">Account Slot</th>
-                    <th scope="col">Model</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">Detail</th>
-                  </tr>
-                </thead>
-                <tbody id="events-tbody">
-                  <tr>
-                    <td colspan="7" class="empty-cell">
-                      No events recorded in view yet. Inference requests will stream here automatically.
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+          <div class="table-scroll events-table-wrap">
+            <table class="data-table" aria-label="Live gateway events">
+              <thead>
+                <tr>
+                  <th scope="col">Time</th>
+                  <th scope="col">Event</th>
+                  <th scope="col">Provider</th>
+                  <th scope="col">Account Slot</th>
+                  <th scope="col">Model</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Detail</th>
+                </tr>
+              </thead>
+              <tbody id="events-tbody">
+                <tr>
+                  <td colspan="7" class="empty-cell">
+                    No events recorded in view yet. Inference requests will stream here automatically.
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </section>

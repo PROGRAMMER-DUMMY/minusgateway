@@ -1,6 +1,7 @@
 const SESSION_KEY_STORAGE = "minusgateway_api_key";
 const PAGE_SIZE = 10;
 const MAX_EVENTS = 150;
+const READY_PROMPT_TEXT = "Ready. Choose any model and click Send Request to test live routing.";
 
 const PROVIDER_META = {
   gemini: { label: "Google Gemini", chip: "GM", chipClass: "chip-blue", desc: "Google AI Studio OpenAI endpoint" },
@@ -24,6 +25,7 @@ const state = {
   events: [],
   lastEventId: null,
   eventsPaused: false,
+  sseStatus: "standby",
   searchQuery: "",
   providerFilter: "all",
   activeOnly: false,
@@ -32,7 +34,12 @@ const state = {
   page: 1,
   pollTimer: null,
   sseAbort: null,
+  sseReconnectTimer: null,
   pgAbort: null,
+  isRefreshing: false,
+  lastDatalistSig: "",
+  lastInspectorSig: "",
+  lastCatalogSig: "",
 };
 
 const dom = {
@@ -43,6 +50,7 @@ const dom = {
   authDrawer: document.getElementById("auth-drawer"),
   authForm: document.getElementById("auth-form"),
   gatewayKeyInput: document.getElementById("gateway-key-input"),
+  toggleKeyVisibility: document.getElementById("toggle-key-visibility"),
   connectBtn: document.getElementById("connect-btn"),
   refreshNowBtn: document.getElementById("refresh-now-btn"),
   disconnectBtn: document.getElementById("disconnect-btn"),
@@ -55,6 +63,8 @@ const dom = {
   providerGrid: document.getElementById("provider-grid"),
   catalogSummaryLine: document.getElementById("catalog-summary-line"),
   catalogSearch: document.getElementById("catalog-search"),
+  catalogSearchKbd: document.getElementById("catalog-search-kbd"),
+  catalogSearchClear: document.getElementById("catalog-search-clear"),
   providerFilterPills: document.getElementById("provider-filter-pills"),
   toggleActiveOnly: document.getElementById("toggle-active-only"),
   adminRefreshBtn: document.getElementById("admin-refresh-btn"),
@@ -79,8 +89,10 @@ const dom = {
   pgPromptInput: document.getElementById("pg-prompt-input"),
   pgRunBtn: document.getElementById("pg-run-btn"),
   pgStopBtn: document.getElementById("pg-stop-btn"),
+  pgClearBtn: document.getElementById("pg-clear-btn"),
   pgTimingLabel: document.getElementById("pg-timing-label"),
   pgResponseBox: document.getElementById("pg-response-box"),
+  eventsSseBadge: document.getElementById("events-sse-badge"),
   eventsPauseBtn: document.getElementById("events-pause-btn"),
   eventsClearBtn: document.getElementById("events-clear-btn"),
   eventsTbody: document.getElementById("events-tbody"),
@@ -188,6 +200,36 @@ function setAuthFeedback(message, kind = "") {
   dom.authFeedback.className = "auth-feedback body-sm" + (kind ? ` ${kind}` : "");
 }
 
+function updateEventsSseBadge() {
+  if (!dom.eventsSseBadge) {
+    return;
+  }
+  dom.eventsSseBadge.className = "badge-pill status-pill";
+  if (!state.connected) {
+    dom.eventsSseBadge.textContent = "[o] SSE Standby";
+    return;
+  }
+  if (state.role !== "admin") {
+    dom.eventsSseBadge.classList.add("is-warn");
+    dom.eventsSseBadge.textContent = "[!] Admin Key Required";
+    return;
+  }
+  if (state.eventsPaused) {
+    dom.eventsSseBadge.classList.add("is-warn");
+    dom.eventsSseBadge.textContent = "[||] Feed Paused";
+    return;
+  }
+  if (state.sseStatus === "live") {
+    dom.eventsSseBadge.classList.add("is-live");
+    dom.eventsSseBadge.textContent = "[*] Live Tail";
+  } else if (state.sseStatus === "reconnecting") {
+    dom.eventsSseBadge.classList.add("is-warn");
+    dom.eventsSseBadge.textContent = "[~] Reconnecting";
+  } else {
+    dom.eventsSseBadge.textContent = "[o] Connecting SSE";
+  }
+}
+
 function updateNavStatus() {
   const glyphEl = dom.navStatusPill.querySelector(".status-glyph");
   dom.navStatusPill.classList.remove("is-live", "is-warn", "is-error");
@@ -196,9 +238,11 @@ function updateNavStatus() {
       glyphEl.textContent = "[o]";
     }
     dom.navStatusLabel.textContent = "Not Connected";
-    dom.navAuthToggle.textContent = "Connect Key";
+    dom.navAuthToggle.textContent = "Workspace Key";
     dom.refreshNowBtn.hidden = true;
     dom.disconnectBtn.hidden = true;
+    dom.adminRefreshBtn.disabled = true;
+    updateEventsSseBadge();
     return;
   }
 
@@ -220,6 +264,7 @@ function updateNavStatus() {
     }
     dom.navStatusLabel.textContent = "LIVE Connected";
   }
+  updateEventsSseBadge();
 }
 
 function setConnectedState(connected, role = null) {
@@ -233,10 +278,15 @@ function stopBackgroundStreams() {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
   }
+  if (state.sseReconnectTimer) {
+    clearTimeout(state.sseReconnectTimer);
+    state.sseReconnectTimer = null;
+  }
   if (state.sseAbort) {
     state.sseAbort.abort();
     state.sseAbort = null;
   }
+  state.sseStatus = "standby";
 }
 
 function renderKpis() {
@@ -263,8 +313,13 @@ function renderKpis() {
 }
 
 function renderDegradedBanner() {
-  clearNode(dom.degradedBanner);
   const degraded = state.health?.degraded_providers || state.quotas?.degraded_providers || [];
+  const nextSig = degraded.map((d) => `${d.provider}:${d.reason}`).join("|");
+  if (dom.degradedBanner.dataset.sig === nextSig) {
+    return;
+  }
+  dom.degradedBanner.dataset.sig = nextSig;
+  clearNode(dom.degradedBanner);
   if (!degraded.length) {
     dom.degradedBanner.hidden = true;
     return;
@@ -274,6 +329,88 @@ function renderDegradedBanner() {
     const pill = el("span", "badge-pill status-pill is-warn", `[!] ${item.provider}: ${item.reason}`);
     dom.degradedBanner.appendChild(pill);
   }
+}
+
+function onSelectProviderFilter(slug) {
+  state.providerFilter = state.providerFilter === slug ? "all" : slug;
+  state.page = 1;
+  renderProvidersAndFilterPills();
+  renderCatalogTable();
+}
+
+function createProviderTileNode(slug) {
+  const card = el("button", "card-tile provider-tile");
+  card.type = "button";
+  card.dataset.provider = slug;
+
+  const top = el("div", "provider-tile-top");
+  const iconChip = el("span", "app-icon-chip");
+  iconChip.setAttribute("aria-hidden", "true");
+  const statusBadge = el("span", "badge-pill");
+  top.appendChild(iconChip);
+  top.appendChild(statusBadge);
+
+  const heading = el("h3", "heading-sm");
+  const desc = el("p", "body-sm muted-copy");
+  const stats = el("div", "provider-tile-stats");
+  const countSpan = el("span", "", "0 models");
+  const slugSpan = el("span", "mono-copy", slug);
+  stats.appendChild(countSpan);
+  stats.appendChild(slugSpan);
+
+  card.appendChild(top);
+  card.appendChild(heading);
+  card.appendChild(desc);
+  card.appendChild(stats);
+  return card;
+}
+
+function updateProviderTileNode(card, slug, keyCount, modelCount, degraded) {
+  const meta = getProviderInfo(slug);
+  const isSelected = state.providerFilter === slug;
+  const targetCls = `card-tile provider-tile${isSelected ? " is-selected" : ""}`;
+  if (card.className !== targetCls) {
+    card.className = targetCls;
+  }
+  card.setAttribute("aria-pressed", String(isSelected));
+
+  const iconChip = card.querySelector(".app-icon-chip");
+  if (iconChip) {
+    const chipTargetCls = `app-icon-chip ${meta.chipClass}`;
+    if (iconChip.className !== chipTargetCls) iconChip.className = chipTargetCls;
+    if (iconChip.textContent !== meta.chip) iconChip.textContent = meta.chip;
+  }
+
+  let badgeClass = "badge-pill";
+  let badgeText = "Awaiting key";
+  if (state.connected) {
+    if (degraded) {
+      badgeClass = "badge-pill status-pill is-warn";
+      badgeText = "[!] Degraded";
+    } else if (keyCount > 0) {
+      badgeClass = "badge-pill badge-ok";
+      badgeText = `[OK] ${keyCount} ${keyCount === 1 ? "key" : "keys"}`;
+    } else {
+      badgeClass = "badge-pill";
+      badgeText = "0 keys";
+    }
+  }
+  const badgeEl = card.querySelector(".provider-tile-top > .badge-pill");
+  if (badgeEl) {
+    if (badgeEl.className !== badgeClass) badgeEl.className = badgeClass;
+    if (badgeEl.textContent !== badgeText) badgeEl.textContent = badgeText;
+  }
+
+  const h3 = card.querySelector("h3");
+  if (h3 && h3.textContent !== meta.label) h3.textContent = meta.label;
+
+  const descEl = card.querySelector("p");
+  const targetDesc = degraded ? degraded.reason : meta.desc;
+  if (descEl && descEl.textContent !== targetDesc) descEl.textContent = targetDesc;
+
+  const countSpan = card.querySelector(".provider-tile-stats > span:first-child");
+  const targetCount = `${modelCount} models`;
+  if (countSpan && countSpan.textContent !== targetCount) countSpan.textContent = targetCount;
 }
 
 function renderProvidersAndFilterPills() {
@@ -301,89 +438,88 @@ function renderProvidersAndFilterPills() {
 
   const slugsToRender = orderedSlugs.length ? orderedSlugs : ["gemini", "nvidia", "cloudflare", "opencode"];
 
-  clearNode(dom.providerGrid);
-  for (const slug of slugsToRender) {
-    const meta = getProviderInfo(slug);
-    const keyCount = providerCounts[slug] || 0;
-    const modelCount = catalogByProvider[slug] || 0;
-    const degraded = degradedMap[slug];
-    const isSelected = state.providerFilter === slug;
-
-    const card = el("button", `card-tile provider-tile${isSelected ? " is-selected" : ""}`);
-    card.type = "button";
-    card.setAttribute("aria-pressed", String(isSelected));
-    card.dataset.provider = slug;
-
-    const top = el("div", "provider-tile-top");
-    top.appendChild(el("span", `app-icon-chip ${meta.chipClass}`, meta.chip));
-
-    let badgeClass = "badge-pill";
-    let badgeText = "Awaiting key";
-    if (state.connected) {
-      if (degraded) {
-        badgeClass = "badge-pill status-pill is-warn";
-        badgeText = "[!] Degraded";
-      } else if (keyCount > 0) {
-        badgeClass = "badge-pill badge-ok";
-        badgeText = `[OK] ${keyCount} ${keyCount === 1 ? "key" : "keys"}`;
-      } else {
-        badgeClass = "badge-pill";
-        badgeText = "0 keys";
-      }
+  // Reconcile existing provider tile nodes in-place so pointer hover, clicks, and focus survive 5s polling.
+  const existingTiles = new Map();
+  for (const child of dom.providerGrid.children) {
+    if (child.tagName === "BUTTON" && child.dataset.provider) {
+      existingTiles.set(child.dataset.provider, child);
     }
-    top.appendChild(el("span", badgeClass, badgeText));
-    card.appendChild(top);
-    card.appendChild(el("h3", "heading-sm", meta.label));
-    card.appendChild(el("p", "body-sm muted-copy", degraded ? degraded.reason : meta.desc));
-
-    const stats = el("div", "provider-tile-stats");
-    stats.appendChild(el("span", "", `${modelCount} models`));
-    stats.appendChild(el("span", "mono-copy", slug));
-    card.appendChild(stats);
-
-    card.addEventListener("click", () => {
-      state.providerFilter = state.providerFilter === slug ? "all" : slug;
-      state.page = 1;
-      renderProvidersAndFilterPills();
-      renderCatalogTable();
-      const target = document.getElementById("catalog");
-      if (target && state.providerFilter !== "all") {
-        target.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
-    });
-
-    dom.providerGrid.appendChild(card);
   }
 
-  clearNode(dom.providerFilterPills);
-  const allBtn = el(
-    "button",
-    `filter-chip${state.providerFilter === "all" ? " is-selected" : ""}`,
-    `All Providers (${state.catalogModels.length})`
-  );
-  allBtn.type = "button";
-  allBtn.setAttribute("aria-pressed", String(state.providerFilter === "all"));
-  allBtn.addEventListener("click", () => {
-    state.providerFilter = "all";
-    state.page = 1;
-    renderProvidersAndFilterPills();
-    renderCatalogTable();
-  });
-  dom.providerFilterPills.appendChild(allBtn);
-
-  for (const slug of orderedSlugs) {
-    const count = catalogByProvider[slug] || 0;
-    const isSel = state.providerFilter === slug;
-    const btn = el("button", `filter-chip${isSel ? " is-selected" : ""}`, `${slug} (${count})`);
-    btn.type = "button";
-    btn.setAttribute("aria-pressed", String(isSel));
-    btn.addEventListener("click", () => {
-      state.providerFilter = slug;
-      state.page = 1;
-      renderProvidersAndFilterPills();
-      renderCatalogTable();
+  const gridOrderMatches =
+    dom.providerGrid.children.length === slugsToRender.length &&
+    slugsToRender.every((slug, idx) => {
+      const node = dom.providerGrid.children[idx];
+      return node && node.tagName === "BUTTON" && node.dataset.provider === slug;
     });
-    dom.providerFilterPills.appendChild(btn);
+
+  if (gridOrderMatches) {
+    for (let i = 0; i < slugsToRender.length; i += 1) {
+      const slug = slugsToRender[i];
+      updateProviderTileNode(
+        dom.providerGrid.children[i],
+        slug,
+        providerCounts[slug] || 0,
+        catalogByProvider[slug] || 0,
+        degradedMap[slug]
+      );
+    }
+  } else {
+    clearNode(dom.providerGrid);
+    for (const slug of slugsToRender) {
+      const card = existingTiles.get(slug) || createProviderTileNode(slug);
+      updateProviderTileNode(
+        card,
+        slug,
+        providerCounts[slug] || 0,
+        catalogByProvider[slug] || 0,
+        degradedMap[slug]
+      );
+      dom.providerGrid.appendChild(card);
+    }
+  }
+
+  // Reconcile filter pills in-place with keyed data-filter-provider buttons.
+  const desiredPills = ["all", ...orderedSlugs];
+  const existingPills = new Map();
+  for (const child of dom.providerFilterPills.children) {
+    if (child.tagName === "BUTTON" && child.dataset.filterProvider) {
+      existingPills.set(child.dataset.filterProvider, child);
+    }
+  }
+
+  const pillsMatch =
+    dom.providerFilterPills.children.length === desiredPills.length &&
+    desiredPills.every((slug, idx) => {
+      const node = dom.providerFilterPills.children[idx];
+      return node && node.dataset.filterProvider === slug;
+    });
+
+  const applyPillState = (btn, slug) => {
+    const isSel = state.providerFilter === slug;
+    const label = slug === "all"
+      ? `All Providers (${state.catalogModels.length})`
+      : `${slug} (${catalogByProvider[slug] || 0})`;
+    const targetCls = `filter-chip${isSel ? " is-selected" : ""}`;
+    if (btn.className !== targetCls) btn.className = targetCls;
+    if (btn.textContent !== label) btn.textContent = label;
+    btn.setAttribute("aria-pressed", String(isSel));
+  };
+
+  if (pillsMatch) {
+    desiredPills.forEach((slug, idx) => applyPillState(dom.providerFilterPills.children[idx], slug));
+  } else {
+    clearNode(dom.providerFilterPills);
+    for (const slug of desiredPills) {
+      let btn = existingPills.get(slug);
+      if (!btn) {
+        btn = el("button", "filter-chip", "");
+        btn.type = "button";
+        btn.dataset.filterProvider = slug;
+      }
+      applyPillState(btn, slug);
+      dom.providerFilterPills.appendChild(btn);
+    }
   }
 }
 
@@ -538,9 +674,116 @@ function circuitBadgeInfo(circuit, cooldown) {
   return { cls: "badge-pill badge-ok", text: "[OK] CLOSED" };
 }
 
+function renderQuotaTdContent(td, row) {
+  clearNode(td);
+  if (row.rpmLimit !== null) {
+    const meter = el("div", "quota-meter");
+    meter.appendChild(el("span", "mono-copy", `${row.rpmUsed ?? 0}/${row.rpmLimit} (${row.rpmRemaining ?? 0})`));
+    const track = el("div", "quota-track");
+    const fill = el("div", "quota-fill");
+    const pct = row.rpmLimit > 0 ? Math.min(100, Math.round(((row.rpmUsed || 0) / row.rpmLimit) * 100)) : 0;
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+    meter.appendChild(track);
+    if (row.rpdLimit !== null) {
+      meter.appendChild(
+        el(
+          "span",
+          "mono-copy muted-copy rpd-subline",
+          `RPD ${compactNumber(row.rpdUsed)}/${compactNumber(row.rpdLimit)}`
+        )
+      );
+    }
+    td.appendChild(meter);
+  } else {
+    td.appendChild(el("span", "muted-copy", state.role === "admin" ? "-" : "Admin only"));
+  }
+}
+
+function createCatalogRowNode(row) {
+  const tr = el("tr");
+  tr.dataset.modelId = row.id;
+
+  const idCell = el("td", "model-id-cell model-id-truncate");
+  const trigger = el("button", "model-row-btn", row.id);
+  trigger.type = "button";
+  trigger.title = row.id;
+  idCell.appendChild(trigger);
+
+  tr.appendChild(idCell);
+  tr.appendChild(el("td", "nowrap-cell"));
+  tr.appendChild(el("td", "nowrap-cell"));
+  tr.appendChild(el("td", "mono-copy nowrap-cell"));
+
+  const cbTd = el("td", "nowrap-cell");
+  cbTd.appendChild(el("span", "badge-pill"));
+  tr.appendChild(cbTd);
+
+  const selectThisRow = () => {
+    state.selectedModel = row.id;
+    renderCatalogTable();
+  };
+
+  trigger.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    selectThisRow();
+  });
+
+  tr.addEventListener("click", () => {
+    selectThisRow();
+  });
+
+  tr.addEventListener("dblclick", () => {
+    selectModelForPlayground(row.id);
+  });
+
+  return tr;
+}
+
+function updateCatalogRowNode(tr, row) {
+  const isSelected = state.selectedModel === row.id;
+  const targetCls = isSelected ? "is-row-selected" : "";
+  if (tr.className !== targetCls) {
+    tr.className = targetCls;
+  }
+  tr.setAttribute("aria-selected", String(isSelected));
+
+  const trigger = tr.querySelector(".model-row-btn");
+  if (trigger) {
+    trigger.setAttribute("aria-pressed", String(isSelected));
+  }
+
+  const tds = tr.children;
+  const provText = row.providers.join(", ");
+  if (tds[1].textContent !== provText) {
+    tds[1].textContent = provText;
+  }
+
+  const quotaSig = `${row.rpmUsed}:${row.rpmLimit}:${row.rpmRemaining}:${row.rpdUsed}:${row.rpdLimit}:${state.role}`;
+  if (tds[2].dataset.sig !== quotaSig) {
+    tds[2].dataset.sig = quotaSig;
+    renderQuotaTdContent(tds[2], row);
+  }
+
+  const ttftText = formatMs(row.ttftP50);
+  if (tds[3].textContent !== ttftText) {
+    tds[3].textContent = ttftText;
+  }
+
+  const cbInfo = circuitBadgeInfo(row.circuit, row.cooldown);
+  const badgeSpan = tds[4].firstElementChild;
+  if (badgeSpan) {
+    if (badgeSpan.className !== cbInfo.cls) badgeSpan.className = cbInfo.cls;
+    if (badgeSpan.textContent !== cbInfo.text) badgeSpan.textContent = cbInfo.text;
+  }
+}
+
 function renderCatalogTable() {
   const rows = buildMergedModelRows();
   const needle = state.searchQuery.trim().toLowerCase();
+
+  dom.catalogSearchClear.hidden = !needle;
+  dom.catalogSearchKbd.hidden = Boolean(needle);
 
   const filtered = rows.filter((row) => {
     if (state.providerFilter !== "all" && !row.providers.includes(state.providerFilter)) {
@@ -563,8 +806,8 @@ function renderCatalogTable() {
   const startIdx = (state.page - 1) * PAGE_SIZE;
   const pageItems = filtered.slice(startIdx, startIdx + PAGE_SIZE);
 
-  clearNode(dom.catalogTbody);
   if (!state.connected) {
+    clearNode(dom.catalogTbody);
     const tr = el("tr");
     tr.appendChild(
       Object.assign(el("td", "empty-cell", "Connect your gateway API key above to inspect live models and quota capacity."), {
@@ -572,7 +815,10 @@ function renderCatalogTable() {
       })
     );
     dom.catalogTbody.appendChild(tr);
+    state.selectedModel = "";
+    renderInspector(null);
   } else if (!pageItems.length) {
+    clearNode(dom.catalogTbody);
     const tr = el("tr");
     tr.appendChild(
       Object.assign(el("td", "empty-cell", "No models matched the current search or provider filter."), {
@@ -580,62 +826,32 @@ function renderCatalogTable() {
       })
     );
     dom.catalogTbody.appendChild(tr);
+    renderInspector(null);
   } else {
     if (!state.selectedModel || !filtered.some((r) => r.id === state.selectedModel)) {
       state.selectedModel = pageItems[0].id;
     }
 
-    for (const row of pageItems) {
-      const isSelected = state.selectedModel === row.id;
-      const tr = el("tr", isSelected ? "is-row-selected" : "");
-      const idCell = el("td", "model-id-cell model-id-truncate", row.id);
-      idCell.title = row.id;
-      tr.appendChild(idCell);
-      tr.appendChild(el("td", "nowrap-cell", row.providers.join(", ")));
-
-      const quotaTd = el("td", "nowrap-cell");
-      if (row.rpmLimit !== null) {
-        const meter = el("div", "quota-meter");
-        meter.appendChild(el("span", "mono-copy", `${row.rpmUsed ?? 0}/${row.rpmLimit} (${row.rpmRemaining ?? 0})`));
-        const track = el("div", "quota-track");
-        const fill = el("div", "quota-fill");
-        const pct = row.rpmLimit > 0 ? Math.min(100, Math.round(((row.rpmUsed || 0) / row.rpmLimit) * 100)) : 0;
-        fill.style.width = `${pct}%`;
-        track.appendChild(fill);
-        meter.appendChild(track);
-        if (row.rpdLimit !== null) {
-          meter.appendChild(
-            el(
-              "span",
-              "mono-copy muted-copy rpd-subline",
-              `RPD ${compactNumber(row.rpdUsed)}/${compactNumber(row.rpdLimit)}`
-            )
-          );
-        }
-        quotaTd.appendChild(meter);
-      } else {
-        quotaTd.appendChild(el("span", "muted-copy", state.role === "admin" ? "-" : "Admin only"));
+    const existingRows = new Map();
+    for (const tr of dom.catalogTbody.children) {
+      if (tr.dataset.modelId) {
+        existingRows.set(tr.dataset.modelId, tr);
       }
-      tr.appendChild(quotaTd);
+    }
 
-      tr.appendChild(el("td", "mono-copy nowrap-cell", formatMs(row.ttftP50)));
+    const sameVisibleOrder =
+      dom.catalogTbody.children.length === pageItems.length &&
+      pageItems.every((row, idx) => dom.catalogTbody.children[idx]?.dataset?.modelId === row.id);
 
-      const cbInfo = circuitBadgeInfo(row.circuit, row.cooldown);
-      const cbTd = el("td", "nowrap-cell");
-      cbTd.appendChild(el("span", cbInfo.cls, cbInfo.text));
-      tr.appendChild(cbTd);
-
-      tr.addEventListener("dblclick", () => {
-        selectModelForPlayground(row.id);
-      });
-
-      tr.addEventListener("click", () => {
-        state.selectedModel = row.id;
-        renderCatalogTable();
-        renderInspector(row);
-      });
-
-      dom.catalogTbody.appendChild(tr);
+    if (sameVisibleOrder) {
+      pageItems.forEach((row, idx) => updateCatalogRowNode(dom.catalogTbody.children[idx], row));
+    } else {
+      clearNode(dom.catalogTbody);
+      for (const row of pageItems) {
+        const tr = existingRows.get(row.id) || createCatalogRowNode(row);
+        updateCatalogRowNode(tr, row);
+        dom.catalogTbody.appendChild(tr);
+      }
     }
 
     const activeRow = filtered.find((r) => r.id === state.selectedModel) || pageItems[0];
@@ -647,11 +863,15 @@ function renderCatalogTable() {
   dom.prevPageBtn.disabled = state.page <= 1;
   dom.nextPageBtn.disabled = state.page >= totalPages;
 
-  clearNode(dom.pgModelDatalist);
-  for (const row of rows.slice(0, 300)) {
-    const opt = document.createElement("option");
-    opt.value = row.id;
-    dom.pgModelDatalist.appendChild(opt);
+  const datalistSig = rows.slice(0, 300).map((r) => r.id).join("|");
+  if (state.lastDatalistSig !== datalistSig) {
+    state.lastDatalistSig = datalistSig;
+    clearNode(dom.pgModelDatalist);
+    for (const row of rows.slice(0, 300)) {
+      const opt = document.createElement("option");
+      opt.value = row.id;
+      dom.pgModelDatalist.appendChild(opt);
+    }
   }
 }
 
@@ -696,9 +916,12 @@ function buildSnippet(modelId, lang) {
 }
 
 function renderInspector(row) {
+  dom.sendToPlaygroundBtn.disabled = !row;
+
   if (!row) {
+    state.lastInspectorSig = "empty";
     dom.inspectorTitle.textContent = "Select a Model";
-    dom.inspectorMeta.textContent = "Click any row to inspect pooled keys and SDK snippets.";
+    dom.inspectorMeta.textContent = "Select any row to inspect pooled keys, cooldown timers, and copy-ready SDK snippets.";
     clearNode(dom.inspectorSlots);
     dom.sdkSnippetCode.textContent = buildSnippet("models/gemini-2.5-flash-lite", state.snippetLang);
     return;
@@ -709,34 +932,43 @@ function renderInspector(row) {
   const taskNote = row.metadata?.task ? ` | ${row.metadata.task}` : "";
   dom.inspectorMeta.textContent = `Providers: ${row.providers.join(", ")}${ctxWin}${taskNote}`;
 
-  clearNode(dom.inspectorSlots);
-  if (!row.slots.length) {
-    const emptyMsg = el(
-      "p",
-      "body-sm muted-copy",
-      state.role === "admin"
-        ? "No individual key telemetry recorded for this model yet."
-        : "Slot breakdown requires an admin gateway key."
-    );
-    dom.inspectorSlots.appendChild(emptyMsg);
-  } else {
-    for (const slot of row.slots) {
-      const card = el("div", "slot-mini-card");
-      const top = el("div", "slot-mini-top");
-      top.appendChild(el("strong", "mono-copy", `${slot.id} (${slot.maskedKey})`));
-      const cb = circuitBadgeInfo(slot.circuit, slot.cooldown);
-      top.appendChild(el("span", cb.cls, cb.text));
-      card.appendChild(top);
+  const slotsSig = JSON.stringify([
+    row.id,
+    state.role,
+    row.slots.map((s) => [s.id, s.circuit, Math.ceil(s.cooldown), s.rpmUsed, s.rpmLimit, s.rpdUsed, s.rpdLimit, s.dailyTokens, s.inFlight]),
+  ]);
 
-      const metrics = el("div", "slot-mini-metrics");
-      metrics.appendChild(el("span", "", `RPM: ${slot.rpmUsed}/${slot.rpmLimit}`));
-      metrics.appendChild(el("span", "", `RPD: ${slot.rpdUsed}/${slot.rpdLimit}`));
-      metrics.appendChild(el("span", "", `Tokens: ${compactNumber(slot.dailyTokens)}`));
-      if (slot.inFlight > 0) {
-        metrics.appendChild(el("span", "", `InFlight: ${slot.inFlight}`));
+  if (state.lastInspectorSig !== slotsSig) {
+    state.lastInspectorSig = slotsSig;
+    clearNode(dom.inspectorSlots);
+    if (!row.slots.length) {
+      const emptyMsg = el(
+        "p",
+        "body-sm muted-copy slot-row",
+        state.role === "admin"
+          ? "No individual key telemetry recorded for this model yet."
+          : "Slot breakdown requires an admin gateway key."
+      );
+      dom.inspectorSlots.appendChild(emptyMsg);
+    } else {
+      for (const slot of row.slots) {
+        const slotRow = el("div", "slot-row");
+        const top = el("div", "slot-mini-top");
+        top.appendChild(el("strong", "mono-copy", `${slot.id} (${slot.maskedKey})`));
+        const cb = circuitBadgeInfo(slot.circuit, slot.cooldown);
+        top.appendChild(el("span", cb.cls, cb.text));
+        slotRow.appendChild(top);
+
+        const metrics = el("div", "slot-mini-metrics");
+        metrics.appendChild(el("span", "", `RPM: ${slot.rpmUsed}/${slot.rpmLimit}`));
+        metrics.appendChild(el("span", "", `RPD: ${slot.rpdUsed}/${slot.rpdLimit}`));
+        metrics.appendChild(el("span", "", `Tokens: ${compactNumber(slot.dailyTokens)}`));
+        if (slot.inFlight > 0) {
+          metrics.appendChild(el("span", "", `InFlight: ${slot.inFlight}`));
+        }
+        slotRow.appendChild(metrics);
+        dom.inspectorSlots.appendChild(slotRow);
       }
-      card.appendChild(metrics);
-      dom.inspectorSlots.appendChild(card);
     }
   }
 
@@ -788,6 +1020,20 @@ function renderEventsTable() {
   }
 }
 
+function scheduleSseReconnect() {
+  if (!state.connected || state.role !== "admin" || state.sseReconnectTimer) {
+    return;
+  }
+  state.sseStatus = "reconnecting";
+  updateEventsSseBadge();
+  state.sseReconnectTimer = setTimeout(() => {
+    state.sseReconnectTimer = null;
+    if (state.connected && state.role === "admin") {
+      consumeEventStream();
+    }
+  }, 2500);
+}
+
 async function consumeEventStream() {
   if (!state.connected || state.role !== "admin" || !state.apiKey) {
     return;
@@ -797,12 +1043,15 @@ async function consumeEventStream() {
   }
   const controller = new AbortController();
   state.sseAbort = controller;
+  state.sseStatus = "connecting";
+  updateEventsSseBadge();
 
   const headers = authHeaders({ Accept: "text/event-stream" });
   if (state.lastEventId !== null) {
     headers["Last-Event-ID"] = String(state.lastEventId);
   }
 
+  let abortedLocally = false;
   try {
     const resp = await fetch("/v1/events?tail=30&follow=true", {
       method: "GET",
@@ -810,8 +1059,12 @@ async function consumeEventStream() {
       signal: controller.signal,
     });
     if (!resp.ok || !resp.body) {
+      scheduleSseReconnect();
       return;
     }
+
+    state.sseStatus = "live";
+    updateEventsSseBadge();
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
@@ -877,51 +1130,64 @@ async function consumeEventStream() {
     flushEvent();
   } catch (err) {
     if (err && err.name === "AbortError") {
-      return;
+      abortedLocally = true;
+    }
+  } finally {
+    if (!abortedLocally && state.connected && state.role === "admin") {
+      scheduleSseReconnect();
     }
   }
 }
 
-async function refreshDashboardData({ forceCatalog = false } = {}) {
-  if (!state.apiKey) {
+async function refreshDashboardData({ forceCatalog = false, silent = false } = {}) {
+  if (!state.apiKey || state.isRefreshing) {
     return false;
   }
+  state.isRefreshing = true;
 
-  const healthRes = await apiJson("/health");
-  if (!healthRes.ok || !healthRes.data || !healthRes.data.providers) {
-    setConnectedState(false, null);
-    setAuthFeedback("Invalid gateway API key or gateway unavailable.", "is-error");
-    return false;
+  try {
+    const healthRes = await apiJson("/health");
+    if (!healthRes.ok || !healthRes.data || !healthRes.data.providers) {
+      setConnectedState(false, null);
+      setAuthFeedback("Invalid gateway API key or gateway unavailable.", "is-error");
+      return false;
+    }
+
+    const modelsRes = await apiJson(`/v1/models${forceCatalog ? "?refresh=true" : ""}`);
+    if (!modelsRes.ok) {
+      setConnectedState(false, null);
+      setAuthFeedback("Authentication failed while loading /v1/models.", "is-error");
+      return false;
+    }
+
+    const quotasRes = await apiJson("/v1/quotas");
+    const isAdmin = quotasRes.ok && quotasRes.data && Array.isArray(quotasRes.data.accounts);
+    const nextRole = isAdmin ? "admin" : "client";
+    const roleChanged = state.role !== nextRole || !state.connected;
+
+    state.health = healthRes.data;
+    state.catalogModels = Array.isArray(modelsRes.data?.data) ? modelsRes.data.data : [];
+    state.quotas = isAdmin ? quotasRes.data : null;
+
+    setConnectedState(true, nextRole);
+    if (!silent || roleChanged || forceCatalog) {
+      setAuthFeedback(
+        isAdmin
+          ? `Connected (admin role). Loaded ${state.catalogModels.length} live catalog models.`
+          : `Connected (client role). Loaded ${state.catalogModels.length} models (quota telemetry requires admin key).`,
+        "is-ok"
+      );
+    }
+
+    dom.adminRefreshBtn.disabled = !isAdmin;
+    renderKpis();
+    renderDegradedBanner();
+    renderProvidersAndFilterPills();
+    renderCatalogTable();
+    return true;
+  } finally {
+    state.isRefreshing = false;
   }
-
-  const modelsRes = await apiJson(`/v1/models${forceCatalog ? "?refresh=true" : ""}`);
-  if (!modelsRes.ok) {
-    setConnectedState(false, null);
-    setAuthFeedback("Authentication failed while loading /v1/models.", "is-error");
-    return false;
-  }
-
-  const quotasRes = await apiJson("/v1/quotas");
-  const isAdmin = quotasRes.ok && quotasRes.data && Array.isArray(quotasRes.data.accounts);
-
-  state.health = healthRes.data;
-  state.catalogModels = Array.isArray(modelsRes.data?.data) ? modelsRes.data.data : [];
-  state.quotas = isAdmin ? quotasRes.data : null;
-
-  setConnectedState(true, isAdmin ? "admin" : "client");
-  setAuthFeedback(
-    isAdmin
-      ? `Connected (admin role). Loaded ${state.catalogModels.length} live catalog models.`
-      : `Connected (client role). Loaded ${state.catalogModels.length} models (quota telemetry requires admin key).`,
-    "is-ok"
-  );
-
-  dom.adminRefreshBtn.disabled = !isAdmin;
-  renderKpis();
-  renderDegradedBanner();
-  renderProvidersAndFilterPills();
-  renderCatalogTable();
-  return true;
 }
 
 async function connectWithKey(key) {
@@ -950,7 +1216,7 @@ async function connectWithKey(key) {
     consumeEventStream();
   }
   state.pollTimer = setInterval(() => {
-    refreshDashboardData();
+    refreshDashboardData({ silent: true });
   }, 5000);
 }
 
@@ -963,6 +1229,9 @@ function disconnectKey() {
   state.quotas = null;
   state.events = [];
   state.lastEventId = null;
+  state.providerFilter = "all";
+  state.searchQuery = "";
+  dom.catalogSearch.value = "";
   dom.gatewayKeyInput.value = "";
   setConnectedState(false, null);
   setAuthFeedback("Disconnected. Enter a key to reconnect.");
@@ -973,7 +1242,7 @@ function disconnectKey() {
   renderEventsTable();
 }
 
-function renderRoutingHeaders(headers, modelUsed) {
+function renderRoutingHeaders(headers, modelUsed, isOk = true) {
   clearNode(dom.pgRoutingHeaders);
   const gProv = headers.get("x-gateway-provider");
   const gAcc = headers.get("x-gateway-account");
@@ -989,11 +1258,12 @@ function renderRoutingHeaders(headers, modelUsed) {
   if (reqId) items.push(`id: ${reqId}`);
 
   if (!items.length) {
-    dom.pgRoutingHeaders.appendChild(el("span", "badge-pill", "Completed"));
+    dom.pgRoutingHeaders.appendChild(el("span", isOk ? "badge-pill" : "badge-pill badge-open", isOk ? "Completed" : "Failed"));
     return;
   }
+  const badgeClass = isOk ? "badge-pill badge-ok" : "badge-pill badge-open";
   for (const label of items) {
-    dom.pgRoutingHeaders.appendChild(el("span", "badge-pill badge-ok", label));
+    dom.pgRoutingHeaders.appendChild(el("span", badgeClass, label));
   }
 }
 
@@ -1002,6 +1272,8 @@ async function runPlaygroundRequest(ev) {
   if (!state.connected || !state.apiKey) {
     dom.pgResponseBox.className = "pg-response-surface is-error";
     dom.pgResponseBox.textContent = "Connect your GATEWAY_API_KEY first before sending a Playground request.";
+    dom.authDrawer.hidden = false;
+    dom.navAuthToggle.setAttribute("aria-expanded", "true");
     dom.gatewayKeyInput.focus();
     return;
   }
@@ -1051,7 +1323,7 @@ async function runPlaygroundRequest(ev) {
       signal: controller.signal,
     });
 
-    renderRoutingHeaders(resp.headers, model);
+    renderRoutingHeaders(resp.headers, model, resp.ok);
 
     if (!resp.ok) {
       const errText = await resp.text();
@@ -1149,19 +1421,37 @@ async function runPlaygroundRequest(ev) {
     dom.pgRunBtn.disabled = false;
     dom.pgStopBtn.disabled = true;
     state.pgAbort = null;
-    refreshDashboardData();
+    refreshDashboardData({ silent: true });
   }
+}
+
+function resetPlaygroundOutput() {
+  dom.pgResponseBox.className = "pg-response-surface";
+  dom.pgResponseBox.textContent = READY_PROMPT_TEXT;
+  dom.pgTimingLabel.textContent = "TTFT: - | Total: -";
+  clearNode(dom.pgRoutingHeaders);
+  dom.pgRoutingHeaders.appendChild(el("span", "badge-pill", "No request sent yet"));
 }
 
 function bindEvents() {
   dom.navAuthToggle.addEventListener("click", () => {
     const isHidden = dom.authDrawer.hidden;
     dom.authDrawer.hidden = !isHidden;
-    dom.navAuthToggle.setAttribute("aria-expanded", String(!isHidden ? "false" : "true"));
+    dom.navAuthToggle.setAttribute("aria-expanded", String(isHidden));
     if (!dom.authDrawer.hidden) {
       dom.gatewayKeyInput.focus();
     }
   });
+
+  if (dom.toggleKeyVisibility) {
+    dom.toggleKeyVisibility.addEventListener("click", () => {
+      const showing = dom.gatewayKeyInput.type === "text";
+      dom.gatewayKeyInput.type = showing ? "password" : "text";
+      dom.toggleKeyVisibility.textContent = showing ? "Show" : "Hide";
+      dom.toggleKeyVisibility.setAttribute("aria-pressed", String(!showing));
+      dom.toggleKeyVisibility.setAttribute("aria-label", showing ? "Show gateway API key" : "Hide gateway API key");
+    });
+  }
 
   dom.authForm.addEventListener("submit", (ev) => {
     ev.preventDefault();
@@ -1176,10 +1466,61 @@ function bindEvents() {
     disconnectKey();
   });
 
+  dom.providerGrid.addEventListener("click", (ev) => {
+    const tile = ev.target.closest("button.provider-tile[data-provider]");
+    if (tile && dom.providerGrid.contains(tile)) {
+      onSelectProviderFilter(tile.dataset.provider);
+    }
+  });
+
+  dom.providerFilterPills.addEventListener("click", (ev) => {
+    const pill = ev.target.closest("button.filter-chip[data-filter-provider]");
+    if (pill && dom.providerFilterPills.contains(pill)) {
+      state.providerFilter = pill.dataset.filterProvider || "all";
+      state.page = 1;
+      renderProvidersAndFilterPills();
+      renderCatalogTable();
+    }
+  });
+
   dom.catalogSearch.addEventListener("input", () => {
     state.searchQuery = dom.catalogSearch.value;
     state.page = 1;
     renderCatalogTable();
+  });
+
+  dom.catalogSearch.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && dom.catalogSearch.value) {
+      ev.preventDefault();
+      dom.catalogSearch.value = "";
+      state.searchQuery = "";
+      state.page = 1;
+      renderCatalogTable();
+    }
+  });
+
+  if (dom.catalogSearchClear) {
+    dom.catalogSearchClear.addEventListener("click", () => {
+      dom.catalogSearch.value = "";
+      state.searchQuery = "";
+      state.page = 1;
+      renderCatalogTable();
+      dom.catalogSearch.focus();
+    });
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey) {
+      return;
+    }
+    const target = ev.target;
+    const tag = target && target.tagName ? target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || tag === "select" || (target && target.isContentEditable)) {
+      return;
+    }
+    ev.preventDefault();
+    dom.catalogSearch.focus();
+    dom.catalogSearch.select();
   });
 
   dom.toggleActiveOnly.addEventListener("click", () => {
@@ -1222,10 +1563,9 @@ function bindEvents() {
     const text = dom.sdkSnippetCode.textContent || "";
     try {
       await navigator.clipboard.writeText(text);
-      const orig = dom.copySnippetBtn.textContent;
       dom.copySnippetBtn.textContent = "Copied!";
       setTimeout(() => {
-        dom.copySnippetBtn.textContent = orig;
+        dom.copySnippetBtn.textContent = "Copy Snippet";
       }, 1400);
     } catch (_err) {
       dom.copySnippetBtn.textContent = "Copy manually";
@@ -1245,10 +1585,15 @@ function bindEvents() {
     }
   });
 
+  if (dom.pgClearBtn) {
+    dom.pgClearBtn.addEventListener("click", resetPlaygroundOutput);
+  }
+
   dom.eventsPauseBtn.addEventListener("click", () => {
     state.eventsPaused = !state.eventsPaused;
     dom.eventsPauseBtn.setAttribute("aria-pressed", String(state.eventsPaused));
     dom.eventsPauseBtn.textContent = state.eventsPaused ? "Resume Feed" : "Pause Feed";
+    updateEventsSseBadge();
   });
 
   dom.eventsClearBtn.addEventListener("click", () => {
@@ -1259,6 +1604,7 @@ function bindEvents() {
 
 function init() {
   bindEvents();
+  updateNavStatus();
   renderProvidersAndFilterPills();
   renderInspector(null);
 
