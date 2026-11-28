@@ -8,11 +8,11 @@ web
 
 ## Users
 
-Primary users are developers, AI engineers, and self-hosted operators who route OpenAI-compatible workloads through `minusgateway` across multiple borrowed or pooled upstream API keys.
+Primary users are developers, AI engineers, and self-hosted operators who route OpenAI-compatible workloads through `minusgateway` across multiple pooled upstream API keys.
 
 - **Confirmed operator and developer workflows (from implemented Web UI, CLI, and README):**
-  - Operators running `python -m minusgateway serve` to expose a local or team-accessible OpenAI-compatible gateway and administer keys, quotas, tokens, and live events via the browser console at `GET /`.
-  - Developers connecting LangChain (`ChatOpenAI`), the OpenAI SDK, or `curl` to `http://127.0.0.1:8000/v1`, picking exact upstream model IDs from `/v1/models`, and testing requests in the browser Playground.
+  - Operators running `python -m minusgateway serve` to expose a local or team-accessible OpenAI-compatible gateway and manage overview readiness, catalog headroom, inference tests, tokens, and live events across dedicated multi-page routes (`/`, `/catalog`, `/playground`, `/tokens`, `/events`).
+  - Developers connecting LangChain (`ChatOpenAI`), the OpenAI SDK, or `curl` to `http://127.0.0.1:8000/v1`, picking exact upstream model IDs from `/catalog`, testing multi-turn prompts and assistant prefill in `/playground`, and inspecting routing headers.
   - Operators monitoring capacity and health across terminal (`python -m minusgateway tui` with `--plain`, `--json`, and `--offline`) and browser surfaces.
 - **[Inferred] Extended user scenarios:**
   - [Inferred] Solo builders or small engineering teams pooling multiple free-tier or rate-limited keys across Google Gemini, NVIDIA NIM, Cloudflare Workers AI, and OpenCode Inference to avoid manual key rotation during agentic coding, evaluation runs, or CI pipelines.
@@ -24,16 +24,17 @@ Primary users are developers, AI engineers, and self-hosted operators who route 
 
 Success means:
 - Client applications target one OpenAI-compatible base URL and select exact upstream model IDs without virtual-tier abstractions or manual key juggling.
+- Unauthenticated operators immediately see live readiness status (`/readyz` + `/health`) so they can verify the gateway process is serving even before unlocking full inventory and quota telemetry.
 - Burst and daily quotas across pooled keys are respected through persisted GCRA pacing and automatic pre-headers failover before clients see avoidable `429` or `5xx` errors.
 - Operators can mint, inspect, and revoke scoped bearer credentials and observe live routing telemetry without leaking raw upstream or gateway secrets.
 
 ## Positioning
 
-Unlike SaaS LLM aggregators or virtual-pool proxies that hide upstream model names behind tier abstractions or require external Redis/Postgres clusters, `minusgateway` exposes the full live upstream `/models` catalog directly with zero tier gating and runs its entire quota, circuit-breaker, event, and scoped-token state in a single-writer local SQLite WAL ledger paired with a built-in browser console and Textual TUI.
+Unlike SaaS LLM aggregators or virtual-pool proxies that hide upstream model names behind tier abstractions or require external Redis/Postgres clusters, `minusgateway` exposes the full live upstream `/models` catalog directly with zero tier gating and runs its entire quota, circuit-breaker, event, and scoped-token state in a single-writer local SQLite WAL ledger paired with a built-in multi-page Perk browser console and Textual TUI.
 
 ## Operating Context
 
-- **Server and Web Console:** `python -m minusgateway serve` serves the FastAPI application, OpenAI-compatible `/v1/*` endpoints, operational probes (`/livez`, `/readyz`, `/health`, `/metrics`), and the built-in browser Web UI at `GET /` (`minusgateway/web/index.html`, `styles.css`, `app.js`).
+- **Server and Multi-Page Web Console:** `python -m minusgateway serve` serves the FastAPI application, OpenAI-compatible `/v1/*` endpoints, operational probes (`/livez`, `/readyz`, `/health`, `/metrics`), and five explicit UI routes (`/`, `/catalog`, `/playground`, `/tokens`, `/events`) sharing `minusgateway/web/index.html`, `styles.css`, and `app.js`.
 - **Configuration and Secrets:** Providers and defaults live in `gateway.yaml` (declarative Tier 2 OpenAI-compatible providers under `providers:` plus Tier 1 custom wire adapters in `BUILTIN_ADAPTERS` such as `cloudflare-ai`). Upstream keys load from `.env` with SHA-256 fingerprinting, deduplication, and optional `group|key` quota grouping.
 - **Companion Terminal Workflows:**
   - `python -m minusgateway provider list|add|validate` for secret-blind Tier 2 provider scaffolding and SSRF/schema checks.
@@ -45,43 +46,38 @@ Unlike SaaS LLM aggregators or virtual-pool proxies that hide upstream model nam
 ## Capabilities and Constraints
 
 - **Unified OpenAI Routing:** Serves `POST /v1/chat/completions` (streaming SSE and non-streaming), `POST /v1/embeddings`, `GET /v1/models` (with `?refresh=true`), and `GET /v1/models/{model_id}` across Google Gemini, NVIDIA NIM, OpenCode Inference, Cloudflare Workers AI, and custom OpenAI-compatible providers.
-- **Zero-Tier-Gating Catalog:** Fetches and exposes the complete live upstream `/models` catalog directly without tier systems or virtual model pools, paired with searchable catalog and slot inspection in the Web UI.
+- **Operate-Mode Multi-Page UI (`/` | `/catalog` | `/playground` | `/tokens` | `/events`):** History-API client routing backed by persistent DOM views keeps live `/v1/events` SSE tails and active `/playground` streams uninterrupted while navigating pages, with `/` search, `Ctrl+K` quick jump, and `?provider=&q=&model=` deep links.
+- **Multi-Turn Request & Routing Workbench (`/playground`):** Structured System Instructions, toggleable `user`/`assistant` message turn stack, and tabbed inspector (`Preview`, `Wire JSON`, `Routing & Timing`).
 - **SQLite GCRA Pooling and Failover:** Single-writer SQLite WAL ledger (`PRAGMA busy_timeout`, `BEGIN IMMEDIATE`) tracks persisted GCRA RPM/TPM pacing (`GCRA_PERIOD_SECONDS = 60.0`), `America/Los_Angeles` RPD windows, lease TTL reaping, and 3-state circuit breakers (`CLOSED`, `HALF_OPEN`, `OPEN`), with automatic pre-headers failover on `429`, `5xx`, `401`, and `403`.
-- **SQLite-Backed `mgw_` API Tokens:** Admin endpoints (`GET /v1/tokens`, `POST /v1/tokens`, `DELETE /v1/tokens/{token_id}`), CLI (`tokens`), and Web UI (`#tokens`) issue and revoke scoped `inference` or `admin` bearer tokens backed by SQLite `api_tokens` using per-token salts and SHA-256 digests:
-  - **Short-lived (`mgw_short_<id>_<secret>`):** bounded TTLs from `60s` minimum up to `7d`, with UI presets for `15m`, `1h`, `6h`, `24h`, and `7d`.
-  - **Long-lived (`mgw_live_<id>_<secret>`):** UI presets for `30d`, `90d`, `365d` (`1y`), or `never` (non-expiring; bounded integer TTLs allowed up to 10 years).
-  - Plaintext secret is returned once at minting; only masked prefixes (`mgw_...`) and salted SHA-256 hashes persist.
-- **Security and Transport Constraints:** Pinned-IP DNS SSRF validation, request body caps, WHATWG-compliant incremental SSE parsing with keepalives, cancellation-shielded lease cleanup, automated secret scrubbing, and browser-tab-only `sessionStorage` storage for the connected gateway key.
-- **Graceful Degradation:** Partially configured providers (for example missing `CLOUDFLARE_ACCOUNT_ID`) surface in `degraded_providers` across `/health` and the Web UI without blocking gateway startup.
+- **SQLite-Backed `mgw_` API Tokens (`/tokens`):** Admin endpoints (`GET /v1/tokens`, `POST /v1/tokens`, `DELETE /v1/tokens/{token_id}`), CLI (`tokens`), and Web UI issue and revoke scoped `inference` or `admin` bearer tokens backed by SQLite `api_tokens` using per-token salts and SHA-256 digests (`mgw_short_` `15m`-`7d`; `mgw_live_` `30d`/`90d`/`1y`/`never`).
+- **Security and Transport Constraints:** Pinned-IP DNS SSRF validation, request body caps, WHATWG-compliant incremental SSE parsing with keepalives, cancellation-shielded lease cleanup, strict CSP (`default-src 'self'`), zero `innerHTML`, automated secret scrubbing, and browser-tab-only `sessionStorage` storage for the connected gateway key.
 
 ## Brand Commitments
 
-- **Perk Visual Direction:** The browser console strictly follows the Perk design system: electric lime (`#beff50`) as the sole chromatic accent on warm parchment paper (`#f5f5eb`), pure white cards (`#ffffff`), off-black ink (`#14140f`), deep charcoal dark islands (`#30302a`), and ash hairline borders (`#d2d2c8`).
+- **Perk Visual Direction:** The browser console strictly follows the Perk design system: electric lime (`#beff50`) as the sole chromatic accent on warm parchment paper (`#f5f5eb`), pure white surfaces (`#ffffff`), off-black ink (`#14140f`), deep charcoal dark islands (`#30302a`), and ash hairline borders (`#d2d2c8`).
 - **Typography:** Self-hosted `Sono` WOFF2 (`weights 400 and 500` only) following `"OTSono"` in `--font-otsono`, paired with system UI monospace for model IDs, code snippets, and bearer token strings.
 - **Flat Tactile Geometry:** Zero `box-shadow` declarations and zero CSS gradients; hierarchy relies on surface shifts, `1px` borders, `28px` / `18px` / `8px` / `9999px` radii, and dark-island contrast.
 - **Editorial Discipline:** Zero U+2014 em-dashes and zero emojis across code, documentation, UI copy, and status badges.
 
 ## Evidence on Hand
 
-- **Documentation and Specs:** [README.md](README.md), [gateway.yaml](gateway.yaml), [.env.example](.env.example).
+- **Research & Specs:** [.minus/research/RES-002.md](.minus/research/RES-002.md), [README.md](README.md), [DESIGN.md](DESIGN.md), [gateway.yaml](gateway.yaml), [.env.example](.env.example).
 - **Web Console Implementation:** [minusgateway/web/index.html](minusgateway/web/index.html), [minusgateway/web/styles.css](minusgateway/web/styles.css), [minusgateway/web/app.js](minusgateway/web/app.js), and self-hosted font files [minusgateway/web/fonts/sono-latin.woff2](minusgateway/web/fonts/sono-latin.woff2) and [minusgateway/web/fonts/sono-latin-ext.woff2](minusgateway/web/fonts/sono-latin-ext.woff2).
 - **Core Backend Modules:** [minusgateway/app.py](minusgateway/app.py), [minusgateway/quota_ledger.py](minusgateway/quota_ledger.py), [minusgateway/security.py](minusgateway/security.py), [minusgateway/cli.py](minusgateway/cli.py).
-- **Verification Assets:** Playwright browser smoke tests in [tests/smoke](tests/smoke) covering the Web UI console and token management flows.
-- **Confirmed Absences:** No user-research interview transcripts, production telemetry case studies, or customer testimonials exist in the repository; any user-motivation statements beyond observed product mechanics are explicitly marked `[Inferred]`.
+- **Verification Assets:** [tests/test_web_ui.py](tests/test_web_ui.py) and Playwright browser smoke tests in [tests/smoke/test_webui_smoke.py](tests/smoke/test_webui_smoke.py).
+- **Confirmed Absences:** No user-research interview transcripts or production case studies exist in the repository; inferred scenarios are explicitly marked `[Inferred]`.
 
 ## Product Principles
 
-1. **Direct Upstream Truth Over Virtual Abstractions:** Expose real upstream model IDs, live slot states, and honest `degraded_providers` diagnostics rather than hiding capacity behind opaque tiers.
-2. **Single-Node Operational Simplicity:** Keep quota pacing, circuit state, event streaming, and scoped token storage in one local SQLite WAL file and one Python process without external broker dependencies.
-3. **Fail Safe on Secrets and Network Boundaries:** Never persist plaintext bearer tokens or expose `.env` values in UI/CLI/status responses, and enforce pinned-DNS SSRF checks before upstream calls.
-4. **High-Contrast Legibility Under Density:** Pair quiet editorial paper surfaces with crisp hairline boundaries, tabular numerals, and explicit text status prefixes so operators scan dense quota tables without visual noise.
+1. **Truthful Server Readiness Over Opaque Auth Walls:** Probe `/readyz` and `/health` on boot so operators always know whether the gateway is serving or offline before unlocking telemetry.
+2. **Task-Focused Views Over Endless Vertical Scrolls:** Dedicate independent, viewport-budgeted routes to Overview, Catalog, Playground, Tokens, and Events without generic SaaS card-soup.
+3. **Single-Node Operational Simplicity:** Keep quota pacing, circuit state, event streaming, and scoped token storage in one local SQLite WAL file and one Python process.
+4. **Fail Safe on Secrets and Network Boundaries:** Never persist plaintext bearer tokens or expose `.env` values in UI/CLI/status responses, and enforce pinned-DNS SSRF checks and strict CSP.
 
 ## Accessibility & Inclusion
 
 - **Implemented Web Console Standards:**
-  - Text status prefixes and semantic labels alongside color changes (`WCAG SC 1.4.1` discipline; status pills use explicit labels and avoid relying on hue alone).
-  - Surface-calibrated muted ink (`#595950` on `#f5f5eb` warm parchment and `#6e6e64` on `#ffffff` pure white) for readable contrast.
-  - Keyboard-first navigation: `.skip-link` ("Skip to gateway workspace"), `/` shortcut hint on model catalog search, `2px` `:focus-visible` outlines (`#14140f` on light surfaces, `#beff50` on dark islands and footer), and `aria-live="polite"` status regions.
+  - Text status prefixes alongside color changes (`WCAG SC 1.4.1`).
+  - Surface-calibrated muted ink (`#595950` on `#f5f5eb` warm parchment and `#6e6e64` on `#ffffff` pure white).
+  - Keyboard-first navigation: `.skip-link`, `/` search shortcut, `Ctrl+K` quick jump modal, ArrowUp/ArrowDown catalog selection, `Ctrl+Enter` playground execution, mobile thumb-arc bottom tab bar (`<= 820px`), `2px` `:focus-visible` outlines, and `aria-current="page"` SPA route focus management.
   - `@media (prefers-reduced-motion: reduce)` disables smooth scroll and UI transitions.
-- **Implemented Terminal Accessibility:** `minusgateway tui` supports `NO_COLOR=1` and compact `80x24` viewports.
-- **Open Verification Boundary:** No formal third-party WCAG 2.1 AA audit certificate is recorded in the repository; accessibility coverage is verified through stylesheet inspection and Playwright smoke checks.

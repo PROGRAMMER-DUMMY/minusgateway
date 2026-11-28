@@ -94,6 +94,15 @@ def test_web_ui_assets_satisfy_design_tokens_security_and_clean_formatting() -> 
     ):
         assert required_js_hook in app_js, f"Missing token UI hook in app.js: {required_js_hook}"
 
+    # Verify multi-page router and workbench hooks are present in app.js
+    for required_router_hook in (
+        "ROUTES",
+        "navigate",
+        "applyRoute",
+        "probeGatewayStatus",
+    ):
+        assert required_router_hook in app_js, f"Missing multi-page router hook in app.js: {required_router_hook}"
+
     node_bin = shutil.which("node")
     if node_bin is not None:
         check_res = subprocess.run(
@@ -122,17 +131,18 @@ async def test_web_ui_routes_headers_and_path_traversal_protection(tmp_path: Pat
             transport=httpx.ASGITransport(app=app),
             base_url="http://gateway.local",
         ) as client:
-            index_resp = await client.get("/")
-            assert index_resp.status_code == 200
-            assert "text/html" in index_resp.headers["content-type"]
-            assert index_resp.headers["x-content-type-options"] == "nosniff"
-            assert index_resp.headers["x-frame-options"] == "DENY"
+            for ui_route in ("/", "/catalog", "/playground", "/tokens", "/events"):
+                route_resp = await client.get(ui_route)
+                assert route_resp.status_code == 200, f"Expected 200 for {ui_route}"
+                assert "text/html" in route_resp.headers["content-type"]
+                assert route_resp.headers["x-content-type-options"] == "nosniff"
+                assert route_resp.headers["x-frame-options"] == "DENY"
 
-            csp_directives = _parse_csp_directives(index_resp.headers["content-security-policy"])
-            assert csp_directives.get("script-src") == "script-src 'self'"
-            assert csp_directives.get("font-src") == "font-src 'self'"
-            assert "One endpoint. Every live model." in index_resp.text
-            assert "Short-Lived" in index_resp.text
+                csp_directives = _parse_csp_directives(route_resp.headers["content-security-policy"])
+                assert csp_directives.get("script-src") == "script-src 'self'"
+                assert csp_directives.get("font-src") == "font-src 'self'"
+                assert "/ui/styles.css" in route_resp.text
+                assert "/ui/app.js" in route_resp.text
 
             css_resp = await client.get("/ui/styles.css")
             assert css_resp.status_code == 200
@@ -142,7 +152,7 @@ async def test_web_ui_routes_headers_and_path_traversal_protection(tmp_path: Pat
             js_resp = await client.get("/ui/app.js")
             assert js_resp.status_code == 200
             assert "javascript" in js_resp.headers["content-type"]
-            assert "runPlaygroundRequest" in js_resp.text
+            assert "/v1/tokens" in js_resp.text
 
             font_resp = await client.get("/ui/fonts/sono-latin.woff2")
             assert font_resp.status_code == 200
@@ -155,9 +165,11 @@ async def test_web_ui_routes_headers_and_path_traversal_protection(tmp_path: Pat
                 "/ui/../../pyproject.toml",
                 "/ui/fonts/../../pyproject.toml",
                 "/ui/app.py",
+                "/nonexistent-ui-route",
             ):
                 bad_resp = await client.get(bad_path)
-                assert bad_resp.status_code == 404
+                assert bad_resp.status_code == 404, f"Expected 404 for {bad_path}"
+                assert "application/json" in bad_resp.headers["content-type"]
 
             # Protected API endpoints still enforce authentication
             unauth_models = await client.get("/v1/models")

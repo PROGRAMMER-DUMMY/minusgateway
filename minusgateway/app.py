@@ -45,6 +45,7 @@ from minusgateway.telemetry import TelemetryRecorder
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 _WEB_FONTS_DIR = _WEB_DIR / "fonts"
+_WEB_UI_ROUTES: tuple[str, ...] = ("/", "/catalog", "/playground", "/tokens", "/events")
 _WEB_ASSETS: dict[str, str] = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
@@ -599,8 +600,7 @@ def create_app(
             },
         )
 
-    @app.get("/", include_in_schema=False)
-    async def web_console_index() -> Response:
+    async def _render_web_index() -> Response:
         content = _read_web_asset("index.html")
         if content is None:
             raise HTTPException(
@@ -616,6 +616,14 @@ def create_app(
         return HTMLResponse(
             content=content.decode("utf-8"),
             headers=_WEB_SECURITY_HEADERS,
+        )
+
+    for _ui_route in _WEB_UI_ROUTES:
+        app.add_api_route(
+            _ui_route,
+            _render_web_index,
+            methods=["GET"],
+            include_in_schema=False,
         )
 
     @app.get("/ui/fonts/{font_name}", include_in_schema=False)

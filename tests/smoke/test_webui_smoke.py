@@ -12,7 +12,7 @@ import threading
 import time
 
 import httpx
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 import uvicorn
 
 from minusgateway.app import create_app
@@ -169,22 +169,34 @@ def _running_smoke_server(tmp_path: Path) -> Iterator[str]:
         thread.join(timeout=10.0)
 
 
+def _attach_error_listeners(page: Page) -> tuple[list[str], list[str]]:
+    """Capture console errors and uncaught page errors for assertion at test end."""
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    page.on(
+        "console",
+        lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+    )
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    return console_errors, page_errors
+
+
+def _assert_no_horizontal_overflow(page: Page) -> None:
+    """Assert the document produces zero horizontal overflow in the active viewport."""
+    fits_viewport = page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth")
+    assert fits_viewport is True
+
+
 def test_perk_design_system_fonts_zero_shadows_and_zero_console_errors(tmp_path: Path) -> None:
-    """Verify Perk colors, self-hosted Sono font delivery, zero shadows, weight 400/500, and clean console."""
+    """Verify Perk Operate UI colors, self-hosted Sono font, zero shadows, weight 400/500, and direct routes."""
     with _running_smoke_server(tmp_path) as base_url:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             context = browser.new_context(viewport={"width": 1280, "height": 800})
             page = context.new_page()
-            console_errors: list[str] = []
-            page_errors: list[str] = []
+            console_errors, page_errors = _attach_error_listeners(page)
             font_statuses: list[int] = []
 
-            page.on(
-                "console",
-                lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
-            )
-            page.on("pageerror", lambda err: page_errors.append(str(err)))
             page.on(
                 "response",
                 lambda resp: font_statuses.append(resp.status)
@@ -193,9 +205,18 @@ def test_perk_design_system_fonts_zero_shadows_and_zero_console_errors(tmp_path:
             )
 
             try:
-                page.goto(base_url, wait_until="domcontentloaded")
-                expect(page.locator("h1.hero-title")).to_contain_text(
-                    "One endpoint. Every live model.",
+                root_resp = page.goto(base_url, wait_until="domcontentloaded")
+                assert root_resp is not None and root_resp.status == 200
+                expect(page.locator("h1.broadsheet-title")).to_contain_text(
+                    "Overview",
+                    timeout=10000,
+                )
+                expect(page.locator("#nav-status-label")).to_have_text(
+                    "READY",
+                    timeout=10000,
+                )
+                expect(page.locator('#provider-ledger-tbody tr[data-provider="gemini"]')).to_contain_text(
+                    "Ready",
                     timeout=10000,
                 )
                 page.evaluate("() => document.fonts.ready")
@@ -208,27 +229,50 @@ def test_perk_design_system_fonts_zero_shadows_and_zero_console_errors(tmp_path:
                 computed = page.evaluate(
                     """() => {
                         const primaryBtn = document.querySelector('.btn-primary');
-                        const authPanel = document.querySelector('.auth-panel');
-                        const h1 = document.querySelector('h1');
-                        const bodyStyle = getComputedStyle(document.body);
+                        const ledgerPanel = document.querySelector('.ledger-panel');
                         const btnStyle = primaryBtn ? getComputedStyle(primaryBtn) : null;
-                        const panelStyle = authPanel ? getComputedStyle(authPanel) : null;
-                        const h1Style = h1 ? getComputedStyle(h1) : null;
+                        const ledgerStyle = ledgerPanel ? getComputedStyle(ledgerPanel) : null;
+
+                        const badWeights = [];
+                        const weightSelector = 'body, h1, h2, h3, h4, h5, h6, p, a, button, span, th, td, dt, dd, label, li, code, kbd, strong, b';
+                        for (const node of document.querySelectorAll(weightSelector)) {
+                            if (node.closest('[hidden]')) continue;
+                            const style = getComputedStyle(node);
+                            if (style.display === 'none' || style.visibility === 'hidden') continue;
+                            const rect = node.getBoundingClientRect();
+                            if (rect.width === 0 && rect.height === 0) continue;
+                            if (style.fontWeight !== '400' && style.fontWeight !== '500') {
+                                badWeights.push({
+                                    tag: node.tagName,
+                                    cls: node.className,
+                                    weight: style.fontWeight,
+                                });
+                            }
+                        }
+
                         return {
                             btnBg: btnStyle ? btnStyle.backgroundColor : null,
                             btnShadow: btnStyle ? btnStyle.boxShadow : null,
-                            panelShadow: panelStyle ? panelStyle.boxShadow : null,
-                            h1Weight: h1Style ? h1Style.fontWeight : null,
-                            bodyWeight: bodyStyle.fontWeight,
+                            ledgerShadow: ledgerStyle ? ledgerStyle.boxShadow : null,
+                            badWeights,
                         };
                     }"""
                 )
 
                 assert computed["btnBg"] == "rgb(190, 255, 80)"
                 assert computed["btnShadow"] == "none"
-                assert computed["panelShadow"] == "none"
-                assert computed["h1Weight"] in ("400", "500")
-                assert computed["bodyWeight"] in ("400", "500")
+                assert computed["ledgerShadow"] == "none"
+                assert computed["badWeights"] == []
+
+                for route_path, view_id in (("/catalog", "#view-catalog"), ("/tokens", "#view-tokens")):
+                    route_resp = page.goto(f"{base_url}{route_path}", wait_until="domcontentloaded")
+                    assert route_resp is not None and route_resp.status == 200
+                    expect(page.locator(view_id)).to_be_visible(timeout=10000)
+                    expect(page.locator("#nav-status-label")).to_have_text(
+                        "READY",
+                        timeout=10000,
+                    )
+
                 assert console_errors == []
                 assert page_errors == []
             finally:
@@ -237,49 +281,49 @@ def test_perk_design_system_fonts_zero_shadows_and_zero_console_errors(tmp_path:
 
 
 def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -> None:
-    """Exercise admin connect, provider filter, `/` search, token minting, role split, playground, and revocation."""
+    """Exercise 5-route Operate UI: connect, catalog, playground multi-turn, token lifecycle, and events."""
     with _running_smoke_server(tmp_path) as base_url:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             context = browser.new_context(viewport={"width": 1280, "height": 800})
             page = context.new_page()
-            console_errors: list[str] = []
-            page_errors: list[str] = []
-
-            page.on(
-                "console",
-                lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
-            )
-            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            console_errors, page_errors = _attach_error_listeners(page)
             page.on("dialog", lambda dialog: dialog.accept())
 
             try:
                 page.goto(base_url, wait_until="domcontentloaded")
-                expect(page.locator("#nav-status-label")).to_have_text("Not Connected", timeout=10000)
+                expect(page.locator("#nav-status-label")).to_have_text("READY", timeout=10000)
 
                 page.locator("#gateway-key-input").fill(SMOKE_ADMIN_KEY)
                 page.locator("#connect-btn").click()
 
-                expect(page.locator("#nav-status-label")).to_have_text("LIVE Connected", timeout=10000)
-                expect(page.locator("#nav-auth-toggle")).to_have_text("Admin Key Ready", timeout=10000)
+                expect(page.locator("#nav-status-label")).to_have_text("LIVE", timeout=10000)
+                expect(page.locator("#nav-auth-toggle")).to_have_text("Admin Key", timeout=10000)
+                expect(page.locator("#auth-drawer")).to_be_hidden(timeout=10000)
 
                 nav_geometry = page.evaluate(
                     """() => {
                         const links = Array.from(document.querySelectorAll('.nav-link')).map((el) => {
                             const r = el.getBoundingClientRect();
-                            return { text: el.textContent.trim(), left: r.left, right: r.right };
+                            return { text: el.textContent.trim(), left: r.left, right: r.right, width: r.width };
                         });
-                        const pill = document.querySelector('#nav-status-pill').getBoundingClientRect();
-                        return { links, pillLeft: pill.left };
+                        const cmdkRect = document.querySelector('#cmdk-open-btn').getBoundingClientRect();
+                        return { links, cmdkLeft: cmdkRect.left };
                     }"""
                 )
-                assert len(nav_geometry["links"]) == 6
-                assert all(item["right"] < nav_geometry["pillLeft"] for item in nav_geometry["links"])
+                links = nav_geometry["links"]
+                assert len(links) == 5
+                assert all(item["width"] > 0 for item in links)
+                assert all(links[i]["right"] < links[i + 1]["left"] for i in range(len(links) - 1))
+                assert all(item["right"] < nav_geometry["cmdkLeft"] for item in links)
 
-                gemini_tile = page.locator('[data-provider="gemini"]')
-                expect(gemini_tile).to_contain_text("1 models", timeout=10000)
-                gemini_tile.click()
-                expect(gemini_tile).to_have_attribute("aria-pressed", "true", timeout=10000)
+                gemini_row = page.locator('#provider-ledger-tbody tr[data-provider="gemini"]')
+                expect(gemini_row).to_contain_text("1 slot", timeout=10000)
+                expect(gemini_row).to_contain_text("[OK] Serving", timeout=10000)
+                page.locator('#provider-ledger-tbody button[data-provider="gemini"]').click()
+
+                expect(page.locator("#view-catalog")).to_be_visible(timeout=10000)
+                assert "/catalog?provider=gemini" in page.url
                 expect(page.locator("#catalog-tbody")).to_contain_text(SMOKE_MODEL_ID, timeout=10000)
 
                 page.keyboard.press("/")
@@ -292,6 +336,58 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
                 clear_btn.click()
                 expect(search_input).to_have_value("", timeout=10000)
                 expect(clear_btn).to_be_hidden(timeout=10000)
+
+                page.locator(f'#catalog-tbody tr[data-model-id="{SMOKE_MODEL_ID}"] button.model-row-btn').click()
+                expect(page.locator("#inspector-title")).to_have_text(SMOKE_MODEL_ID, timeout=10000)
+                send_btn = page.locator("#send-to-playground-btn")
+                expect(send_btn).to_have_text("Open in Playground", timeout=10000)
+                send_btn.click()
+
+                expect(page.locator("#view-playground")).to_be_visible(timeout=10000)
+                assert "/playground?model=" in page.url
+                expect(page.locator("#pg-model-input")).to_have_value(SMOKE_MODEL_ID, timeout=10000)
+
+                page.locator("#pg-add-turn-btn").click()
+                second_turn = page.locator('.pg-turn-card[data-turn-index="1"]')
+                expect(second_turn).to_be_visible(timeout=10000)
+                second_role_btn = second_turn.locator("button.pg-role-toggle")
+                if second_role_btn.inner_text().strip().lower() == "assistant":
+                    second_role_btn.click()
+                    expect(second_role_btn).to_have_text("user", timeout=10000)
+                second_role_btn.click()
+                expect(second_role_btn).to_have_text("assistant", timeout=10000)
+                second_turn.locator("textarea.pg-turn-input").fill("{")
+
+                page.locator("#pg-tab-wire").click()
+                expect(page.locator("#pg-panel-wire")).to_be_visible(timeout=10000)
+                expect(page.locator("#pg-wire-request-code")).to_contain_text('"role": "assistant"', timeout=10000)
+                expect(page.locator("#pg-wire-request-code")).to_contain_text('"content": "{"', timeout=10000)
+
+                page.locator("#pg-tab-preview").click()
+                expect(page.locator("#pg-panel-preview")).to_be_visible(timeout=10000)
+                second_turn.locator("button.pg-turn-remove").click()
+                expect(page.locator(".pg-turn-card")).to_have_count(1, timeout=10000)
+
+                page.locator("#pg-run-btn").click()
+                pg_response = page.locator("#pg-response-box")
+                expect(pg_response).to_contain_text(SMOKE_RESPONSE_TEXT, timeout=10000)
+                assert "is-error" not in (pg_response.get_attribute("class") or "")
+
+                page.locator("#pg-tab-routing").click()
+                expect(page.locator("#pg-panel-routing")).to_be_visible(timeout=10000)
+                expect(page.locator("#pg-routing-kv")).to_be_visible(timeout=10000)
+                expect(page.locator("#pg-routing-kv")).to_contain_text(SMOKE_MODEL_ID, timeout=10000)
+                page.locator("#pg-tab-preview").click()
+
+                page.go_back()
+                expect(page.locator("#view-catalog")).to_be_visible(timeout=10000)
+                assert "/catalog" in page.url
+                page.go_forward()
+                expect(page.locator("#view-playground")).to_be_visible(timeout=10000)
+                assert "/playground" in page.url
+
+                page.locator('a.nav-link[data-route="/tokens"]').click()
+                expect(page.locator("#view-tokens")).to_be_visible(timeout=10000)
 
                 page.locator("#token-name-input").fill("smoke-short-key")
                 page.locator('[data-token-lifetime="short"]').click()
@@ -309,18 +405,28 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
                 assert short_token_secret.startswith("mgw_short_")
 
                 page.locator("#token-use-session-btn").click()
-                expect(page.locator("#nav-auth-toggle")).to_have_text("Client Key Ready", timeout=10000)
+                expect(page.locator("#nav-auth-toggle")).to_have_text("Client Key", timeout=10000)
                 expect(page.locator("#tokens-admin-notice")).to_be_visible(timeout=10000)
+                expect(page.locator("#auth-drawer")).to_be_hidden(timeout=10000)
 
+                page.locator('a.nav-link[data-route="/playground"]').click()
+                expect(page.locator("#view-playground")).to_be_visible(timeout=10000)
+                page.locator("#pg-clear-btn").click()
+                expect(pg_response).not_to_contain_text(SMOKE_RESPONSE_TEXT, timeout=10000)
                 page.locator("#pg-model-input").fill(SMOKE_MODEL_ID)
                 page.locator("#pg-run-btn").click()
-                pg_response = page.locator("#pg-response-box")
                 expect(pg_response).to_contain_text(SMOKE_RESPONSE_TEXT, timeout=10000)
                 assert "is-error" not in (pg_response.get_attribute("class") or "")
 
+                page.locator("#nav-auth-toggle").click()
+                expect(page.locator("#auth-drawer")).to_be_visible(timeout=10000)
                 page.locator("#gateway-key-input").fill(SMOKE_ADMIN_KEY)
                 page.locator("#connect-btn").click()
-                expect(page.locator("#nav-auth-toggle")).to_have_text("Admin Key Ready", timeout=10000)
+                expect(page.locator("#nav-auth-toggle")).to_have_text("Admin Key", timeout=10000)
+                expect(page.locator("#auth-drawer")).to_be_hidden(timeout=10000)
+
+                page.locator('a.nav-link[data-route="/tokens"]').click()
+                expect(page.locator("#view-tokens")).to_be_visible(timeout=10000)
 
                 short_row = page.locator("#tokens-tbody tr", has_text="smoke-short-key")
                 expect(short_row).to_be_visible(timeout=10000)
@@ -357,6 +463,21 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
                     assert long_resp.status_code == 200
                     assert long_resp.json()["data"][0]["id"] == SMOKE_MODEL_ID
 
+                page.locator('a.nav-link[data-route="/events"]').click()
+                expect(page.locator("#view-events")).to_be_visible(timeout=10000)
+                event_rows = page.locator("#events-tbody tr[data-event-key]")
+                expect(event_rows.first).to_be_visible(timeout=10000)
+                all_count = event_rows.count()
+                page.locator('#view-events [data-event-filter="token"]').click()
+                expect(event_rows.first).to_be_visible(timeout=10000)
+                token_count = event_rows.count()
+                assert 1 <= token_count <= all_count
+                page.locator('#view-events [data-event-filter="all"]').click()
+                expect(event_rows).to_have_count(all_count, timeout=10000)
+                event_rows.first.click()
+                expect(page.locator("#event-detail-drawer")).to_be_visible(timeout=10000)
+                expect(page.locator("#event-detail-pre")).to_contain_text("event_type", timeout=10000)
+
                 assert console_errors == []
                 assert page_errors == []
             finally:
@@ -365,49 +486,53 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
 
 
 def test_perk_mobile_390x844_responsive_no_overflow(tmp_path: Path) -> None:
-    """Ensure 390x844 mobile viewport has zero horizontal overflow and clears sticky header on #tokens."""
+    """Verify 390x844 mobile viewport overflow, bottom tab bar navigation, and catalog inspector sheet."""
     with _running_smoke_server(tmp_path) as base_url:
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True)
             context = browser.new_context(viewport={"width": 390, "height": 844})
             page = context.new_page()
+            console_errors, page_errors = _attach_error_listeners(page)
 
             try:
                 page.goto(base_url, wait_until="domcontentloaded")
-                expect(page.locator("h1.hero-title")).to_be_visible(timeout=10000)
-
-                initial_overflow = page.evaluate(
-                    "() => document.documentElement.scrollWidth <= window.innerWidth"
-                )
-                assert initial_overflow is True
+                expect(page.locator("h1.broadsheet-title")).to_be_visible(timeout=10000)
+                expect(page.locator("#nav-status-label")).to_have_text("READY", timeout=10000)
+                expect(page.locator(".nav-links")).to_be_hidden(timeout=10000)
+                expect(page.locator("#mobile-tab-bar")).to_be_visible(timeout=10000)
+                _assert_no_horizontal_overflow(page)
 
                 page.locator("#gateway-key-input").fill(SMOKE_ADMIN_KEY)
                 page.locator("#connect-btn").click()
-                expect(page.locator("#nav-status-label")).to_have_text("LIVE Connected", timeout=10000)
+                expect(page.locator("#nav-status-label")).to_have_text("LIVE", timeout=10000)
+                expect(page.locator("#auth-drawer")).to_be_hidden(timeout=10000)
+                _assert_no_horizontal_overflow(page)
 
-                connected_overflow = page.evaluate(
-                    "() => document.documentElement.scrollWidth <= window.innerWidth"
-                )
-                assert connected_overflow is True
-
-                tokens_nav = page.locator('a[href="#tokens"]').first
-                if tokens_nav.is_visible():
-                    tokens_nav.click()
-                else:
-                    page.evaluate("() => { window.location.hash = '#tokens'; }")
-
-                page.wait_for_function(
-                    """() => {
-                        const el = document.getElementById('tokens-heading');
-                        if (!el) return false;
-                        const rect = el.getBoundingClientRect();
-                        return rect.top >= 48 && rect.bottom <= window.innerHeight;
-                    }""",
-                    timeout=10000,
-                )
+                page.locator('a.mobile-tab-item[data-route="/tokens"]').click()
+                expect(page.locator("#view-tokens")).to_be_visible(timeout=10000)
+                _assert_no_horizontal_overflow(page)
                 heading_box = page.locator("#tokens-heading").bounding_box()
                 assert heading_box is not None
                 assert heading_box["y"] >= 48
+
+                page.locator('a.mobile-tab-item[data-route="/catalog"]').click()
+                expect(page.locator("#view-catalog")).to_be_visible(timeout=10000)
+                _assert_no_horizontal_overflow(page)
+
+                page.locator(f'#catalog-tbody tr[data-model-id="{SMOKE_MODEL_ID}"] button.model-row-btn').click()
+                expect(page.locator("#model-inspector.is-mobile-open")).to_be_visible(timeout=10000)
+                expect(page.locator("#inspector-backdrop")).to_be_visible(timeout=10000)
+
+                page.keyboard.press("Escape")
+                expect(page.locator("#model-inspector.is-mobile-open")).to_have_count(0, timeout=10000)
+                expect(page.locator("#inspector-backdrop")).to_be_hidden(timeout=10000)
+
+                page.locator('a.mobile-tab-item[data-route="/events"]').click()
+                expect(page.locator("#view-events")).to_be_visible(timeout=10000)
+                _assert_no_horizontal_overflow(page)
+
+                assert console_errors == []
+                assert page_errors == []
             finally:
                 context.close()
                 browser.close()

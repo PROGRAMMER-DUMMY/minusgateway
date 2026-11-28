@@ -203,28 +203,28 @@ A disciplined warm-neutral palette calibrated for editorial contrast, using a si
 **Character:** Rounded, technical, and compact-tracked (`-0.03em` on headings, `-0.012em` on body copy) so dense telemetry tables and editorial headlines share a unified mechanical rhythm without ever needing heavy bold weights.
 
 ### Hierarchy
-- **Display** (`500`, `clamp(36px, 4.8vw, 60px)`, `1.04` line-height, `-0.03em` tracking): Hero statement ("One endpoint. Every live model.") with `text-wrap: balance`.
-- **Display Large / Medium** (`500`, `clamp(28px, 3vw, 38px)` / `clamp(24px, 2.5vw, 31px)`, `1.14` / `1.16` line-height): Major section band titles (`Provider Workspace`, `Model Catalog & Capacity`, `Live Gateway Playground`, `Short-Lived & Long-Lived API Tokens`).
-- **Title / Title Small** (`500`, `21px` / `17px`, `1.24` / `1.3` line-height): Card headings, inspector model title, and provider tile titles.
-- **Body / Body Small** (`400`, `16px` / `14px`, `1.5` / `1.48` line-height): Workspace descriptions, helper text, form labels, and table controls (`text-wrap: pretty`, `max-width` capped around `54ch`-`62ch` on prose blocks).
-- **Label** (`500`, `11px`-`12px`, `0.06em`-`0.1em` tracking, uppercase): Eyebrow specs inside the lime hero panel (`hero-spec-label`), `GATEWAY` header badge (`badge-accent`), and footer column headings (`footer-heading`).
-- **Tabular Telemetry & Mono** (`tabular-nums`, `12px`-`20px`): Enforced via `.tabular-num` on KPI counters, quota meters, TTFT columns, token timestamps, and pagination indicators so live updates never cause horizontal jitter.
+- **Display** (`500`, `clamp(28px, 3.1vw, 40px)`, `1.08` line-height, `-0.03em` tracking): Broadsheet header statement (`broadsheet-title`, "Gateway Control Plane") with `text-wrap: balance`.
+- **Display Medium** (`500`, `clamp(22px, 2.3vw, 28px)`, `1.14` line-height): Route workbench headings (`Model Catalog & Capacity`, `Short-Lived & Long-Lived API Tokens`, `Live Gateway Event Stream`).
+- **Title / Title Small** (`500`, `20px` / `16px`, `1.24` / `1.3` line-height): Panel headings, inspector model title, ledger headers, and toolbar titles.
+- **Body / Body Small** (`400`, `16px` / `14px`, `1.5` / `1.46` line-height): Workspace descriptions, helper text, form labels, and table controls (`text-wrap: pretty`, `max-width` capped around `54ch`-`64ch` on prose blocks).
+- **Label** (`500`, `11px`-`12px`, `0.06em`-`0.1em` tracking, uppercase): Header accent pill `GATEWAY` (`badge-accent`), playground turn role toggles, and footer column headings (`footer-heading`). Zero eyebrows or marketing kickers appear above section headings.
+- **Tabular Telemetry & Mono** (`tabular-nums`, `12px`-`22px`): Enforced via `.tabular-num` on KPI counters, quota meters, TTFT columns, latency timing readouts, token timestamps, and pagination indicators.
 
 ### Named Rules
-**The Two-Weight Ceiling Rule.** Headings, strong tags, buttons, and table headers use weight `500`; body prose and inputs use weight `400`. Never load or synthesize weights `600`, `700`, or `800`.
+**The Two-Weight Ceiling Rule.** Headings, strong tags, buttons, `dt`, `summary`, `legend`, and table headers use weight `500`; body prose and inputs use weight `400`. Never load or synthesize weights `600`, `700`, or `800`.
 
 ## Layout
 
-The console uses a single centered container (`max-width: 1200px`, `36px` horizontal padding on desktop, collapsing to `18px` at `<= 760px`) stacked across alternating full-bleed bands (`56px` vertical padding on desktop, `40px` on mobile).
+The console operates as a persistent **5-route History API shell** (`/`, `/catalog`, `/playground`, `/tokens`, `/events`) constrained inside `max-width: 1200px` (`28px` horizontal padding on desktop, collapsing to `16px` / `12px` on compact screens). Switching routes keeps active SSE event streams and streaming completions mounted without losing state.
 
-- **Hero Band:** Asymmetric two-column grid (`1.3fr` copy and CTAs beside a `0.9fr` `minmax(300px, 0.9fr)` electric-lime spec panel) above the full-width workspace key authentication card (`auth-panel`) with an inline 4-column KPI strip (`kpi-strip`).
-- **Provider Workspace:** Auto-fit responsive card grid (`repeat(auto-fit, minmax(240px, 1fr))`, `16px` gap).
-- **Catalog & Capacity Workspace:** Two-column split (`minmax(0, 1.85fr)` catalog table card beside a sticky `minmax(300px, 360px)` model inspector card anchored at `top: 76px`).
-- **Playground & Token Builder Grids:** Symmetrical 50/50 two-column workbenches (`28px` / `24px` gaps) pairing controls on the left with live output or TTL presets on the right.
+- **Overview Broadsheet (`/`):** Compact Operate header (`Gateway Control Plane` + quick jump CTAs), 4-column hairline KPI strip (`kpi-strip`), asymmetric 2-column broadsheet (`1.45fr` hairline Provider Pool Ledger beside `1fr` Recent Transitions rail and workflow launchers), and dark footer anchored exclusively to Overview.
+- **Catalog Split Workspace (`/catalog`):** Viewport-locked `calc(100dvh - 62px)` split view (`minmax(0, 1.85fr)` fixed-layout paginated table beside `minmax(320px, 380px)` internal-scrolling Model Inspector with SDK snippets and deep link to `/playground?model=...`). Below `1020px`, selecting a row opens a flat bottom sheet inspector with backdrop and `Escape` focus restoration.
+- **Inference Workbench (`/playground`):** Viewport-locked `calc(100dvh - 62px)` split console pairing top parameter toolbar (`Model`, `Max Tokens`, `SSE`, `Run Request`, `Abort`, `Reset`), System Instructions + dynamic `user`/`assistant` message turn stack on the left, and a 3-tab inspector (`Preview`, `Wire JSON`, `Routing & Timing`) on the right.
+- **Scoped Tokens (`/tokens`) & Telemetry Events (`/events`):** Dedicated admin workbenches with non-shifting `#30302a` token secret reveal slot, keyed token row reconciliation, category-filtered incremental SSE event feed, client-side NDJSON export, and slide-over Event Detail drawer.
 - **Responsive Breakpoints:**
-  - `<= 1060px`: Primary anchor navigation links collapse to preserve a clean header bar.
-  - `<= 1020px`: Multi-column hero, catalog/inspector, playground, and token-builder grids collapse to a single column; sticky inspector resets to static flow; the 4-up KPI strip wraps into a `2x2` hairline grid.
-  - `<= 760px`: Container horizontal padding narrows to `18px`, card padding reduces to `20px` with `18px` inner radius, and nested two-up form rows stack vertically.
+  - `<= 1020px`: Multi-column broadsheet, catalog/inspector, playground, token-builder, and event-drawer grids stack cleanly; 4-up KPI strip wraps to `2x2`; inspector opens as a zero-shadow bottom sheet (`border-top: 2px solid #14140f`).
+  - `<= 820px`: Desktop `.nav-links` hide and a fixed bottom thumb-arc navigation tab bar (`.mobile-tab-bar`, `56px + env(safe-area-inset-bottom)`) activates across all 5 routes.
+  - `overflow: clip`, `min-height: 0; min-width: 0;`, `scrollbar-gutter: stable`, and `width: 100%` prevent double scrollbars and Chromium sticky clipping.
 
 ## Elevation & Depth
 
