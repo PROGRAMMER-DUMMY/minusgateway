@@ -11,7 +11,8 @@ import re
 import secrets
 import socket
 import ssl
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -275,7 +276,7 @@ class PinnedSSRFNetworkBackend(httpcore.AsyncNetworkBackend):
         self._allow_local = allow_local
         self._allowed_cidrs = allowed_cidrs
         self._gateway_port = gateway_port
-        self._inner = inner or httpcore.AsyncNetworkBackend()
+        self._inner = inner or httpcore.AnyIOBackend()
 
     async def connect_tcp(
         self,
@@ -285,7 +286,7 @@ class PinnedSSRFNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.AsyncNetworkStream:
-        clean_host = host.rstrip(".").lower()
+        clean_host = host.strip("[]").rstrip(".").lower()
         if self._gateway_port is not None and port == self._gateway_port and clean_host in LOOPBACK_HOSTS:
             raise SSRFBlockedError(f"Blocked connection targeting gateway self-port {port}")
 
@@ -300,6 +301,7 @@ class PinnedSSRFNetworkBackend(httpcore.AsyncNetworkBackend):
             raise SSRFBlockedError(f"DNS returned no addresses for {clean_host}")
 
         validated_ips: list[str] = []
+        seen_ips: set[str] = set()
         for _, _, _, _, sockaddr in infos:
             ip_str = str(sockaddr[0])
             assert_ip_allowed(
@@ -313,15 +315,26 @@ class PinnedSSRFNetworkBackend(httpcore.AsyncNetworkBackend):
                         raise SSRFBlockedError(f"Blocked loopback connection on gateway self-port {port}")
                 except ValueError:
                     pass
-            validated_ips.append(ip_str)
+            if ip_str not in seen_ips:
+                seen_ips.add(ip_str)
+                validated_ips.append(ip_str)
 
-        return await self._inner.connect_tcp(
-            host=validated_ips[0],
-            port=port,
-            timeout=timeout,
-            local_address=local_address,
-            socket_options=socket_options,
-        )
+        last_exc: Exception | None = None
+        for pinned_ip in validated_ips:
+            try:
+                return await self._inner.connect_tcp(
+                    host=pinned_ip,
+                    port=port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout, OSError) as exc:
+                last_exc = exc
+
+        if last_exc is not None:
+            raise last_exc
+        raise httpcore.ConnectError(f"Failed to connect to resolved addresses for {clean_host}")
 
     async def connect_unix_socket(
         self,
@@ -333,6 +346,51 @@ class PinnedSSRFNetworkBackend(httpcore.AsyncNetworkBackend):
 
     async def sleep(self, seconds: float) -> None:
         await self._inner.sleep(seconds)
+
+
+@contextmanager
+def _map_httpcore_errors() -> Iterator[None]:
+    """Translate httpcore transport errors into httpx exception types."""
+    try:
+        yield
+    except httpcore.ConnectTimeout as exc:
+        raise httpx.ConnectTimeout(str(exc)) from exc
+    except httpcore.ReadTimeout as exc:
+        raise httpx.ReadTimeout(str(exc)) from exc
+    except httpcore.WriteTimeout as exc:
+        raise httpx.WriteTimeout(str(exc)) from exc
+    except httpcore.PoolTimeout as exc:
+        raise httpx.PoolTimeout(str(exc)) from exc
+    except httpcore.TimeoutException as exc:
+        raise httpx.TimeoutException(str(exc)) from exc
+    except httpcore.ConnectError as exc:
+        raise httpx.ConnectError(str(exc)) from exc
+    except httpcore.ReadError as exc:
+        raise httpx.ReadError(str(exc)) from exc
+    except httpcore.WriteError as exc:
+        raise httpx.WriteError(str(exc)) from exc
+    except httpcore.UnsupportedProtocol as exc:
+        raise httpx.UnsupportedProtocol(str(exc)) from exc
+    except httpcore.ProtocolError as exc:
+        raise httpx.ProtocolError(str(exc)) from exc
+    except httpcore.NetworkError as exc:
+        raise httpx.NetworkError(str(exc)) from exc
+
+
+class _PinnedAsyncByteStream(httpx.AsyncByteStream):
+    """Wrap an httpcore stream in an httpx.AsyncByteStream with error mapping."""
+
+    def __init__(self, httpcore_stream: Any) -> None:
+        self._stream = httpcore_stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        with _map_httpcore_errors():
+            async for chunk in self._stream:
+                yield chunk
+
+    async def aclose(self) -> None:
+        if hasattr(self._stream, "aclose"):
+            await self._stream.aclose()
 
 
 class SSRFPinnedTransport(httpx.AsyncBaseTransport):
@@ -374,11 +432,12 @@ class SSRFPinnedTransport(httpx.AsyncBaseTransport):
             content=request.stream,
             extensions=request.extensions,
         )
-        resp = await self._pool.handle_async_request(req)
+        with _map_httpcore_errors():
+            resp = await self._pool.handle_async_request(req)
         return httpx.Response(
             status_code=resp.status,
             headers=resp.headers,
-            stream=resp.stream,
+            stream=_PinnedAsyncByteStream(resp.stream),
             extensions=resp.extensions,
         )
 

@@ -19,6 +19,7 @@ from minusgateway.app import create_app
 from minusgateway.catalog import ModelCatalog
 from minusgateway.config import load_config
 from minusgateway.models import GatewayConfig
+from minusgateway.security import SSRFBlockedError, build_hardened_async_client
 
 MOCK_GEMINI_MODELS = [
     {"id": "models/gemini-3.5-flash-lite", "object": "model", "owned_by": "google"},
@@ -841,4 +842,46 @@ async def test_lifespan_shutdown_unblocks_sse_and_waits_for_drain(tmp_path: Path
     assert runtime.shutting_down is True
     assert runtime.active_requests == 0
     assert len(runtime.event_bus._subscribers) == 0
+
+
+async def test_ssrf_pinned_transport_real_tcp_roundtrip_and_self_port_guard() -> None:
+    async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            body = b'{"ok":true}'
+            header = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            writer.write(header + body)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    tcp_server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+    try:
+        port = int(tcp_server.sockets[0].getsockname()[1])
+        async with build_hardened_async_client(
+            timeout=httpx.Timeout(5.0, connect=2.0),
+            allow_local=True,
+            gateway_port=port + 1,
+        ) as ok_client:
+            resp = await ok_client.get(f"http://127.0.0.1:{port}/ping")
+            assert isinstance(resp.stream, httpx.AsyncByteStream)
+            assert resp.status_code == 200
+            assert resp.json() == {"ok": True}
+
+        async with build_hardened_async_client(
+            timeout=httpx.Timeout(5.0, connect=2.0),
+            allow_local=True,
+            gateway_port=port,
+        ) as blocked_client:
+            with pytest.raises(SSRFBlockedError):
+                await blocked_client.get(f"http://127.0.0.1:{port}/ping")
+    finally:
+        tcp_server.close()
+        await tcp_server.wait_closed()
+
 

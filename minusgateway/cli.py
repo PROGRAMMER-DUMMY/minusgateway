@@ -566,7 +566,8 @@ async def _run_probe(
                     )
             except Exception as exc:
                 all_ok = False
-                scrubbed = scrub_secrets(str(exc), known_secrets=known_secrets)
+                detail = str(exc).strip() or type(exc).__name__
+                scrubbed = scrub_secrets(detail, known_secrets=known_secrets)
                 rows.append(
                     {
                         "slot_id": acc.id,
