@@ -2,6 +2,7 @@ const SESSION_KEY_STORAGE = "minusgateway_api_key";
 const PAGE_SIZE = 10;
 const MAX_EVENTS = 150;
 const READY_PROMPT_TEXT = "Ready. Choose any model and click Send Request to test live routing.";
+const TOKENS_ADMIN_NOTICE_TEXT = "Admin GATEWAY_API_KEY required to mint or revoke API tokens.";
 
 const PROVIDER_META = {
   gemini: { label: "Google Gemini", chip: "GM", chipClass: "chip-blue", desc: "Google AI Studio OpenAI endpoint" },
@@ -40,6 +41,12 @@ const state = {
   lastDatalistSig: "",
   lastInspectorSig: "",
   lastCatalogSig: "",
+  tokens: [],
+  tokenLifetime: "short",
+  tokenTtlSeconds: 3600,
+  tokenRole: "inference",
+  lastCreatedSecret: null,
+  tokensLoaded: false,
 };
 
 const dom = {
@@ -96,6 +103,24 @@ const dom = {
   eventsPauseBtn: document.getElementById("events-pause-btn"),
   eventsClearBtn: document.getElementById("events-clear-btn"),
   eventsTbody: document.getElementById("events-tbody"),
+  tokensRefreshBtn: document.getElementById("tokens-refresh-btn"),
+  tokensAdminNotice: document.getElementById("tokens-admin-notice"),
+  tokenCreateForm: document.getElementById("token-create-form"),
+  tokenNameInput: document.getElementById("token-name-input"),
+  tokenLifetimeGroup: document.getElementById("token-lifetime-group"),
+  tokenShortPresets: document.getElementById("token-short-presets"),
+  tokenLongPresets: document.getElementById("token-long-presets"),
+  tokenRoleGroup: document.getElementById("token-role-group"),
+  tokenCreateBtn: document.getElementById("token-create-btn"),
+  tokenFormFeedback: document.getElementById("token-form-feedback"),
+  tokenSecretReveal: document.getElementById("token-secret-reveal"),
+  tokenRevealMeta: document.getElementById("token-reveal-meta"),
+  tokenSecretValue: document.getElementById("token-secret-value"),
+  tokenCopySecretBtn: document.getElementById("token-copy-secret-btn"),
+  tokenUseSessionBtn: document.getElementById("token-use-session-btn"),
+  tokenDismissSecretBtn: document.getElementById("token-dismiss-secret-btn"),
+  tokensCountLabel: document.getElementById("tokens-count-label"),
+  tokensTbody: document.getElementById("tokens-tbody"),
 };
 
 function el(tag, className = "", text = null) {
@@ -200,6 +225,122 @@ function setAuthFeedback(message, kind = "") {
   dom.authFeedback.className = "auth-feedback body-sm" + (kind ? ` ${kind}` : "");
 }
 
+function formatTokenDuration(seconds) {
+  const total = Math.max(0, Math.ceil(Number(seconds || 0)));
+  if (total >= 86400) {
+    const days = Math.floor(total / 86400);
+    const hours = Math.floor((total % 86400) / 3600);
+    return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  }
+  if (total >= 3600) {
+    const hours = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  if (total >= 60) {
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+  }
+  return `${total}s`;
+}
+
+function formatTokenExpiry(evOrRow) {
+  if (!evOrRow || evOrRow.expires_at === null || evOrRow.expires_at === undefined) {
+    return "Never expires";
+  }
+  const expiresAt = Number(evOrRow.expires_at);
+  if (!Number.isFinite(expiresAt) || expiresAt <= 0) {
+    return "Never expires";
+  }
+  const tsLabel = new Date(expiresAt * 1000).toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+  const remaining =
+    evOrRow.remaining_seconds !== null && evOrRow.remaining_seconds !== undefined
+      ? Number(evOrRow.remaining_seconds)
+      : expiresAt - Date.now() / 1000;
+  if (evOrRow.status === "revoked") {
+    return `Revoked (exp ${tsLabel})`;
+  }
+  if (evOrRow.status === "expired" || remaining <= 0) {
+    return `Expired (${tsLabel})`;
+  }
+  return `${formatTokenDuration(remaining)} left (${tsLabel})`;
+}
+
+function formatTokenLastUsed(ts) {
+  if (ts === null || ts === undefined) {
+    return "Never";
+  }
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) {
+    return "Never";
+  }
+  return new Date(n * 1000).toLocaleString([], {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+
+function setTokenFormFeedback(msg, kind = "") {
+  if (!dom.tokenFormFeedback) {
+    return;
+  }
+  dom.tokenFormFeedback.textContent = msg;
+  dom.tokenFormFeedback.className = "auth-feedback body-sm" + (kind ? ` ${kind}` : "");
+}
+
+function clearTokenReveal() {
+  state.lastCreatedSecret = null;
+  if (dom.tokenSecretReveal) {
+    dom.tokenSecretReveal.hidden = true;
+  }
+  if (dom.tokenSecretValue) {
+    dom.tokenSecretValue.textContent = "";
+  }
+  if (dom.tokenRevealMeta) {
+    dom.tokenRevealMeta.textContent = "";
+  }
+}
+
+function updateTokensAuthState() {
+  const isAdmin = state.connected && state.role === "admin";
+  if (!isAdmin) {
+    if (dom.tokensAdminNotice) {
+      dom.tokensAdminNotice.hidden = false;
+      dom.tokensAdminNotice.textContent = TOKENS_ADMIN_NOTICE_TEXT;
+    }
+    if (dom.tokenCreateBtn) {
+      dom.tokenCreateBtn.disabled = true;
+    }
+    if (dom.tokensRefreshBtn) {
+      dom.tokensRefreshBtn.disabled = true;
+    }
+    state.tokens = [];
+    state.tokensLoaded = false;
+    renderTokensTable();
+    return;
+  }
+
+  if (dom.tokensAdminNotice) {
+    dom.tokensAdminNotice.hidden = true;
+  }
+  if (dom.tokenCreateBtn) {
+    dom.tokenCreateBtn.disabled = false;
+  }
+  if (dom.tokensRefreshBtn) {
+    dom.tokensRefreshBtn.disabled = false;
+  }
+}
+
 function updateEventsSseBadge() {
   if (!dom.eventsSseBadge) {
     return;
@@ -243,6 +384,7 @@ function updateNavStatus() {
     dom.disconnectBtn.hidden = true;
     dom.adminRefreshBtn.disabled = true;
     updateEventsSseBadge();
+    updateTokensAuthState();
     return;
   }
 
@@ -265,6 +407,7 @@ function updateNavStatus() {
     dom.navStatusLabel.textContent = "LIVE Connected";
   }
   updateEventsSseBadge();
+  updateTokensAuthState();
 }
 
 function setConnectedState(connected, role = null) {
@@ -1020,6 +1163,162 @@ function renderEventsTable() {
   }
 }
 
+function createTokenRowNode(tokenId) {
+  const tr = el("tr");
+  tr.dataset.tokenId = tokenId;
+  tr.appendChild(el("td", "", "-"));
+  tr.appendChild(el("td", "mono-copy", "-"));
+  tr.appendChild(el("td", "mono-copy", "-"));
+  tr.appendChild(el("td", "mono-copy", "-"));
+
+  const statusTd = el("td", "nowrap-cell");
+  statusTd.appendChild(el("span", "badge-pill badge-ok", "[OK] ACTIVE"));
+  tr.appendChild(statusTd);
+
+  tr.appendChild(el("td", "mono-copy", "-"));
+  tr.appendChild(el("td", "mono-copy", "-"));
+
+  const actionTd = el("td", "nowrap-cell");
+  const revokeBtn = el("button", "btn btn-secondary btn-compact token-revoke-btn", "Revoke");
+  revokeBtn.type = "button";
+  revokeBtn.dataset.tokenId = tokenId;
+  actionTd.appendChild(revokeBtn);
+  tr.appendChild(actionTd);
+  return tr;
+}
+
+function updateTokenRowNode(tr, row) {
+  const status = String(row.status || "active").toLowerCase();
+  const tokenId = String(row.token_id || row.id || "");
+  tr.dataset.tokenId = tokenId;
+
+  const cells = tr.children;
+  const setText = (cell, text) => {
+    if (cell && cell.textContent !== text) {
+      cell.textContent = text;
+    }
+  };
+
+  setText(cells[0], row.name || "-");
+  setText(cells[1], row.token_prefix || "-");
+  setText(cells[2], row.lifetime || row.lifetime_kind || "-");
+  setText(cells[3], row.role || "-");
+
+  const badge = cells[4]?.querySelector(".badge-pill");
+  if (badge) {
+    let badgeClass = "badge-pill badge-open";
+    let badgeText = `[X] ${status.toUpperCase()}`;
+    if (status === "active") {
+      badgeClass = "badge-pill badge-ok";
+      badgeText = "[OK] ACTIVE";
+    } else if (status === "expired") {
+      badgeText = "[X] EXPIRED";
+    }
+    if (badge.className !== badgeClass) badge.className = badgeClass;
+    if (badge.textContent !== badgeText) badge.textContent = badgeText;
+  }
+
+  setText(cells[5], formatTokenExpiry(row));
+  setText(cells[6], formatTokenLastUsed(row.last_used_at));
+
+  const revokeBtn = cells[7]?.querySelector("button.token-revoke-btn");
+  if (revokeBtn) {
+    revokeBtn.dataset.tokenId = tokenId;
+    revokeBtn.disabled = status === "revoked" || !tokenId;
+  }
+}
+
+function renderTokensTable() {
+  if (!dom.tokensTbody) {
+    return;
+  }
+  if (dom.tokensCountLabel) {
+    dom.tokensCountLabel.textContent = `${state.tokens.length} issued tokens`;
+  }
+
+  if (!state.connected || state.role !== "admin") {
+    clearNode(dom.tokensTbody);
+    const tr = el("tr");
+    tr.appendChild(
+      Object.assign(el("td", "empty-cell", "Connect an admin key above to view issued short-lived and long-lived tokens."), {
+        colSpan: 8,
+      })
+    );
+    dom.tokensTbody.appendChild(tr);
+    return;
+  }
+
+  if (!state.tokens.length) {
+    clearNode(dom.tokensTbody);
+    const tr = el("tr");
+    tr.appendChild(
+      Object.assign(el("td", "empty-cell", "No API tokens issued yet. Create a short-lived or long-lived token above."), {
+        colSpan: 8,
+      })
+    );
+    dom.tokensTbody.appendChild(tr);
+    return;
+  }
+
+  const desiredIds = state.tokens.map((row) => String(row.token_id || row.id || ""));
+  const existingRows = new Map();
+  for (const child of dom.tokensTbody.children) {
+    if (child.tagName === "TR" && child.dataset.tokenId) {
+      existingRows.set(child.dataset.tokenId, child);
+    }
+  }
+
+  const orderMatches =
+    dom.tokensTbody.children.length === desiredIds.length &&
+    desiredIds.every((id, idx) => {
+      const node = dom.tokensTbody.children[idx];
+      return node && node.tagName === "TR" && node.dataset.tokenId === id;
+    });
+
+  if (orderMatches) {
+    for (let i = 0; i < state.tokens.length; i += 1) {
+      updateTokenRowNode(dom.tokensTbody.children[i], state.tokens[i]);
+    }
+    return;
+  }
+
+  clearNode(dom.tokensTbody);
+  for (let i = 0; i < state.tokens.length; i += 1) {
+    const row = state.tokens[i];
+    const tokenId = desiredIds[i];
+    const tr = existingRows.get(tokenId) || createTokenRowNode(tokenId);
+    updateTokenRowNode(tr, row);
+    dom.tokensTbody.appendChild(tr);
+  }
+}
+
+async function loadTokens({ silent = false } = {}) {
+  if (!state.connected || state.role !== "admin") {
+    state.tokens = [];
+    state.tokensLoaded = false;
+    renderTokensTable();
+    return false;
+  }
+  try {
+    const res = await apiJson("/v1/tokens");
+    if (!res.ok) {
+      if (!silent) {
+        setTokenFormFeedback(res.data?.error?.message || `Failed to load tokens (HTTP ${res.status}).`, "is-error");
+      }
+      return false;
+    }
+    state.tokens = Array.isArray(res.data?.data) ? res.data.data : [];
+    state.tokensLoaded = true;
+    renderTokensTable();
+    return true;
+  } catch (err) {
+    if (!silent) {
+      setTokenFormFeedback(`Failed to load tokens: ${err?.message || String(err)}`, "is-error");
+    }
+    return false;
+  }
+}
+
 function scheduleSseReconnect() {
   if (!state.connected || state.role !== "admin" || state.sseReconnectTimer) {
     return;
@@ -1160,8 +1459,15 @@ async function refreshDashboardData({ forceCatalog = false, silent = false } = {
       return false;
     }
 
-    const quotasRes = await apiJson("/v1/quotas");
-    const isAdmin = quotasRes.ok && quotasRes.data && Array.isArray(quotasRes.data.accounts);
+    const healthRole = healthRes.data.role;
+    let quotasRes = { ok: false, data: null };
+    if (healthRole === "admin" || !healthRole) {
+      quotasRes = await apiJson("/v1/quotas");
+    }
+    const isAdmin =
+      healthRole === "admin"
+        ? Boolean(quotasRes.ok && quotasRes.data && Array.isArray(quotasRes.data.accounts))
+        : Boolean(!healthRole && quotasRes.ok && quotasRes.data && Array.isArray(quotasRes.data.accounts));
     const nextRole = isAdmin ? "admin" : "client";
     const roleChanged = state.role !== nextRole || !state.connected;
 
@@ -1170,6 +1476,9 @@ async function refreshDashboardData({ forceCatalog = false, silent = false } = {
     state.quotas = isAdmin ? quotasRes.data : null;
 
     setConnectedState(true, nextRole);
+    if (roleChanged && !isAdmin) {
+      setTokenFormFeedback("");
+    }
     if (!silent || roleChanged || forceCatalog) {
       setAuthFeedback(
         isAdmin
@@ -1184,6 +1493,9 @@ async function refreshDashboardData({ forceCatalog = false, silent = false } = {
     renderDegradedBanner();
     renderProvidersAndFilterPills();
     renderCatalogTable();
+    if (isAdmin) {
+      await loadTokens({ silent });
+    }
     return true;
   } finally {
     state.isRefreshing = false;
@@ -1231,6 +1543,10 @@ function disconnectKey() {
   state.lastEventId = null;
   state.providerFilter = "all";
   state.searchQuery = "";
+  state.tokens = [];
+  state.tokensLoaded = false;
+  clearTokenReveal();
+  setTokenFormFeedback("");
   dom.catalogSearch.value = "";
   dom.gatewayKeyInput.value = "";
   setConnectedState(false, null);
@@ -1240,6 +1556,7 @@ function disconnectKey() {
   renderProvidersAndFilterPills();
   renderCatalogTable();
   renderEventsTable();
+  renderTokensTable();
 }
 
 function renderRoutingHeaders(headers, modelUsed, isOk = true) {
@@ -1600,6 +1917,210 @@ function bindEvents() {
     state.events = [];
     renderEventsTable();
   });
+
+  if (dom.tokenLifetimeGroup) {
+    dom.tokenLifetimeGroup.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-token-lifetime]");
+      if (!btn || !dom.tokenLifetimeGroup.contains(btn)) {
+        return;
+      }
+      const lifetime = btn.dataset.tokenLifetime === "long" ? "long" : "short";
+      state.tokenLifetime = lifetime;
+      dom.tokenLifetimeGroup.querySelectorAll("button[data-token-lifetime]").forEach((other) => {
+        const selected = other === btn;
+        other.classList.toggle("is-selected", selected);
+        other.setAttribute("aria-pressed", String(selected));
+      });
+      if (dom.tokenShortPresets) {
+        dom.tokenShortPresets.hidden = lifetime !== "short";
+      }
+      if (dom.tokenLongPresets) {
+        dom.tokenLongPresets.hidden = lifetime !== "long";
+      }
+      const activePresetGroup = lifetime === "short" ? dom.tokenShortPresets : dom.tokenLongPresets;
+      const selectedPreset = activePresetGroup ? activePresetGroup.querySelector("button.is-selected[data-ttl-seconds]") : null;
+      if (selectedPreset) {
+        const raw = selectedPreset.dataset.ttlSeconds;
+        state.tokenTtlSeconds = raw === "" || raw === undefined ? null : Number(raw);
+      } else {
+        state.tokenTtlSeconds = lifetime === "short" ? 3600 : null;
+      }
+    });
+  }
+
+  const bindPresetGroup = (groupEl) => {
+    if (!groupEl) {
+      return;
+    }
+    groupEl.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-ttl-seconds]");
+      if (!btn || !groupEl.contains(btn)) {
+        return;
+      }
+      groupEl.querySelectorAll("button[data-ttl-seconds]").forEach((other) => {
+        const selected = other === btn;
+        other.classList.toggle("is-selected", selected);
+        other.setAttribute("aria-pressed", String(selected));
+      });
+      const raw = btn.dataset.ttlSeconds;
+      state.tokenTtlSeconds = raw === "" || raw === undefined ? null : Number(raw);
+    });
+  };
+  bindPresetGroup(dom.tokenShortPresets);
+  bindPresetGroup(dom.tokenLongPresets);
+
+  if (dom.tokenRoleGroup) {
+    dom.tokenRoleGroup.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("button[data-token-role]");
+      if (!btn || !dom.tokenRoleGroup.contains(btn)) {
+        return;
+      }
+      const role = btn.dataset.tokenRole === "admin" ? "admin" : "inference";
+      state.tokenRole = role;
+      dom.tokenRoleGroup.querySelectorAll("button[data-token-role]").forEach((other) => {
+        const selected = other === btn;
+        other.classList.toggle("is-selected", selected);
+        other.setAttribute("aria-pressed", String(selected));
+      });
+    });
+  }
+
+  if (dom.tokenCreateForm) {
+    dom.tokenCreateForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (!state.connected || state.role !== "admin") {
+        setTokenFormFeedback(TOKENS_ADMIN_NOTICE_TEXT, "is-error");
+        return;
+      }
+      const name = (dom.tokenNameInput?.value || "").trim();
+      if (!name) {
+        setTokenFormFeedback("Enter a token name before creating a token.", "is-error");
+        if (dom.tokenNameInput) {
+          dom.tokenNameInput.focus();
+        }
+        return;
+      }
+      if (dom.tokenCreateBtn) {
+        dom.tokenCreateBtn.disabled = true;
+      }
+      setTokenFormFeedback("Minting API token...");
+      try {
+        const res = await apiJson("/v1/tokens", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            lifetime: state.tokenLifetime,
+            ttl_seconds: state.tokenTtlSeconds,
+            role: state.tokenRole,
+          }),
+        });
+        if (!res.ok || !res.data || !res.data.token) {
+          setTokenFormFeedback(res.data?.error?.message || `Failed to create token (HTTP ${res.status}).`, "is-error");
+          return;
+        }
+        state.lastCreatedSecret = res.data.token;
+        if (dom.tokenSecretReveal) {
+          dom.tokenSecretReveal.hidden = false;
+        }
+        if (dom.tokenSecretValue) {
+          dom.tokenSecretValue.textContent = res.data.token;
+        }
+        if (dom.tokenRevealMeta) {
+          const expLabel = formatTokenExpiry(res.data);
+          dom.tokenRevealMeta.textContent = `${res.data.name || name} (${res.data.role || state.tokenRole} | ${res.data.lifetime || state.tokenLifetime} | ${expLabel}). Copy this secret before dismissing; only its SHA-256 digest is stored in SQLite.`;
+        }
+        if (dom.tokenNameInput) {
+          dom.tokenNameInput.value = "";
+        }
+        setTokenFormFeedback(`Issued token ${res.data.token_prefix || res.data.token_id || name}.`, "is-ok");
+        await loadTokens();
+      } catch (err) {
+        setTokenFormFeedback(`Failed to create token: ${err?.message || String(err)}`, "is-error");
+      } finally {
+        if (dom.tokenCreateBtn) {
+          dom.tokenCreateBtn.disabled = !(state.connected && state.role === "admin");
+        }
+      }
+    });
+  }
+
+  if (dom.tokensTbody) {
+    dom.tokensTbody.addEventListener("click", async (ev) => {
+      const btn = ev.target.closest("button.token-revoke-btn[data-token-id]");
+      if (!btn || !dom.tokensTbody.contains(btn) || btn.disabled) {
+        return;
+      }
+      if (!state.connected || state.role !== "admin") {
+        setTokenFormFeedback(TOKENS_ADMIN_NOTICE_TEXT, "is-error");
+        return;
+      }
+      const tokenId = btn.dataset.tokenId;
+      if (!tokenId) {
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await apiJson(`/v1/tokens/${encodeURIComponent(tokenId)}`, {
+          method: "DELETE",
+        });
+        if (!res.ok) {
+          setTokenFormFeedback(res.data?.error?.message || `Failed to revoke token (HTTP ${res.status}).`, "is-error");
+          btn.disabled = false;
+          return;
+        }
+        setTokenFormFeedback(`Revoked token ${tokenId}.`, "is-ok");
+        await loadTokens();
+      } catch (err) {
+        setTokenFormFeedback(`Failed to revoke token: ${err?.message || String(err)}`, "is-error");
+        btn.disabled = false;
+      }
+    });
+  }
+
+  if (dom.tokenCopySecretBtn) {
+    dom.tokenCopySecretBtn.addEventListener("click", async () => {
+      const secret = state.lastCreatedSecret || dom.tokenSecretValue?.textContent || "";
+      if (!secret) {
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(secret);
+        dom.tokenCopySecretBtn.textContent = "Copied!";
+        setTimeout(() => {
+          dom.tokenCopySecretBtn.textContent = "Copy Secret";
+        }, 1400);
+      } catch (_err) {
+        dom.tokenCopySecretBtn.textContent = "Copy manually";
+      }
+    });
+  }
+
+  if (dom.tokenUseSessionBtn) {
+    dom.tokenUseSessionBtn.addEventListener("click", async () => {
+      if (!state.lastCreatedSecret) {
+        return;
+      }
+      const secret = state.lastCreatedSecret;
+      if (dom.gatewayKeyInput) {
+        dom.gatewayKeyInput.value = secret;
+      }
+      clearTokenReveal();
+      await connectWithKey(secret);
+    });
+  }
+
+  if (dom.tokenDismissSecretBtn) {
+    dom.tokenDismissSecretBtn.addEventListener("click", () => {
+      clearTokenReveal();
+    });
+  }
+
+  if (dom.tokensRefreshBtn) {
+    dom.tokensRefreshBtn.addEventListener("click", () => {
+      loadTokens();
+    });
+  }
 }
 
 function init() {

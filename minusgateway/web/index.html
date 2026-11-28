@@ -5,19 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Unified OpenAI-compatible multi-key pooling gateway with GCRA quota pacing, circuit-breaker failover, and live SSE observability."
+      content="Unified OpenAI-compatible multi-key pooling gateway with GCRA quota pacing, circuit-breaker failover, scoped API tokens, and live SSE observability."
     />
     <title>minusgateway | Unified Multi-Key LLM Gateway</title>
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='2' y='2' width='24' height='24' rx='7' fill='%23292d34'/%3E%3Cpath d='M8.5 19L14 8.5L19.5 19H8.5Z' stroke='%2312d0fa' stroke-width='2.2' fill='none'/%3E%3C/svg%3E"
-    />
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&family=Sometype+Mono:wght@500;600&display=swap"
-      rel="stylesheet"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect x='2' y='2' width='24' height='24' rx='7' fill='%2314140f'/%3E%3Cpath d='M8.5 19L14 8.5L19.5 19H8.5Z' stroke='%23beff50' stroke-width='2.2' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/ui/styles.css" />
   </head>
@@ -29,15 +23,13 @@
         <a class="brand-lockup" href="#overview">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 28 28" width="24" height="24" fill="none">
-              <defs>
-                <linearGradient id="cu-prism" x1="0%" y1="100%" x2="100%" y2="0%">
-                  <stop offset="0%" stop-color="#fa12e3" />
-                  <stop offset="50%" stop-color="#7612fa" />
-                  <stop offset="100%" stop-color="#12d0fa" />
-                </linearGradient>
-              </defs>
-              <rect x="2" y="2" width="24" height="24" rx="7" stroke="url(#cu-prism)" stroke-width="2.5" />
-              <path d="M8.5 17.5L14 8.5L19.5 17.5H8.5Z" stroke="url(#cu-prism)" stroke-width="2.1" stroke-linejoin="round" />
+              <rect x="2" y="2" width="24" height="24" rx="7" fill="#14140f" />
+              <path
+                d="M8.5 18.5L14 8.5L19.5 18.5H8.5Z"
+                stroke="#beff50"
+                stroke-width="2.1"
+                stroke-linejoin="round"
+              />
             </svg>
           </span>
           <span class="brand-name">minusgateway</span>
@@ -47,8 +39,9 @@
         <nav class="nav-links" aria-label="Primary sections">
           <a class="nav-link" href="#overview">Overview</a>
           <a class="nav-link" href="#providers">Providers</a>
-          <a class="nav-link" href="#catalog">Catalog &amp; Quotas</a>
+          <a class="nav-link" href="#catalog">Catalog</a>
           <a class="nav-link" href="#playground">Playground</a>
+          <a class="nav-link" href="#tokens">Tokens</a>
           <a class="nav-link" href="#events">Events</a>
         </nav>
 
@@ -57,7 +50,13 @@
             <span class="status-glyph" aria-hidden="true">[o]</span>
             <span id="nav-status-label">Not Connected</span>
           </span>
-          <button type="button" class="btn btn-secondary btn-compact" id="nav-auth-toggle" aria-expanded="true" aria-controls="auth-drawer">
+          <button
+            type="button"
+            class="btn btn-secondary btn-compact"
+            id="nav-auth-toggle"
+            aria-expanded="true"
+            aria-controls="auth-drawer"
+          >
             Workspace Key
           </button>
         </div>
@@ -67,16 +66,39 @@
     <main id="main-content">
       <section class="hero-band" id="overview">
         <div class="container">
-          <div class="hero-copy">
-            <h1 class="hero-title">One endpoint. Every live model.</h1>
-            <p class="hero-subtitle">
-              Unified OpenAI API routing, single-writer SQLite GCRA quotas, circuit-breaker key failover,
-              and live SSE observability across Gemini, NVIDIA NIM, Cloudflare Workers AI, and&nbsp;OpenCode.
-            </p>
-            <div class="hero-cta-row">
-              <a class="btn btn-primary" href="#catalog">Explore Model Catalog</a>
-              <a class="btn btn-gradient" href="#playground">Launch Live Playground</a>
+          <div class="hero-layout">
+            <div class="hero-copy">
+              <h1 class="hero-title">One endpoint. Every live model.</h1>
+              <p class="hero-subtitle">
+                Unified OpenAI API routing, single-writer SQLite GCRA quotas, circuit-breaker key failover,
+                and live SSE observability across Gemini, NVIDIA NIM, Cloudflare Workers AI, and&nbsp;OpenCode.
+              </p>
+              <div class="hero-cta-row">
+                <a class="btn btn-primary" href="#catalog">Explore Model Catalog</a>
+                <a class="btn btn-secondary" href="#playground">Launch Live Playground</a>
+              </div>
             </div>
+
+            <aside class="hero-lime-panel" aria-label="Gateway control plane summary">
+              <div class="hero-spec-list">
+                <div class="hero-spec-row">
+                  <span class="hero-spec-label">Wire Contract</span>
+                  <span class="hero-spec-value mono-copy">/v1/chat/completions &middot; /v1/embeddings</span>
+                </div>
+                <div class="hero-spec-row">
+                  <span class="hero-spec-label">Quota Pacing</span>
+                  <span class="hero-spec-value">SQLite WAL single-writer GCRA ledger</span>
+                </div>
+                <div class="hero-spec-row">
+                  <span class="hero-spec-label">Access Control</span>
+                  <span class="hero-spec-value">Short-lived &amp; long-lived SHA-256 tokens</span>
+                </div>
+                <div class="hero-spec-row">
+                  <span class="hero-spec-label">Transport Guard</span>
+                  <span class="hero-spec-value">Pinned-DNS SSRF filter &amp; circuit failover</span>
+                </div>
+              </div>
+            </aside>
           </div>
 
           <section class="auth-panel" id="auth-drawer" aria-labelledby="auth-heading">
@@ -84,8 +106,9 @@
               <div class="auth-copy-col">
                 <h2 class="heading-md" id="auth-heading">Connect Workspace Key</h2>
                 <p class="body-sm muted-copy" id="auth-helper">
-                  Enter your <code>GATEWAY_API_KEY</code> to unlock live model discovery, quota headroom meters,
-                  SSE event streaming, and the browser playground. Stored only in this tab's <code>sessionStorage</code>.
+                  Enter your <code>GATEWAY_API_KEY</code> or minted scoped token to unlock live model discovery,
+                  quota headroom meters, SSE event streaming, and the browser playground. Stored only in this
+                  tab's <code>sessionStorage</code>.
                 </p>
               </div>
               <dl class="kpi-strip" id="connected-kpis">
@@ -419,7 +442,145 @@
         </div>
       </section>
 
-      <section class="section-band section-band-tinted" id="events">
+      <section class="section-band section-band-parchment" id="tokens" aria-labelledby="tokens-heading">
+        <div class="container">
+          <div class="catalog-top-bar">
+            <div>
+              <h2 class="display-md section-heading" id="tokens-heading">Short-Lived &amp; Long-Lived API Tokens</h2>
+              <p class="body-sm muted-copy">
+                Mint scoped inference or admin bearer credentials with preset TTL windows and instant SHA-256 ledger revocation.
+              </p>
+            </div>
+            <div class="catalog-top-actions">
+              <button type="button" class="btn btn-secondary" id="tokens-refresh-btn">Refresh Tokens</button>
+            </div>
+          </div>
+
+          <div class="tokens-notice" id="tokens-admin-notice" role="status" aria-live="polite">
+            Connect an admin <code>GATEWAY_API_KEY</code> above to mint, inspect, and revoke scoped API tokens.
+          </div>
+
+          <div class="tokens-workspace">
+            <form class="tokens-builder-card" id="token-create-form" novalidate>
+              <div class="tokens-form-grid">
+                <div class="tokens-form-col">
+                  <div class="field-block">
+                    <label class="field-label" for="token-name-input">Token Name</label>
+                    <input
+                      id="token-name-input"
+                      class="text-input"
+                      type="text"
+                      maxlength="80"
+                      autocomplete="off"
+                      spellcheck="false"
+                      placeholder="e.g. local-dev-session or ci-eval-worker"
+                      required
+                    />
+                  </div>
+
+                  <div class="tokens-selector-row">
+                    <div class="field-block">
+                      <span class="field-label" id="token-lifetime-label">Lifetime</span>
+                      <div class="segmented-group" id="token-lifetime-group" role="group" aria-labelledby="token-lifetime-label">
+                        <button type="button" class="segmented-btn is-selected" data-token-lifetime="short" aria-pressed="true">
+                          Short-Lived
+                        </button>
+                        <button type="button" class="segmented-btn" data-token-lifetime="long" aria-pressed="false">
+                          Long-Lived
+                        </button>
+                      </div>
+                    </div>
+
+                    <div class="field-block">
+                      <span class="field-label" id="token-role-label">Access Role</span>
+                      <div class="segmented-group" id="token-role-group" role="group" aria-labelledby="token-role-label">
+                        <button type="button" class="segmented-btn is-selected" data-token-role="inference" aria-pressed="true">
+                          Inference
+                        </button>
+                        <button type="button" class="segmented-btn" data-token-role="admin" aria-pressed="false">
+                          Admin
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="tokens-form-col tokens-ttl-col">
+                  <div class="field-block">
+                    <span class="field-label" id="token-ttl-label">TTL Preset</span>
+                    <div class="ttl-chips-row" id="token-short-presets" role="group" aria-labelledby="token-ttl-label">
+                      <button type="button" class="filter-chip ttl-chip" data-ttl-seconds="900" aria-pressed="false">15m</button>
+                      <button type="button" class="filter-chip ttl-chip is-selected" data-ttl-seconds="3600" aria-pressed="true">1h</button>
+                      <button type="button" class="filter-chip ttl-chip" data-ttl-seconds="21600" aria-pressed="false">6h</button>
+                      <button type="button" class="filter-chip ttl-chip" data-ttl-seconds="86400" aria-pressed="false">24h</button>
+                      <button type="button" class="filter-chip ttl-chip" data-ttl-seconds="604800" aria-pressed="false">7d</button>
+                    </div>
+                    <div class="ttl-chips-row" id="token-long-presets" role="group" aria-labelledby="token-ttl-label" hidden>
+                      <button type="button" class="filter-chip ttl-chip" data-ttl-seconds="2592000" aria-pressed="false">30d</button>
+                      <button type="button" class="filter-chip ttl-chip" data-ttl-seconds="7776000" aria-pressed="false">90d</button>
+                      <button type="button" class="filter-chip ttl-chip" data-ttl-seconds="31536000" aria-pressed="false">1y</button>
+                      <button type="button" class="filter-chip ttl-chip is-selected" data-ttl-seconds="" aria-pressed="true">Never Expires</button>
+                    </div>
+                  </div>
+
+                  <div class="tokens-submit-bar">
+                    <button type="submit" class="btn btn-primary" id="token-create-btn">Create API Token</button>
+                    <p class="auth-feedback body-sm" id="token-form-feedback" role="status" aria-live="polite"></p>
+                  </div>
+                </div>
+              </div>
+            </form>
+
+            <div class="token-reveal-island" id="token-secret-reveal" hidden role="region" aria-labelledby="token-reveal-title">
+              <div class="token-reveal-head">
+                <div>
+                  <h3 class="heading-md token-reveal-title" id="token-reveal-title">Token Secret Issued Once</h3>
+                  <p class="body-sm token-reveal-meta" id="token-reveal-meta">
+                    Copy this secret before dismissing. Only its SHA-256 digest is stored in SQLite.
+                  </p>
+                </div>
+                <div class="token-reveal-actions">
+                  <button type="button" class="btn btn-primary btn-compact" id="token-copy-secret-btn">Copy Secret</button>
+                  <button type="button" class="btn btn-dark-secondary btn-compact" id="token-use-session-btn">Use in Session</button>
+                  <button type="button" class="btn btn-dark-ghost btn-compact" id="token-dismiss-secret-btn">Dismiss</button>
+                </div>
+              </div>
+              <pre class="token-secret-pre"><code id="token-secret-value"></code></pre>
+            </div>
+
+            <div class="tokens-table-card">
+              <div class="table-scroll">
+                <table class="data-table" aria-label="Issued gateway API tokens">
+                  <thead>
+                    <tr>
+                      <th scope="col">Name</th>
+                      <th scope="col">Prefix</th>
+                      <th scope="col">Type</th>
+                      <th scope="col">Role</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Expires / TTL</th>
+                      <th scope="col">Last Used</th>
+                      <th scope="col">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="tokens-tbody">
+                    <tr>
+                      <td colspan="8" class="empty-cell">
+                        Connect an admin key above to view issued short-lived and long-lived tokens.
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="table-footer-bar">
+                <span class="body-sm muted-copy tabular-num" id="tokens-count-label">0 tokens</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section-band" id="events">
         <div class="container">
           <div class="catalog-top-bar">
             <div>
@@ -469,14 +630,14 @@
       <div class="container footer-grid">
         <div>
           <div class="brand-lockup footer-brand">
-            <span class="brand-name">minusgateway</span>
+            <span class="brand-name footer-brand-name">minusgateway</span>
           </div>
-          <p class="body-sm muted-copy footer-note">
+          <p class="body-sm footer-note">
             Single-node OpenAI-compatible pooling gateway backed by SQLite WAL, GCRA pacing, and pinned-DNS SSRF protection.
           </p>
         </div>
         <div>
-          <h3 class="heading-sm footer-heading">Endpoints</h3>
+          <h3 class="footer-heading">Endpoints</h3>
           <ul class="footer-list">
             <li><a class="footer-link" href="/livez" target="_blank" rel="noopener noreferrer">GET /livez</a></li>
             <li><a class="footer-link" href="/readyz" target="_blank" rel="noopener noreferrer">GET /readyz</a></li>
@@ -484,8 +645,8 @@
           </ul>
         </div>
         <div>
-          <h3 class="heading-sm footer-heading">CLI Commands</h3>
-          <ul class="footer-list mono-copy body-sm">
+          <h3 class="footer-heading">CLI Commands</h3>
+          <ul class="footer-list mono-copy body-sm footer-cli-list">
             <li>python -m minusgateway serve</li>
             <li>python -m minusgateway tui</li>
             <li>python -m minusgateway probe</li>

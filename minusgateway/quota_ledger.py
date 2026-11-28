@@ -7,10 +7,12 @@ import base64
 import binascii
 import datetime
 import email.utils
+import hmac
 import math
 import os
 import random
 import re
+import secrets
 import socket
 import sqlite3
 import struct
@@ -27,6 +29,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from minusgateway.events import GatewayEventBus
 from minusgateway.models import AccountSlot, GatewayConfig, ModelQuotaSpec
 from minusgateway.providers.registry import BUILTIN_PROVIDER_SPECS
+from minusgateway.security import (
+    LONG_TOKEN_MAX_TTL_SECONDS,
+    SHORT_TOKEN_MAX_TTL_SECONDS,
+    SHORT_TOKEN_MIN_TTL_SECONDS,
+    ClientPrincipal,
+    extract_dynamic_token_id,
+    generate_gateway_token_secret,
+    hash_dynamic_token,
+)
 
 _T = TypeVar("_T")
 
@@ -568,6 +579,90 @@ def _infer_provider_from_config(
     return None
 
 
+_API_TOKEN_PUBLIC_COLUMNS = (
+    "token_id, name, role, lifetime_kind, token_prefix, "
+    "ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by"
+)
+
+
+def serialize_token_row(
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Serialize an api_tokens row into public metadata without salt or token_hash."""
+    current = time.time() if now_ts is None else now_ts
+    expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
+    revoked_at = float(row["revoked_at"]) if row["revoked_at"] is not None else None
+    last_used_at = float(row["last_used_at"]) if row["last_used_at"] is not None else None
+    ttl_seconds = int(row["ttl_seconds"]) if row["ttl_seconds"] is not None else None
+
+    if revoked_at is not None:
+        status = "revoked"
+        remaining_seconds: int | None = None
+    elif expires_at is not None and expires_at <= current:
+        status = "expired"
+        remaining_seconds = 0
+    else:
+        status = "active"
+        remaining_seconds = max(0, round(expires_at - current)) if expires_at is not None else None
+
+    return {
+        "token_id": str(row["token_id"]),
+        "name": str(row["name"]),
+        "role": str(row["role"]),
+        "lifetime": str(row["lifetime_kind"]),
+        "token_prefix": str(row["token_prefix"]),
+        "ttl_seconds": ttl_seconds,
+        "created_at": float(row["created_at"]),
+        "expires_at": expires_at,
+        "revoked_at": revoked_at,
+        "last_used_at": last_used_at,
+        "created_by": str(row["created_by"]),
+        "status": status,
+        "remaining_seconds": remaining_seconds,
+    }
+
+
+def _validate_token_request(
+    *,
+    name: str,
+    role: str,
+    lifetime_kind: str,
+    ttl_seconds: int | None,
+) -> tuple[str, str, str, int | None]:
+    """Validate and normalize parameters for API token creation."""
+    if not isinstance(name, str):
+        raise ValueError("Token name must be a string.")
+    clean_name = name.strip()
+    if not (1 <= len(clean_name) <= 80):
+        raise ValueError("Token name must be between 1 and 80 characters.")
+
+    if role not in ("inference", "admin"):
+        raise ValueError("Token role must be 'inference' or 'admin'.")
+
+    if lifetime_kind not in ("short", "long"):
+        raise ValueError("Token lifetime must be 'short' or 'long'.")
+
+    if lifetime_kind == "short" and ttl_seconds is None:
+        raise ValueError(
+            f"Short-lived tokens require an integer ttl_seconds between "
+            f"{SHORT_TOKEN_MIN_TTL_SECONDS} and {SHORT_TOKEN_MAX_TTL_SECONDS}."
+        )
+
+    if ttl_seconds is not None:
+        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+            raise ValueError("Token ttl_seconds must be an integer.")
+        max_ttl = SHORT_TOKEN_MAX_TTL_SECONDS if lifetime_kind == "short" else LONG_TOKEN_MAX_TTL_SECONDS
+        if not (SHORT_TOKEN_MIN_TTL_SECONDS <= ttl_seconds <= max_ttl):
+            raise ValueError(
+                f"{lifetime_kind}-lived token ttl_seconds must be between "
+                f"{SHORT_TOKEN_MIN_TTL_SECONDS} and {max_ttl}."
+            )
+
+    return clean_name, role, lifetime_kind, ttl_seconds
+
+
 @dataclass(slots=True)
 class CandidateLease:
     """Active in-flight reservation for one (account, target_model) pair."""
@@ -707,6 +802,31 @@ class QuotaLedger:
                 reason TEXT NOT NULL,
                 PRIMARY KEY (provider, quota_group)
             ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                token_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('inference', 'admin')),
+                lifetime_kind TEXT NOT NULL CHECK(lifetime_kind IN ('short', 'long')),
+                token_prefix TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                ttl_seconds INTEGER,
+                created_at REAL NOT NULL,
+                expires_at REAL,
+                revoked_at REAL,
+                last_used_at REAL,
+                created_by TEXT NOT NULL
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_api_tokens_created
+            ON api_tokens (created_at DESC)
             """
         )
 
@@ -1896,3 +2016,248 @@ class QuotaLedger:
             )
 
         return await self._run_db(_op)
+
+    async def create_api_token(
+        self,
+        *,
+        name: str,
+        role: str = "inference",
+        lifetime_kind: str = "short",
+        ttl_seconds: int | None = 3600,
+        created_by: str = "admin",
+    ) -> dict[str, Any]:
+        """Persist a salted SHA-256 dynamic API token and return public metadata, plaintext, and auth record."""
+        valid_name, valid_role, valid_lifetime, valid_ttl = _validate_token_request(
+            name=name,
+            role=role,
+            lifetime_kind=lifetime_kind,
+            ttl_seconds=ttl_seconds,
+        )
+        clean_created_by = (created_by or "admin").strip() if isinstance(created_by, str) else "admin"
+        if not clean_created_by:
+            clean_created_by = "admin"
+
+        token_id = f"tok_{secrets.token_hex(6)}"
+        plaintext, token_prefix, salt = generate_gateway_token_secret(valid_lifetime, token_id)
+        token_hash = hash_dynamic_token(plaintext, salt)
+
+        def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+            now_ts = time.time()
+            expires_at = (now_ts + valid_ttl) if valid_ttl is not None else None
+            self._conn.execute(
+                """
+                INSERT INTO api_tokens (
+                    token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
+                    ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
+                """,
+                (
+                    token_id,
+                    valid_name,
+                    valid_role,
+                    valid_lifetime,
+                    token_prefix,
+                    salt,
+                    token_hash,
+                    valid_ttl,
+                    now_ts,
+                    expires_at,
+                    clean_created_by,
+                ),
+            )
+            row_data = {
+                "token_id": token_id,
+                "name": valid_name,
+                "role": valid_role,
+                "lifetime_kind": valid_lifetime,
+                "token_prefix": token_prefix,
+                "ttl_seconds": valid_ttl,
+                "created_at": now_ts,
+                "expires_at": expires_at,
+                "revoked_at": None,
+                "last_used_at": None,
+                "created_by": clean_created_by,
+            }
+            result = serialize_token_row(row_data, now_ts=now_ts)
+            result["token"] = plaintext
+            result["_auth_record"] = {
+                "token_id": token_id,
+                "role": valid_role,
+                "salt": salt,
+                "token_hash": token_hash,
+                "expires_at": expires_at,
+                "revoked_at": None,
+            }
+            events = [
+                (
+                    "token.created",
+                    {"reason": f"id={token_id} role={valid_role} lifetime={valid_lifetime}"},
+                )
+            ]
+            return result, events
+
+        return await self._run_db(_op)
+
+    def _get_api_token_row_sync(self, token_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            f"""
+            SELECT {_API_TOKEN_PUBLIC_COLUMNS}
+            FROM api_tokens
+            WHERE token_id = ?
+            """,
+            (token_id,),
+        ).fetchone()
+
+    async def list_api_tokens(self, *, include_revoked: bool = True) -> list[dict[str, Any]]:
+        """List stored API tokens ordered newest-first without exposing salts or hashes."""
+
+        def _op() -> tuple[list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
+            now_ts = time.time()
+            where_clause = "" if include_revoked else "WHERE revoked_at IS NULL"
+            rows = self._conn.execute(
+                f"""
+                SELECT {_API_TOKEN_PUBLIC_COLUMNS}
+                FROM api_tokens
+                {where_clause}
+                ORDER BY created_at DESC, rowid DESC
+                """
+            ).fetchall()
+            return [serialize_token_row(row, now_ts=now_ts) for row in rows], []
+
+        return await self._run_db(_op)
+
+    async def revoke_api_token(
+        self,
+        token_id: str,
+        *,
+        revoked_by: str = "admin",
+    ) -> dict[str, Any] | None:
+        """Idempotently revoke an API token in SQLite and return its serialized metadata."""
+        clean_token_id = token_id.strip()
+        if not clean_token_id:
+            return None
+        clean_revoked_by = (revoked_by or "admin").strip() if isinstance(revoked_by, str) else "admin"
+        if not clean_revoked_by:
+            clean_revoked_by = "admin"
+
+        def _op() -> tuple[dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
+            now_ts = time.time()
+            existing = self._get_api_token_row_sync(clean_token_id)
+            if existing is None:
+                return None, []
+
+            events: list[tuple[str, dict[str, Any]]] = []
+            if existing["revoked_at"] is None:
+                self._conn.execute(
+                    "UPDATE api_tokens SET revoked_at = ? WHERE token_id = ? AND revoked_at IS NULL",
+                    (now_ts, clean_token_id),
+                )
+                updated = self._get_api_token_row_sync(clean_token_id)
+                events.append(
+                    (
+                        "token.revoked",
+                        {"reason": f"id={clean_token_id} by={clean_revoked_by}"},
+                    )
+                )
+                target_row = updated if updated is not None else existing
+            else:
+                target_row = existing
+
+            return serialize_token_row(target_row, now_ts=now_ts), events
+
+        return await self._run_db(_op)
+
+    def load_active_tokens_sync(self) -> list[dict[str, Any]]:
+        """Load all unrevoked API token verification records synchronously on the SQLite executor."""
+        if self._closed:
+            return []
+
+        def _op() -> list[dict[str, Any]]:
+            rows = self._conn.execute(
+                """
+                SELECT token_id, role, salt, token_hash, expires_at, revoked_at
+                FROM api_tokens
+                WHERE revoked_at IS NULL
+                ORDER BY created_at DESC, rowid DESC
+                """
+            ).fetchall()
+            return [
+                {
+                    "token_id": str(row["token_id"]),
+                    "role": str(row["role"]),
+                    "salt": str(row["salt"]),
+                    "token_hash": str(row["token_hash"]),
+                    "expires_at": float(row["expires_at"]) if row["expires_at"] is not None else None,
+                    "revoked_at": float(row["revoked_at"]) if row["revoked_at"] is not None else None,
+                }
+                for row in rows
+            ]
+
+        try:
+            return self._executor.submit(_op).result()
+        except RuntimeError:
+            return []
+
+    def verify_and_record_dynamic_token_sync(self, plaintext_token: str) -> ClientPrincipal | None:
+        """Verify a dynamic token against SQLite in constant time and update last_used_at."""
+        if self._closed or not plaintext_token:
+            return None
+        token_id = extract_dynamic_token_id(plaintext_token)
+        if token_id is None:
+            return None
+
+        def _op() -> ClientPrincipal | None:
+            now_ts = time.time()
+            row = self._conn.execute(
+                """
+                SELECT token_id, role, salt, token_hash, expires_at, revoked_at
+                FROM api_tokens
+                WHERE token_id = ?
+                """,
+                (token_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            candidate_hash = hash_dynamic_token(plaintext_token, str(row["salt"]))
+            if not hmac.compare_digest(candidate_hash, str(row["token_hash"])):
+                return None
+            if row["revoked_at"] is not None:
+                return None
+            expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
+            if expires_at is not None and expires_at <= now_ts:
+                return None
+            self._conn.execute(
+                "UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?",
+                (now_ts, token_id),
+            )
+            return ClientPrincipal(
+                key_id=token_id,
+                role=str(row["role"]),
+                expires_at=expires_at,
+            )
+
+        try:
+            return self._executor.submit(_op).result()
+        except RuntimeError:
+            return None
+
+    def touch_api_token_last_used(self, token_id: str, used_at: float | None = None) -> None:
+        """Best-effort non-blocking update of last_used_at after cached token verification."""
+        if self._closed or not token_id:
+            return
+        ts = time.time() if used_at is None else float(used_at)
+
+        def _op() -> None:
+            try:
+                self._conn.execute(
+                    "UPDATE api_tokens SET last_used_at = ? WHERE token_id = ? AND revoked_at IS NULL",
+                    (ts, token_id),
+                )
+            except sqlite3.Error:
+                pass
+
+        try:
+            self._executor.submit(_op)
+        except RuntimeError:
+            pass

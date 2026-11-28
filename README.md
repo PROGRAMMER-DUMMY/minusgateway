@@ -58,6 +58,15 @@ python -m minusgateway tui --offline
 
 TUI keybindings: `1` (Pools), `2` (Slots), `3` (Events), `j`/`k` (cursor), `a` (All/Active), `p` (Pause/Resume events), `/` (Filter), `r` (Refresh), `?` (Help), `q` (Quit). Supports `NO_COLOR=1` and compact `80x24` terminals.
 
+Manage short-lived or long-lived client/admin gateway API tokens (live HTTP or `--offline` SQLite):
+
+```bash
+python -m minusgateway tokens create --name ci-runner --lifetime short --ttl 6h --role inference
+python -m minusgateway tokens create --name prod-client --lifetime long --ttl never --role inference
+python -m minusgateway tokens list
+python -m minusgateway tokens revoke <token_id>
+```
+
 ## Provider Setup Notes
 
 - **Google Gemini**: Set `GEMINI_API_KEYS` (comma-separated project keys) or `GEMINI_API_KEY`.
@@ -101,7 +110,7 @@ print(llm.invoke("Hello!").content)
 
 ## API & Web Endpoints
 
-- `GET /` (ClickUp-styled browser Web UI console with Provider Grid, Catalog Explorer, Slot Inspector, Live Playground, and SSE Event Log)
+- `GET /` (Perk-styled browser Web UI console: electric lime `#beff50` on warm parchment `#f5f5eb` with self-hosted `Sono`, Access Tokens manager, Provider Grid, Catalog Explorer, Slot Inspector, Live Playground, and SSE Event Log)
 - `GET /livez` (unauthenticated process liveness)
 - `GET /readyz` (readiness check against active accounts and SQLite)
 - `GET /health` (provider counts, degraded diagnostics, uptime, request totals)
@@ -110,5 +119,16 @@ print(llm.invoke("Hello!").content)
 - `GET /v1/models/{model_id}`
 - `GET /v1/quotas` (admin/control-plane quota and latency telemetry snapshot)
 - `GET /v1/events` (SSE stream with `Last-Event-ID`, `tail`, `provider`, `follow`, `max_events`)
+- `GET /v1/tokens` (admin endpoint listing issued gateway API token metadata without secrets)
+- `POST /v1/tokens` (admin endpoint minting a short-lived or long-lived gateway API token; returns plaintext secret once)
+- `DELETE /v1/tokens/{token_id}` (admin endpoint revoking an issued gateway API token immediately)
 - `POST /v1/chat/completions`
 - `POST /v1/embeddings`
+
+## Smoke & Verification
+
+Run the Playwright browser smoke suite against the Perk Web UI and token flows:
+
+```bash
+python -m pytest tests/smoke -v
+```

@@ -1,4 +1,4 @@
-"""Security, asset delivery, and ClickUp design-token tests for the minusgateway Web UI."""
+"""Security, asset delivery, and Perk design-token tests for the minusgateway Web UI."""
 
 from __future__ import annotations
 
@@ -34,6 +34,17 @@ def _build_web_test_config(tmp_path: Path):
     return load_config(config_path="gateway.yaml", env_path=env_file, process_env={})
 
 
+def _parse_csp_directives(csp_header: str) -> dict[str, str]:
+    directives: dict[str, str] = {}
+    for raw_part in csp_header.split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        name = part.split()[0].lower()
+        directives[name] = part
+    return directives
+
+
 def test_web_ui_assets_satisfy_design_tokens_security_and_clean_formatting() -> None:
     index_html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
     styles_css = (WEB_DIR / "styles.css").read_text(encoding="utf-8")
@@ -51,22 +62,37 @@ def test_web_ui_assets_satisfy_design_tokens_security_and_clean_formatting() -> 
     assert "document.write" not in app_js
     assert not re.search(r"<script(?![^>]*src=)", index_html, re.IGNORECASE)
 
-    # ClickUp DESIGN.md token alignment checks
+    # Perk design-system tokens
     for required_token in (
+        "#beff50",
+        "#14140f",
+        "#f5f5eb",
         "#ffffff",
-        "#f8f9fa",
-        "#292d34",
-        "#7612fa",
-        "263deg",
-        "#fa12e3",
-        "#12d0fa",
-        "Plus Jakarta Sans",
-        "Inter",
-        "Sometype Mono",
-        "18, 43, 165",
-        "0.25s cubic-bezier(0.5, 0, 0.5, 1)",
+        "#d2d2c8",
+        "#6e6e64",
+        "#30302a",
+        "28px",
+        "9999px",
+        "Sono",
     ):
-        assert required_token in styles_css, f"Missing ClickUp design token: {required_token}"
+        assert required_token in styles_css, f"Missing Perk design token: {required_token}"
+
+    # Perk anti-drift constraints: flat tonal borders, zero gradients, zero shadows, weight 400/500 only
+    assert "box-shadow:" not in styles_css
+    assert "linear-gradient" not in styles_css
+    assert "font-weight: 600" not in styles_css
+    assert "font-weight: 700" not in styles_css
+
+    # Verify token management wiring hooks are present in app.js
+    for required_js_hook in (
+        "/v1/tokens",
+        "tokens-tbody",
+        "token-create-form",
+        "token-secret-reveal",
+        "loadTokens",
+        "renderTokensTable",
+    ):
+        assert required_js_hook in app_js, f"Missing token UI hook in app.js: {required_js_hook}"
 
     node_bin = shutil.which("node")
     if node_bin is not None:
@@ -101,20 +127,35 @@ async def test_web_ui_routes_headers_and_path_traversal_protection(tmp_path: Pat
             assert "text/html" in index_resp.headers["content-type"]
             assert index_resp.headers["x-content-type-options"] == "nosniff"
             assert index_resp.headers["x-frame-options"] == "DENY"
-            assert "script-src 'self'" in index_resp.headers["content-security-policy"]
+
+            csp_directives = _parse_csp_directives(index_resp.headers["content-security-policy"])
+            assert csp_directives.get("script-src") == "script-src 'self'"
+            assert csp_directives.get("font-src") == "font-src 'self'"
             assert "One endpoint. Every live model." in index_resp.text
+            assert "Short-Lived" in index_resp.text
 
             css_resp = await client.get("/ui/styles.css")
             assert css_resp.status_code == 200
             assert "text/css" in css_resp.headers["content-type"]
-            assert "--gradient-cta" in css_resp.text
+            assert "#beff50" in css_resp.text
 
             js_resp = await client.get("/ui/app.js")
             assert js_resp.status_code == 200
             assert "javascript" in js_resp.headers["content-type"]
             assert "runPlaygroundRequest" in js_resp.text
 
-            for bad_path in ("/ui/missing.js", "/ui/index.html", "/ui/../../pyproject.toml", "/ui/app.py"):
+            font_resp = await client.get("/ui/fonts/sono-latin.woff2")
+            assert font_resp.status_code == 200
+            assert "font/woff2" in font_resp.headers["content-type"]
+            assert len(font_resp.content) > 0
+
+            for bad_path in (
+                "/ui/missing.js",
+                "/ui/index.html",
+                "/ui/../../pyproject.toml",
+                "/ui/fonts/../../pyproject.toml",
+                "/ui/app.py",
+            ):
                 bad_resp = await client.get(bad_path)
                 assert bad_resp.status_code == 404
 

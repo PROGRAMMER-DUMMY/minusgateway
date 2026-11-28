@@ -11,7 +11,9 @@ import re
 import secrets
 import socket
 import ssl
-from collections.abc import AsyncIterator, Iterable, Iterator
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -585,16 +587,53 @@ class MaxBodySizeMiddleware:
         await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
+SHORT_TOKEN_MIN_TTL_SECONDS = 60
+SHORT_TOKEN_MAX_TTL_SECONDS = 7 * 86400
+LONG_TOKEN_MAX_TTL_SECONDS = 10 * 365 * 86400
+
+_DYNAMIC_TOKEN_RE = re.compile(r"^mgw_(?:short|live)_([0-9a-f]{8,16})_[A-Za-z0-9_-]{16,128}$")
+
+
+def generate_gateway_token_secret(lifetime_kind: str, token_id: str) -> tuple[str, str, str]:
+    """Generate a prefixed gateway bearer token, masked preview, and random hex salt."""
+    if lifetime_kind not in ("short", "long"):
+        raise ValueError(f"Invalid lifetime_kind: {lifetime_kind!r}")
+    short_id = token_id.removeprefix("tok_")
+    if not short_id:
+        raise ValueError("token_id must not be empty")
+    prefix_tag = "short" if lifetime_kind == "short" else "live"
+    plaintext = f"mgw_{prefix_tag}_{short_id}_{secrets.token_urlsafe(32)}"
+    preview = f"{plaintext[:16]}...{plaintext[-4:]}"
+    salt_hex = secrets.token_hex(16)
+    return plaintext, preview, salt_hex
+
+
+def hash_dynamic_token(token: str, salt_hex: str) -> str:
+    """Hash a dynamic gateway token with its per-token hex salt using SHA-256."""
+    return hashlib.sha256(f"{salt_hex}:{token}".encode("utf-8")).hexdigest()
+
+
+def extract_dynamic_token_id(token: str) -> str | None:
+    """Extract the canonical tok_<hex> identifier from a dynamic gateway token string."""
+    if not token:
+        return None
+    match = _DYNAMIC_TOKEN_RE.fullmatch(token)
+    if match is None:
+        return None
+    return f"tok_{match.group(1)}"
+
+
 @dataclass(slots=True)
 class ClientPrincipal:
     """Authenticated gateway caller principal derived from hashed token store."""
 
     key_id: str
     role: str = "admin"
+    expires_at: float | None = None
 
 
 class ClientKeyStore:
-    """Stores client bearer keys solely as HMAC-SHA256 digests keyed by an ephemeral or env pepper."""
+    """Stores client bearer keys as HMAC-SHA256 digests plus dynamic salted SHA-256 token records."""
 
     def __init__(
         self,
@@ -602,9 +641,15 @@ class ClientKeyStore:
         client_keys: Iterable[str],
         admin_keys: Iterable[str] = (),
         pepper: bytes | None = None,
+        dynamic_lookup: Callable[[str], ClientPrincipal | None] | None = None,
+        dynamic_touch: Callable[[str], None] | None = None,
     ) -> None:
         self._pepper = pepper or secrets.token_bytes(32)
         self._digests: list[tuple[bytes, ClientPrincipal]] = []
+        self._lock = threading.RLock()
+        self._dynamic_tokens: dict[str, dict[str, Any]] = {}
+        self._dynamic_lookup = dynamic_lookup
+        self._dynamic_touch = dynamic_touch
 
         admin_set = set(admin_keys)
         all_keys = list(dict.fromkeys([*client_keys, *admin_set]))
@@ -618,13 +663,123 @@ class ClientKeyStore:
     def _hash(self, token: str) -> bytes:
         return hmac.new(self._pepper, token.encode("utf-8"), hashlib.sha256).digest()
 
+    def set_dynamic_lookup(self, lookup: Callable[[str], ClientPrincipal | None] | None) -> None:
+        """Configure fallback lookup callback invoked when a token misses the in-memory dynamic cache."""
+        with self._lock:
+            self._dynamic_lookup = lookup
+
+    def set_dynamic_touch(self, touch: Callable[[str], None] | None) -> None:
+        """Configure best-effort callback invoked when a cached dynamic token is verified."""
+        with self._lock:
+            self._dynamic_touch = touch
+
+    @staticmethod
+    def _normalize_dynamic_record(
+        *,
+        token_id: str,
+        role: str,
+        salt: str,
+        token_hash: str,
+        expires_at: Any,
+        revoked_at: Any = None,
+    ) -> dict[str, Any]:
+        return {
+            "token_id": str(token_id),
+            "role": str(role),
+            "salt": str(salt),
+            "token_hash": str(token_hash),
+            "expires_at": float(expires_at) if expires_at is not None else None,
+            "revoked_at": float(revoked_at) if revoked_at is not None else None,
+        }
+
+    def register_dynamic_token(
+        self,
+        *,
+        token_id: str,
+        role: str,
+        salt: str,
+        token_hash: str,
+        expires_at: float | None,
+        revoked_at: float | None = None,
+    ) -> None:
+        """Register or update a dynamic API token verification record in memory."""
+        record = self._normalize_dynamic_record(
+            token_id=token_id,
+            role=role,
+            salt=salt,
+            token_hash=token_hash,
+            expires_at=expires_at,
+            revoked_at=revoked_at,
+        )
+        with self._lock:
+            self._dynamic_tokens[record["token_id"]] = record
+
+    def revoke_dynamic_token(self, token_id: str, revoked_at: float | None = None) -> None:
+        """Mark a cached dynamic API token as revoked in memory."""
+        effective_revoked_at = time.time() if revoked_at is None else float(revoked_at)
+        with self._lock:
+            rec = self._dynamic_tokens.get(token_id)
+            if rec is not None:
+                rec["revoked_at"] = effective_revoked_at
+
+    def load_dynamic_tokens(self, records: Iterable[dict[str, Any]]) -> None:
+        """Load dynamic token verification records into the in-memory cache."""
+        loaded: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            record = self._normalize_dynamic_record(
+                token_id=rec["token_id"],
+                role=rec["role"],
+                salt=rec["salt"],
+                token_hash=rec["token_hash"],
+                expires_at=rec.get("expires_at"),
+                revoked_at=rec.get("revoked_at"),
+            )
+            loaded[record["token_id"]] = record
+        with self._lock:
+            self._dynamic_tokens = loaded
+
     def verify(self, token: str | None) -> ClientPrincipal | None:
-        """Verify token in constant time without storing raw client secrets."""
-        if not token or not self._digests:
+        """Verify static or dynamic bearer token in constant time without storing raw secrets."""
+        if not token:
             return None
-        candidate = self._hash(token)
-        matched: ClientPrincipal | None = None
-        for digest, principal in self._digests:
-            if hmac.compare_digest(candidate, digest):
-                matched = principal
-        return matched
+
+        if self._digests:
+            candidate = self._hash(token)
+            matched: ClientPrincipal | None = None
+            for digest, principal in self._digests:
+                if hmac.compare_digest(candidate, digest):
+                    matched = principal
+            if matched is not None:
+                return matched
+
+        token_id = extract_dynamic_token_id(token)
+        rec: dict[str, Any] | None = None
+        with self._lock:
+            if token_id is not None:
+                existing = self._dynamic_tokens.get(token_id)
+                if existing is not None:
+                    rec = dict(existing)
+            lookup = self._dynamic_lookup
+            touch = self._dynamic_touch
+
+        if rec is not None and token_id is not None:
+            candidate_hash = hash_dynamic_token(token, rec["salt"])
+            digest_matches = hmac.compare_digest(candidate_hash, rec["token_hash"])
+            if not digest_matches:
+                return None
+            if rec["revoked_at"] is not None:
+                return None
+            expires_at = rec["expires_at"]
+            if expires_at is not None and expires_at <= time.time():
+                return None
+            if touch is not None:
+                touch(token_id)
+            return ClientPrincipal(
+                key_id=token_id,
+                role=rec["role"],
+                expires_at=expires_at,
+            )
+
+        if lookup is not None:
+            return lookup(token)
+        return None

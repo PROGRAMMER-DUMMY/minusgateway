@@ -44,15 +44,20 @@ from minusgateway.telemetry import TelemetryRecorder
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _WEB_DIR = Path(__file__).resolve().parent / "web"
+_WEB_FONTS_DIR = _WEB_DIR / "fonts"
 _WEB_ASSETS: dict[str, str] = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
 }
+_WEB_FONTS: dict[str, str] = {
+    "sono-latin.woff2": "font/woff2",
+    "sono-latin-ext.woff2": "font/woff2",
+}
 _WEB_CSP = (
     "default-src 'self'; "
     "script-src 'self'; "
-    "style-src 'self' https://fonts.googleapis.com; "
-    "font-src 'self' https://fonts.gstatic.com; "
+    "style-src 'self'; "
+    "font-src 'self'; "
     "img-src 'self' data:; "
     "connect-src 'self'; "
     "frame-ancestors 'none'; "
@@ -65,16 +70,119 @@ _WEB_SECURITY_HEADERS: dict[str, str] = {
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
+_SHORT_TOKEN_DEFAULT_TTL_SECONDS = 3600
+_SHORT_TOKEN_MAX_TTL_SECONDS = 7 * 86400
+_LONG_TOKEN_MAX_TTL_SECONDS = 10 * 365 * 86400
 
 
-def _read_web_asset(filename: str) -> bytes | None:
-    candidate = _WEB_DIR / filename
+def _read_safe_static_file(base_dir: Path, filename: str) -> bytes | None:
+    candidate = base_dir / filename
     if candidate.is_symlink() or not candidate.is_file():
         return None
     resolved = candidate.resolve()
-    if resolved.parent != _WEB_DIR.resolve():
+    if resolved.parent != base_dir.resolve():
         return None
     return resolved.read_bytes()
+
+
+def _read_web_asset(filename: str) -> bytes | None:
+    return _read_safe_static_file(_WEB_DIR, filename)
+
+
+def _read_web_font(filename: str) -> bytes | None:
+    return _read_safe_static_file(_WEB_FONTS_DIR, filename)
+
+
+def _validation_error(message: str) -> HTTPException:
+    return HTTPException(
+        status_code=422,
+        detail={
+            "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "code": "validation_error",
+            }
+        },
+    )
+
+
+def _parse_create_token_payload(payload: dict[str, Any]) -> tuple[str, str, str, int | None]:
+    raw_name = payload.get("name")
+    if not isinstance(raw_name, str):
+        raise _validation_error("Token name must be a non-empty string.")
+    name = raw_name.strip()
+    if not name or len(name) > 128 or any(ord(ch) < 32 for ch in name):
+        raise _validation_error("Token name must be 1 to 128 printable characters.")
+
+    raw_lifetime = payload.get("lifetime", "short")
+    if not isinstance(raw_lifetime, str):
+        raise _validation_error("lifetime must be 'short' or 'long'.")
+    lifetime = raw_lifetime.strip()
+    if lifetime not in ("short", "long"):
+        raise _validation_error("lifetime must be 'short' or 'long'.")
+
+    raw_role = payload.get("role", "inference")
+    if not isinstance(raw_role, str):
+        raise _validation_error("role must be 'inference' or 'admin'.")
+    role = raw_role.strip()
+    if role not in ("inference", "admin"):
+        raise _validation_error("role must be 'inference' or 'admin'.")
+
+    if "ttl_seconds" not in payload:
+        ttl_seconds = _SHORT_TOKEN_DEFAULT_TTL_SECONDS if lifetime == "short" else None
+        return name, lifetime, role, ttl_seconds
+
+    raw_ttl = payload["ttl_seconds"]
+    if raw_ttl is None:
+        if lifetime == "short":
+            raise _validation_error("Short-lived tokens require a positive integer ttl_seconds.")
+        return name, lifetime, role, None
+
+    if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+        raise _validation_error("ttl_seconds must be an integer or null for long-lived tokens.")
+    if raw_ttl <= 0:
+        raise _validation_error("ttl_seconds must be a positive integer.")
+    if lifetime == "short" and raw_ttl > _SHORT_TOKEN_MAX_TTL_SECONDS:
+        raise _validation_error(
+            f"Short-lived token ttl_seconds cannot exceed {_SHORT_TOKEN_MAX_TTL_SECONDS} seconds."
+        )
+    if lifetime == "long" and raw_ttl > _LONG_TOKEN_MAX_TTL_SECONDS:
+        raise _validation_error(
+            f"Long-lived token ttl_seconds cannot exceed {_LONG_TOKEN_MAX_TTL_SECONDS} seconds."
+        )
+    return name, lifetime, role, raw_ttl
+
+
+def _serve_web_static(
+    filename: str,
+    allowlist: dict[str, str],
+    reader: Callable[[str], bytes | None],
+) -> Response:
+    media_type = allowlist.get(filename)
+    if media_type is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": "Asset not found.",
+                    "type": "not_found_error",
+                    "code": "web_asset_missing",
+                }
+            },
+        )
+    content = reader(filename)
+    if content is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": "Asset file missing on disk.",
+                    "type": "not_found_error",
+                    "code": "web_asset_missing",
+                }
+            },
+        )
+    return Response(content=content, media_type=media_type, headers=_WEB_SECURITY_HEADERS)
 
 
 @dataclass(slots=True)
@@ -390,7 +498,10 @@ def create_app(
             key_store = ClientKeyStore(
                 client_keys=resolved_config.client_keys,
                 admin_keys=resolved_config.admin_keys,
+                dynamic_lookup=ledger.verify_and_record_dynamic_token_sync,
+                dynamic_touch=ledger.touch_api_token_last_used,
             )
+            key_store.load_dynamic_tokens(ledger.load_active_tokens_sync())
             runtime = GatewayRuntime(
                 config=resolved_config,
                 registry=registry,
@@ -507,33 +618,13 @@ def create_app(
             headers=_WEB_SECURITY_HEADERS,
         )
 
+    @app.get("/ui/fonts/{font_name}", include_in_schema=False)
+    async def web_console_font(font_name: str) -> Response:
+        return _serve_web_static(font_name, _WEB_FONTS, _read_web_font)
+
     @app.get("/ui/{asset_name}", include_in_schema=False)
     async def web_console_asset(asset_name: str) -> Response:
-        media_type = _WEB_ASSETS.get(asset_name)
-        if media_type is None:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "error": {
-                        "message": "Asset not found.",
-                        "type": "not_found_error",
-                        "code": "web_asset_missing",
-                    }
-                },
-            )
-        content = _read_web_asset(asset_name)
-        if content is None:
-            raise HTTPException(
-                status_code=404,
-                detail={
-                    "error": {
-                        "message": "Asset file missing on disk.",
-                        "type": "not_found_error",
-                        "code": "web_asset_missing",
-                    }
-                },
-            )
-        return Response(content=content, media_type=media_type, headers=_WEB_SECURITY_HEADERS)
+        return _serve_web_static(asset_name, _WEB_ASSETS, _read_web_asset)
 
     @app.get("/livez")
     async def livez() -> dict[str, Any]:
@@ -578,6 +669,7 @@ def create_app(
         return {
             "status": "ok",
             "version": __version__,
+            "role": principal.role,
             "providers": providers,
             "degraded_providers": _serialize_degraded_providers(
                 cfg.degraded_providers,
@@ -670,6 +762,69 @@ def create_app(
         snap["requests_total"] = runtime.metrics.total_requests
         snap["failovers_total"] = runtime.metrics.total_failovers
         return snap
+
+    @app.get("/v1/tokens", dependencies=[Depends(verify_admin_key)])
+    async def list_tokens(request: Request) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        return {"object": "list", "data": await runtime.ledger.list_api_tokens()}
+
+    @app.post("/v1/tokens", status_code=201)
+    async def create_token(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_admin_key),
+    ) -> dict[str, Any]:
+        name, lifetime, role, ttl_seconds = _parse_create_token_payload(
+            await _parse_json_object(request)
+        )
+        runtime: GatewayRuntime = request.app.state.runtime
+        created = await runtime.ledger.create_api_token(
+            name=name,
+            role=role,
+            lifetime_kind=lifetime,
+            ttl_seconds=ttl_seconds,
+            created_by=principal.key_id,
+        )
+        auth_record = created.pop("_auth_record", None)
+        if isinstance(auth_record, dict):
+            runtime.key_store.register_dynamic_token(**auth_record)
+        created["warning"] = "Copy this token now; it will not be shown again."
+        return created
+
+    @app.delete("/v1/tokens/{token_id}")
+    async def delete_token(
+        token_id: str,
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_admin_key),
+    ) -> dict[str, Any]:
+        clean_token_id = token_id.strip()
+        if not clean_token_id:
+            raise _validation_error("Token ID must not be blank.")
+        runtime: GatewayRuntime = request.app.state.runtime
+        revoked = await runtime.ledger.revoke_api_token(
+            clean_token_id,
+            revoked_by=principal.key_id,
+        )
+        if revoked is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": "Token not found.",
+                        "type": "invalid_request_error",
+                        "code": "token_not_found",
+                    }
+                },
+            )
+        runtime.key_store.revoke_dynamic_token(
+            clean_token_id,
+            revoked_at=revoked.get("revoked_at"),
+        )
+        return {
+            "revoked": True,
+            "token_id": clean_token_id,
+            "revoked_at": revoked.get("revoked_at"),
+            "token": revoked,
+        }
 
     @app.get(
         "/v1/events",

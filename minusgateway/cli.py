@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import tempfile
-from typing import Any
+from typing import Any, TypeVar
+from urllib.parse import quote
 
 import httpx
 from pydantic import ValidationError
@@ -35,6 +39,7 @@ from minusgateway.models import (
 )
 from minusgateway.providers.base import ProviderAdapter
 from minusgateway.providers.registry import BUILTIN_ADAPTERS, ProviderRegistry
+from minusgateway.quota_ledger import QuotaLedger
 from minusgateway.security import (
     SSRFBlockedError,
     build_hardened_async_client,
@@ -60,15 +65,25 @@ from minusgateway.tui.state import (
 
 app = typer.Typer(help="Unified OpenAI-compatible multi-key pooling gateway.")
 provider_app = typer.Typer(help="Inspect, scaffold, and validate gateway providers.")
+tokens_app = typer.Typer(
+    help="Create, list, and revoke short-lived or long-lived gateway API tokens."
+)
 app.add_typer(provider_app, name="provider")
+app.add_typer(tokens_app, name="tokens")
 console = Console()
 
 _CLI_SLUG_RE = re.compile(r"^[a-z][a-z0-9-]{1,31}$")
 _CLI_ENV_VAR_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,48}_API_KEYS?$")
 _DOTENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _TEMPLATE_VAR_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+_TOKEN_TTL_RE = re.compile(r"^(\d+)([smhd])?$", re.IGNORECASE)
 _RESERVED_SLUGS = frozenset({"gateway", "langfuse", "admin", "all", "default"})
 _ALLOWED_AUTH_TYPES = frozenset({"bearer", "x-api-key", "api-key", "none"})
+_ALLOWED_TOKEN_LIFETIMES = frozenset({"short", "long"})
+_ALLOWED_TOKEN_ROLES = frozenset({"inference", "admin"})
+_TOKEN_TTL_FACTORS: dict[str, int] = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+_NEVER_TTL_LITERALS = frozenset({"never", "none", "infinite", "eternal"})
+_T = TypeVar("_T")
 
 
 def _format_json_masked_key(api_key: str) -> str:
@@ -1222,3 +1237,430 @@ def tui(
         initial_filter=cleaned_search,
     )
     tui_app.run()
+
+
+def _parse_token_ttl(raw: str | None, *, lifetime: str) -> int | None:
+    """Parse a CLI token TTL option into integer seconds or None for non-expiring long tokens."""
+    clean_lifetime = lifetime.strip().lower()
+    if clean_lifetime not in _ALLOWED_TOKEN_LIFETIMES:
+        raise typer.BadParameter(
+            f"Invalid lifetime '{lifetime}'. Must be 'short' or 'long'.",
+            param_hint="--lifetime",
+        )
+    if raw is None:
+        return 3600 if clean_lifetime == "short" else None
+
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        raise typer.BadParameter("TTL cannot be empty.", param_hint="--ttl")
+    if cleaned in _NEVER_TTL_LITERALS:
+        if clean_lifetime == "short":
+            raise typer.BadParameter(
+                "Short-lived tokens cannot have a null or 'never' TTL.",
+                param_hint="--ttl",
+            )
+        return None
+
+    match = _TOKEN_TTL_RE.fullmatch(cleaned)
+    if match is None:
+        raise typer.BadParameter(
+            f"Invalid TTL '{raw}'. Use integer seconds or suffixes s, m, h, d (e.g. 15m, 1h, 7d, 30d), or 'never'.",
+            param_hint="--ttl",
+        )
+    amount = int(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    ttl_seconds = amount * _TOKEN_TTL_FACTORS[unit]
+    if ttl_seconds <= 0:
+        raise typer.BadParameter("TTL must be a positive duration.", param_hint="--ttl")
+    return ttl_seconds
+
+
+def _known_secrets_for_tokens_cli(
+    cfg: GatewayConfig,
+    api_key: str | None = None,
+) -> list[str]:
+    secrets_list = _known_secrets_for_config(cfg) + list(cfg.admin_keys)
+    if api_key:
+        secrets_list.append(api_key)
+    return secrets_list
+
+
+def _format_token_timestamp(ts: float | None, *, none_label: str = "-") -> str:
+    if ts is None:
+        return none_label
+    return datetime.fromtimestamp(float(ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _extract_http_error_message(
+    status_code: int,
+    body: Any,
+    *,
+    known_secrets: Iterable[str],
+) -> str:
+    raw = ""
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            raw = str(err["message"])
+        elif body.get("detail"):
+            raw = str(body["detail"])
+        else:
+            raw = json.dumps(body)
+    elif body is not None:
+        raw = str(body).strip()
+    message = f"HTTP {status_code}: {raw}" if raw else f"HTTP {status_code}"
+    return scrub_secrets(message, known_secrets=known_secrets)
+
+
+async def _tokens_http_request(
+    *,
+    method: str,
+    base_url: str,
+    path: str,
+    api_key: str | None,
+    allowed_cidrs: tuple[str, ...],
+    json_body: dict[str, Any] | None = None,
+) -> tuple[int, Any]:
+    headers: dict[str, str] = {}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    async with build_hardened_async_client(
+        timeout=httpx.Timeout(10.0, connect=5.0),
+        allow_local=True,
+        allowed_cidrs=allowed_cidrs,
+    ) as client:
+        target_url = f"{base_url.rstrip('/')}{path}"
+        if json_body is not None:
+            resp = await client.request(method, target_url, headers=headers, json=json_body)
+        else:
+            resp = await client.request(method, target_url, headers=headers)
+        try:
+            body: Any = resp.json()
+        except ValueError:
+            body = resp.text
+        return resp.status_code, body
+
+
+async def _offline_create_token(
+    sqlite_path: str,
+    *,
+    name: str,
+    role: str,
+    lifetime: str,
+    ttl_seconds: int | None,
+) -> dict[str, Any]:
+    ledger = QuotaLedger(sqlite_path=sqlite_path)
+    try:
+        created = await ledger.create_api_token(
+            name=name,
+            role=role,
+            lifetime_kind=lifetime,
+            ttl_seconds=ttl_seconds,
+            created_by="cli-offline",
+        )
+        created.pop("_auth_record", None)
+        created["warning"] = "Copy this token now; it will not be shown again."
+        return created
+    finally:
+        ledger.close()
+
+
+async def _offline_list_tokens(sqlite_path: str) -> dict[str, Any]:
+    ledger = QuotaLedger(sqlite_path=sqlite_path)
+    try:
+        rows = await ledger.list_api_tokens()
+        return {"object": "list", "data": rows}
+    finally:
+        ledger.close()
+
+
+async def _offline_revoke_token(sqlite_path: str, token_id: str) -> dict[str, Any] | None:
+    ledger = QuotaLedger(sqlite_path=sqlite_path)
+    try:
+        revoked = await ledger.revoke_api_token(token_id, revoked_by="cli-offline")
+        if revoked is None:
+            return None
+        return {
+            "revoked": True,
+            "token_id": str(revoked.get("token_id", token_id)),
+            "revoked_at": revoked.get("revoked_at"),
+            "token": revoked,
+        }
+    finally:
+        ledger.close()
+
+
+@tokens_app.command("create")
+def tokens_create(
+    name: str = typer.Option(..., "--name", "-n", help="Human-readable label for the token."),
+    lifetime: str = typer.Option(
+        "short", "--lifetime", help="Token lifetime kind: 'short' or 'long'."
+    ),
+    ttl: str | None = typer.Option(
+        None,
+        "--ttl",
+        help="Token TTL (e.g. 15m, 1h, 6h, 24h, 7d, 30d, 90d, 365d, never, or raw seconds).",
+    ),
+    role: str = typer.Option(
+        "inference", "--role", help="Token permission role: 'inference' or 'admin'."
+    ),
+    url: str | None = typer.Option(
+        None, "--url", help="Gateway base URL (defaults to GATEWAY_HOST/GATEWAY_PORT)."
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="Gateway admin Bearer key (auto-reads from .env if omitted)."
+    ),
+    offline: bool = typer.Option(
+        False, "--offline", help="Write directly to local SQLite ledger without HTTP requests."
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", "--json-output", help="Print created token metadata as JSON."
+    ),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(
+        Path(".env"), "--env-path", "--env", help="Path to .env file."
+    ),
+) -> None:
+    """Create a short-lived or long-lived gateway API token."""
+    clean_name = name.strip()
+    if not clean_name:
+        raise typer.BadParameter("Token name must not be blank.", param_hint="--name")
+
+    clean_lifetime = lifetime.strip().lower()
+    if clean_lifetime not in _ALLOWED_TOKEN_LIFETIMES:
+        raise typer.BadParameter(
+            f"Invalid lifetime '{lifetime}'. Must be 'short' or 'long'.",
+            param_hint="--lifetime",
+        )
+
+    clean_role = role.strip().lower()
+    if clean_role not in _ALLOWED_TOKEN_ROLES:
+        raise typer.BadParameter(
+            f"Invalid role '{role}'. Must be 'inference' or 'admin'.",
+            param_hint="--role",
+        )
+
+    ttl_seconds = _parse_token_ttl(ttl, lifetime=clean_lifetime)
+
+    cfg = load_config(config_path=config_path, env_path=env_path)
+    resolved_key = _resolve_tui_api_key(cfg, api_key)
+    known_secrets = _known_secrets_for_tokens_cli(cfg, resolved_key)
+
+    try:
+        if offline:
+            created = asyncio.run(
+                _offline_create_token(
+                    cfg.server.sqlite_path,
+                    name=clean_name,
+                    role=clean_role,
+                    lifetime=clean_lifetime,
+                    ttl_seconds=ttl_seconds,
+                )
+            )
+        else:
+            base_url = _resolve_tui_base_url(cfg, url)
+            status_code, body = asyncio.run(
+                _tokens_http_request(
+                    method="POST",
+                    base_url=base_url,
+                    path="/v1/tokens",
+                    api_key=resolved_key,
+                    allowed_cidrs=cfg.server.allowed_local_cidrs,
+                    json_body={
+                        "name": clean_name,
+                        "lifetime": clean_lifetime,
+                        "role": clean_role,
+                        "ttl_seconds": ttl_seconds,
+                    },
+                )
+            )
+            if status_code not in (200, 201) or not isinstance(body, dict):
+                err_msg = _extract_http_error_message(
+                    status_code, body, known_secrets=known_secrets
+                )
+                console.print(f"[red]Error creating token: {err_msg}[/red]")
+                raise typer.Exit(code=1)
+            created = dict(body)
+            created.pop("_auth_record", None)
+    except typer.Exit:
+        raise
+    except (httpx.HTTPError, SSRFBlockedError, ValueError, sqlite3.Error) as exc:
+        scrubbed = scrub_secrets(str(exc) or type(exc).__name__, known_secrets=known_secrets)
+        console.print(f"[red]Error creating token: {scrubbed}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(created, indent=2))
+        return
+
+    warning_text = str(created.get("warning") or "Copy this token now; it will not be shown again.")
+    console.print(f"[bold yellow]WARNING: {warning_text}[/bold yellow]")
+    console.print(f"Token: {created.get('token', '')}", markup=False)
+    console.print(
+        f"ID: {created.get('token_id', '-')} | Name: {created.get('name', '-')} | "
+        f"Role: {created.get('role', '-')} | Lifetime: {created.get('lifetime', '-')} | "
+        f"Expires: {_format_token_timestamp(created.get('expires_at'), none_label='never')}",
+        markup=False,
+    )
+
+
+@tokens_app.command("list")
+def tokens_list(
+    url: str | None = typer.Option(
+        None, "--url", help="Gateway base URL (defaults to GATEWAY_HOST/GATEWAY_PORT)."
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="Gateway admin Bearer key (auto-reads from .env if omitted)."
+    ),
+    offline: bool = typer.Option(
+        False, "--offline", help="Read directly from local SQLite ledger without HTTP requests."
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", "--json-output", help="Print tokens list as JSON."
+    ),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(
+        Path(".env"), "--env-path", "--env", help="Path to .env file."
+    ),
+) -> None:
+    """List gateway API tokens without exposing secrets."""
+    cfg = load_config(config_path=config_path, env_path=env_path)
+    resolved_key = _resolve_tui_api_key(cfg, api_key)
+    known_secrets = _known_secrets_for_tokens_cli(cfg, resolved_key)
+
+    try:
+        if offline:
+            payload = asyncio.run(_offline_list_tokens(cfg.server.sqlite_path))
+        else:
+            base_url = _resolve_tui_base_url(cfg, url)
+            status_code, body = asyncio.run(
+                _tokens_http_request(
+                    method="GET",
+                    base_url=base_url,
+                    path="/v1/tokens",
+                    api_key=resolved_key,
+                    allowed_cidrs=cfg.server.allowed_local_cidrs,
+                )
+            )
+            if status_code != 200 or not isinstance(body, dict):
+                err_msg = _extract_http_error_message(
+                    status_code, body, known_secrets=known_secrets
+                )
+                console.print(f"[red]Error listing tokens: {err_msg}[/red]")
+                raise typer.Exit(code=1)
+            payload = body
+    except typer.Exit:
+        raise
+    except (httpx.HTTPError, SSRFBlockedError, ValueError, sqlite3.Error) as exc:
+        scrubbed = scrub_secrets(str(exc) or type(exc).__name__, known_secrets=known_secrets)
+        console.print(f"[red]Error listing tokens: {scrubbed}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    rows = payload.get("data") if isinstance(payload.get("data"), list) else []
+    table = Table(title=f"Gateway API Tokens ({len(rows)})")
+    table.add_column("Token ID", no_wrap=True)
+    table.add_column("Name")
+    table.add_column("Prefix", no_wrap=True)
+    table.add_column("Lifetime", no_wrap=True)
+    table.add_column("Role", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Expires")
+    table.add_column("Last Used")
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        table.add_row(
+            str(row.get("token_id") or "-"),
+            str(row.get("name") or "-"),
+            str(row.get("token_prefix") or "-"),
+            str(row.get("lifetime") or "-"),
+            str(row.get("role") or "-"),
+            str(row.get("status") or "-"),
+            _format_token_timestamp(row.get("expires_at"), none_label="never"),
+            _format_token_timestamp(row.get("last_used_at"), none_label="-"),
+        )
+    console.print(table)
+
+
+@tokens_app.command("revoke")
+def tokens_revoke(
+    token_id: str = typer.Argument(..., help="Token ID (tok_...) to revoke."),
+    url: str | None = typer.Option(
+        None, "--url", help="Gateway base URL (defaults to GATEWAY_HOST/GATEWAY_PORT)."
+    ),
+    api_key: str | None = typer.Option(
+        None, "--api-key", help="Gateway admin Bearer key (auto-reads from .env if omitted)."
+    ),
+    offline: bool = typer.Option(
+        False, "--offline", help="Revoke directly in local SQLite ledger without HTTP requests."
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", "--json-output", help="Print revocation response as JSON."
+    ),
+    config_path: Path = typer.Option(
+        Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
+    ),
+    env_path: Path = typer.Option(
+        Path(".env"), "--env-path", "--env", help="Path to .env file."
+    ),
+) -> None:
+    """Revoke a gateway API token by its token ID."""
+    clean_token_id = token_id.strip()
+    if not clean_token_id:
+        raise typer.BadParameter("Token ID must not be blank.", param_hint="TOKEN_ID")
+
+    cfg = load_config(config_path=config_path, env_path=env_path)
+    resolved_key = _resolve_tui_api_key(cfg, api_key)
+    known_secrets = _known_secrets_for_tokens_cli(cfg, resolved_key)
+
+    try:
+        if offline:
+            result = asyncio.run(_offline_revoke_token(cfg.server.sqlite_path, clean_token_id))
+            if result is None:
+                safe_id = scrub_secrets(clean_token_id, known_secrets=known_secrets)
+                console.print(f"[red]Error revoking token: Token '{safe_id}' not found.[/red]")
+                raise typer.Exit(code=1)
+        else:
+            base_url = _resolve_tui_base_url(cfg, url)
+            encoded_id = quote(clean_token_id, safe="")
+            status_code, body = asyncio.run(
+                _tokens_http_request(
+                    method="DELETE",
+                    base_url=base_url,
+                    path=f"/v1/tokens/{encoded_id}",
+                    api_key=resolved_key,
+                    allowed_cidrs=cfg.server.allowed_local_cidrs,
+                )
+            )
+            if status_code != 200 or not isinstance(body, dict):
+                err_msg = _extract_http_error_message(
+                    status_code, body, known_secrets=known_secrets
+                )
+                console.print(f"[red]Error revoking token: {err_msg}[/red]")
+                raise typer.Exit(code=1)
+            result = body
+    except typer.Exit:
+        raise
+    except (httpx.HTTPError, SSRFBlockedError, ValueError, sqlite3.Error) as exc:
+        scrubbed = scrub_secrets(str(exc) or type(exc).__name__, known_secrets=known_secrets)
+        console.print(f"[red]Error revoking token: {scrubbed}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(result, indent=2))
+        return
+
+    revoked_at_str = _format_token_timestamp(result.get("revoked_at"))
+    console.print(
+        f"Revoked token {result.get('token_id', clean_token_id)} (revoked_at={revoked_at_str}).",
+        markup=False,
+    )
