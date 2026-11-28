@@ -158,6 +158,7 @@ class MinusGatewayTuiApp(App[None]):
         initial_offline: bool = False,
         no_color: bool = False,
         enable_sse: bool = True,
+        initial_filter: str = "",
         driver_class: Any = None,
     ) -> None:
         super().__init__(driver_class=driver_class)
@@ -166,6 +167,8 @@ class MinusGatewayTuiApp(App[None]):
         self.initial_offline = initial_offline
         self.enable_sse = enable_sse
         self.no_color = bool(no_color or os.environ.get("NO_COLOR"))
+        if initial_filter.strip():
+            self.filter_query = initial_filter.strip()
 
         if self.no_color:
             has_no_color = any(isinstance(flt, (NoColor, Monochrome)) for flt in self._filters)
@@ -240,6 +243,12 @@ class MinusGatewayTuiApp(App[None]):
     def on_mount(self) -> None:
         self._init_tables()
         self._apply_layout_for_size(self.size)
+
+        if self.filter_query:
+            filter_bar = self.query_one("#filter-bar", Container)
+            filter_input = self.query_one("#filter-input", Input)
+            filter_input.value = self.filter_query
+            filter_bar.remove_class("hidden")
 
         if self.initial_offline and self.client.sqlite_path is not None:
             self._snapshot = self.client._offline_fallback()
@@ -444,7 +453,8 @@ class MinusGatewayTuiApp(App[None]):
         banner.remove_class("hidden")
 
     def _update_section_titles(self) -> None:
-        mode_tag = "ALL" if self.show_all else "ACTIVE"
+        has_search = bool(self.filter_query.strip())
+        mode_tag = "SEARCH" if has_search else ("ALL" if self.show_all else "ACTIVE")
         pools_table = self.query_one("#pools-table", DataTable)
         slots_table = self.query_one("#slots-table", DataTable)
         events_table = self.query_one("#events-table", DataTable)
@@ -452,7 +462,7 @@ class MinusGatewayTuiApp(App[None]):
         self.query_one("#pools-title", Static).update(
             f"Model Pools [{mode_tag}] ({pools_table.row_count})"
         )
-        sel_note = f" | {truncate_cell_width(self.selected_model, 24)}" if (self.selected_model and not self.show_all) else ""
+        sel_note = f" | {truncate_cell_width(self.selected_model, 24)}" if (self.selected_model and not self.show_all and not has_search) else ""
         self.query_one("#slots-title", Static).update(
             f"Account Slots [{mode_tag}{sel_note}] ({slots_table.row_count})"
         )

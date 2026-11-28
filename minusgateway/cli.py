@@ -635,6 +635,9 @@ def status(
 
 @app.command()
 def models(
+    search: str | None = typer.Option(
+        None, "--search", "-s", help="Filter exposed catalog models by substring (model id, provider, owner)."
+    ),
     config_path: Path = typer.Option(
         Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
     ),
@@ -643,12 +646,23 @@ def models(
     """Fetch and print the entire live model catalog exposed by minusgateway."""
     cfg = load_config(config_path=config_path, env_path=env_path)
     catalog_models, errors = asyncio.run(_run_models(cfg))
+    needle = (search or "").strip().lower()
+    if needle:
+        shown_models = [
+            item
+            for item in catalog_models
+            if needle in f"{item.id} {' '.join(item.providers)} {item.owned_by}".lower()
+        ]
+        title = f"Matching Live Models ({len(shown_models)}/{len(catalog_models)} matching '{search.strip()}')"
+    else:
+        shown_models = catalog_models
+        title = f"Full Live Model Catalog ({len(catalog_models)} models)"
 
-    table = Table(title=f"Full Live Model Catalog ({len(catalog_models)} models)")
+    table = Table(title=title)
     table.add_column("Model ID")
     table.add_column("Providers")
     table.add_column("Owned By")
-    for item in catalog_models:
+    for item in shown_models:
         table.add_row(item.id, ", ".join(item.providers), item.owned_by)
     console.print(table)
 
@@ -1020,7 +1034,12 @@ async def _fetch_oneshot_tui_snapshot(client: GatewayTuiClient) -> TuiSnapshot:
         return snapshot
 
 
-def _render_tui_plain(snapshot: TuiSnapshot, *, no_color: bool) -> None:
+def _render_tui_plain(
+    snapshot: TuiSnapshot,
+    *,
+    no_color: bool,
+    search: str = "",
+) -> None:
     term = os.environ.get("TERM", "").strip().lower()
     disable_color = no_color or bool(os.environ.get("NO_COLOR")) or (term == "dumb")
     plain_console = Console(no_color=disable_color, highlight=not disable_color)
@@ -1030,10 +1049,11 @@ def _render_tui_plain(snapshot: TuiSnapshot, *, no_color: bool) -> None:
     fail_str = str(snapshot.failovers_total) if snapshot.failovers_total is not None else "n/a"
     inflight_str = str(snapshot.active_requests) if snapshot.active_requests is not None else "n/a"
     models_cnt = snapshot.catalog_model_count if snapshot.catalog_model_count is not None else len(snapshot.model_pools)
+    filter_note = f" | search={search.strip()}" if search.strip() else ""
     plain_console.print(
         f"{badge} | url={snapshot.base_url or 'local'} | pt_date={snapshot.pt_date or '-'} | "
         f"uptime={format_uptime(snapshot.uptime_seconds)} | models={models_cnt} | "
-        f"requests={req_str} | failovers={fail_str} | inflight={inflight_str}",
+        f"requests={req_str} | failovers={fail_str} | inflight={inflight_str}{filter_note}",
         markup=False,
     )
 
@@ -1046,7 +1066,7 @@ def _render_tui_plain(snapshot: TuiSnapshot, *, no_color: bool) -> None:
             deg_table.add_row(item.provider, item.reason, ", ".join(item.missing_vars) or "-")
         plain_console.print(deg_table)
 
-    pools = filter_model_pools(snapshot, show_all=True)
+    pools = filter_model_pools(snapshot, show_all=True, query=search)
     pool_table = Table(title=f"Model Pools ({len(pools)})")
     pool_table.add_column("Model")
     pool_table.add_column("Providers")
@@ -1071,7 +1091,7 @@ def _render_tui_plain(snapshot: TuiSnapshot, *, no_color: bool) -> None:
         )
     plain_console.print(pool_table)
 
-    slots = filter_account_slots(snapshot, show_all=True)
+    slots = filter_account_slots(snapshot, show_all=True, query=search)
     slot_table = Table(title=f"Account Slots ({len(slots)})")
     slot_table.add_column("Slot")
     slot_table.add_column("Provider")
@@ -1151,6 +1171,9 @@ def tui(
     no_color: bool = typer.Option(
         False, "--no-color", help="Disable terminal color output."
     ),
+    search: str | None = typer.Option(
+        None, "--search", "-s", help="Pre-fill TUI filter / search query."
+    ),
     config_path: Path = typer.Option(
         Path("gateway.yaml"), "--config-path", "--config", help="Path to gateway.yaml."
     ),
@@ -1168,15 +1191,27 @@ def tui(
         cfg=cfg,
         offline=offline,
     )
+    cleaned_search = (search or "").strip()
 
     if json_output:
         snapshot = asyncio.run(_fetch_oneshot_tui_snapshot(client))
-        typer.echo(json.dumps(snapshot_to_json_dict(snapshot), indent=2))
+        out_dict = snapshot_to_json_dict(snapshot)
+        if cleaned_search:
+            matched_pools = {row.model for row in filter_model_pools(snapshot, show_all=True, query=cleaned_search)}
+            matched_slots = {
+                (row.slot_id, row.model)
+                for row in filter_account_slots(snapshot, show_all=True, query=cleaned_search)
+            }
+            out_dict["model_pools"] = [item for item in out_dict["model_pools"] if item["model"] in matched_pools]
+            out_dict["account_slots"] = [
+                item for item in out_dict["account_slots"] if (item["slot_id"], item["model"]) in matched_slots
+            ]
+        typer.echo(json.dumps(out_dict, indent=2))
         return
 
     if plain or not _is_tui_interactive_tty():
         snapshot = asyncio.run(_fetch_oneshot_tui_snapshot(client))
-        _render_tui_plain(snapshot, no_color=no_color)
+        _render_tui_plain(snapshot, no_color=no_color, search=cleaned_search)
         return
 
     tui_app = MinusGatewayTuiApp(
@@ -1184,5 +1219,6 @@ def tui(
         refresh_interval=refresh,
         initial_offline=offline,
         no_color=no_color,
+        initial_filter=cleaned_search,
     )
     tui_app.run()

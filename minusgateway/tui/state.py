@@ -1019,12 +1019,13 @@ def filter_model_pools(
     query: str = "",
 ) -> list[ModelPoolRow]:
     """Filter model pool rows using active/configured smart view and text search."""
+    cleaned_query = query.strip()
     rows = [
         row
         for row in snapshot.model_pools
-        if _matches_query([row.model, *row.providers, row.circuit_state], query)
+        if _matches_query([row.model, *row.providers, row.circuit_state], cleaned_query)
     ]
-    if show_all:
+    if show_all or cleaned_query:
         return rows
 
     shown_providers: set[str] = set()
@@ -1054,16 +1055,17 @@ def filter_account_slots(
     selected_model: str | None = None,
     query: str = "",
 ) -> list[AccountSlotRow]:
-    """Filter account slot rows to active/selected/representative rows unless show_all=True."""
+    """Filter account slot rows to active/selected/representative rows unless searching or show_all=True."""
+    cleaned_query = query.strip()
     rows = [
         row
         for row in snapshot.account_slots
         if _matches_query(
             [row.slot_id, row.provider, row.quota_group, row.model, row.circuit_state, row.cooldown_reason or ""],
-            query,
+            cleaned_query,
         )
     ]
-    if show_all:
+    if show_all or cleaned_query:
         return rows
 
     kept: list[AccountSlotRow] = []

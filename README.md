@@ -27,10 +27,11 @@ python -m minusgateway status
 python -m minusgateway status --json
 ```
 
-Inspect the full live model catalog:
+Inspect the full live model catalog (or search by substring):
 
 ```bash
 python -m minusgateway models
+python -m minusgateway models --search llama
 ```
 
 Run a non-destructive live `GET /models` probe across active keys:
@@ -49,7 +50,8 @@ Launch the observability TUI (or non-interactive `--plain` / `--json` modes):
 
 ```bash
 python -m minusgateway tui
-python -m minusgateway tui --plain
+python -m minusgateway tui --search gemini
+python -m minusgateway tui --plain --search nvidia
 python -m minusgateway tui --json
 python -m minusgateway tui --offline
 ```

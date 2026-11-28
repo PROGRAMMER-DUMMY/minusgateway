@@ -23,6 +23,9 @@ from minusgateway.quota_ledger import QuotaLedger
 from minusgateway.tui.app import HelpModal, MinusGatewayTuiApp
 from minusgateway.tui.client import GatewayTuiClient
 from minusgateway.tui.state import (
+    AccountSlotRow,
+    ModelPoolRow,
+    TuiSnapshot,
     event_row_from_dict,
     filter_account_slots,
     filter_events,
@@ -777,3 +780,101 @@ def test_cli_tui_json_plain_and_non_tty_fallback(
     )
     assert res_nontty.exit_code == 0, res_nontty.output
     assert "[o] OFFLINE" in res_nontty.stdout
+
+
+def test_search_reveals_all_matching_idle_models_and_cli_search_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snap = TuiSnapshot(
+        mode="LIVE",
+        base_url="http://127.0.0.1:8000",
+        model_pools=[
+            ModelPoolRow(model="@cf/meta/llama-3.1-8b", providers=["cloudflare"], is_active=False),
+            ModelPoolRow(model="@cf/meta/llama-3.3-70b", providers=["cloudflare"], is_active=False),
+            ModelPoolRow(model="models/gemini-2.5-flash", providers=["gemini"], is_active=True),
+        ],
+        account_slots=[
+            AccountSlotRow(
+                slot_id="cloudflare-0",
+                provider="cloudflare",
+                quota_group="cf-0",
+                model="@cf/meta/llama-3.1-8b",
+                masked_key="****0001",
+                key_fingerprint="cf1",
+                is_active=False,
+            ),
+            AccountSlotRow(
+                slot_id="cloudflare-0",
+                provider="cloudflare",
+                quota_group="cf-0",
+                model="@cf/meta/llama-3.3-70b",
+                masked_key="****0001",
+                key_fingerprint="cf1",
+                is_active=False,
+            ),
+        ],
+    )
+    assert len(filter_model_pools(snap, show_all=False, query="llama")) == 2
+    assert len(filter_account_slots(snap, show_all=False, query="llama")) == 2
+
+    cfg, sqlite_path, env_file = _load_tui_config(tmp_path, monkeypatch)
+    asyncio.run(_seed_real_sqlite(cfg, sqlite_path))
+
+    async def _run_pilot_prefilter() -> None:
+        client = GatewayTuiClient("http://127.0.0.1:9", sqlite_path=sqlite_path, config=cfg, force_offline=True)
+        tui_app = MinusGatewayTuiApp(
+            client,
+            refresh_interval=60.0,
+            initial_offline=True,
+            enable_sse=False,
+            initial_filter="gemini",
+        )
+        async with tui_app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause(0.15)
+            assert not tui_app.query_one("#filter-bar").has_class("hidden")
+            assert "Model Pools [SEARCH]" in str(tui_app.query_one("#pools-title", Static).content)
+            assert tui_app.query_one("#pools-table", DataTable).row_count >= 1
+            await pilot.press("q")
+
+    asyncio.run(_run_pilot_prefilter())
+
+    search_json = runner.invoke(
+        app,
+        [
+            "tui",
+            "--json",
+            "--offline",
+            "--search",
+            "nvidia",
+            "--config-path",
+            "gateway.yaml",
+            "--env-path",
+            str(env_file),
+        ],
+    )
+    assert search_json.exit_code == 0, search_json.output
+    data = json.loads(search_json.stdout)
+    assert data["model_pools"]
+    assert all("nvidia" in item["model"] or "nvidia" in item["providers"] for item in data["model_pools"])
+
+    search_plain = runner.invoke(
+        app,
+        [
+            "tui",
+            "--plain",
+            "--no-color",
+            "--offline",
+            "--search",
+            "nvidia",
+            "--config-path",
+            "gateway.yaml",
+            "--env-path",
+            str(env_file),
+        ],
+        env={"COLUMNS": "180"},
+    )
+    assert search_plain.exit_code == 0, search_plain.output
+    assert "search=nvidia" in search_plain.stdout
+    assert "nvidia/nemotron-3-nano-30b-a3b" in search_plain.stdout
+
