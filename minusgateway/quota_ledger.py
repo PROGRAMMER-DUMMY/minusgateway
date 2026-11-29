@@ -17,14 +17,16 @@ import secrets
 import socket
 import sqlite3
 import struct
+import threading
 import time
 import uuid
 from collections import defaultdict
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from minusgateway.events import GatewayEventBus
@@ -43,12 +45,14 @@ from minusgateway.security import (
 
 _T = TypeVar("_T")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 GCRA_PERIOD_SECONDS = 60.0
 GCRA_BURST_TOLERANCE_SECONDS = 60.0
 GCRA_EPSILON_SECONDS = 1e-6
 
 DEFAULT_LEASE_TTL_SECONDS = 120.0
+TOUCH_DEBOUNCE_SECONDS = 60.0
+_SQLITE_IN_BATCH_SIZE = 500
 MIN_RETRY_AFTER_SECONDS = 5.0
 MAX_NON_GEMINI_RETRY_AFTER_SECONDS = 86400.0
 AUTH_COOLDOWN_SECONDS = 3600.0
@@ -86,6 +90,8 @@ _MODALITY_DICT_KEYS = frozenset(
         "file_data",
         "document",
         "input_file",
+        "inlineData",
+        "inline_data",
     }
 )
 
@@ -395,6 +401,38 @@ def _estimate_document_block(block: dict[str, Any]) -> tuple[int, int]:
     return 0, _estimate_pdf_tokens(decoded_bytes)
 
 
+def _estimate_inline_data_block(inline_obj: dict[str, Any]) -> tuple[int, int]:
+    """Estimate (text_chars, media_tokens) for Gemini inlineData / inline_data blocks."""
+    mime = str(
+        inline_obj.get("mimeType")
+        or inline_obj.get("mime_type")
+        or inline_obj.get("media_type")
+        or ""
+    ).strip().lower()
+    raw_data = inline_obj.get("data")
+    if not isinstance(raw_data, str) or not raw_data:
+        if mime.startswith("image/"):
+            return 0, DEFAULT_IMAGE_TOKENS
+        if mime.startswith("audio/"):
+            return 0, MIN_AUDIO_TOKENS
+        if mime.startswith("text/"):
+            return 0, 0
+        return 0, PDF_TOKENS_PER_CHUNK
+
+    uri_tokens = _estimate_data_uri_tokens(raw_data)
+    if uri_tokens is not None:
+        return 0, uri_tokens
+
+    decoded_bytes = _estimate_b64_decoded_bytes(raw_data)
+    if mime.startswith("image/"):
+        return 0, _estimate_image_tokens_from_b64(raw_data)
+    if mime.startswith("audio/"):
+        return 0, _estimate_audio_tokens(decoded_bytes)
+    if mime.startswith("text/"):
+        return decoded_bytes, 0
+    return 0, _estimate_pdf_tokens(decoded_bytes)
+
+
 def _walk_content_counts(obj: Any) -> tuple[int, int]:
     """Return (text_char_count, media_tokens) while skipping raw base64 character counts."""
     if obj is None:
@@ -413,6 +451,23 @@ def _walk_content_counts(obj: Any) -> tuple[int, int]:
             media += m
         return chars, media
     if isinstance(obj, dict):
+        if "inlineData" in obj or "inline_data" in obj:
+            chars = 0
+            media = 0
+            for key, val in obj.items():
+                if key in ("inlineData", "inline_data"):
+                    if isinstance(val, dict):
+                        c, m = _estimate_inline_data_block(val)
+                    elif isinstance(val, str):
+                        c, m = _estimate_inline_data_block({"data": val})
+                    else:
+                        c, m = 0, PDF_TOKENS_PER_CHUNK
+                else:
+                    c, m = _walk_content_counts(val)
+                chars += c
+                media += m
+            return chars, media
+
         block_type = str(obj.get("type") or "").lower()
         if block_type in ("image_url", "input_image", "image") or any(
             k in obj for k in ("image_url", "input_image", "image")
@@ -424,6 +479,8 @@ def _walk_content_counts(obj: Any) -> tuple[int, int]:
             k in obj for k in ("file_data", "document", "input_file")
         ):
             return _estimate_document_block(obj)
+        if ("mimeType" in obj or "mime_type" in obj) and isinstance(obj.get("data"), str):
+            return _estimate_inline_data_block(obj)
         if block_type in ("text", "input_text") and isinstance(obj.get("text"), str):
             return len(obj["text"]), 0
 
@@ -443,7 +500,7 @@ def estimate_request_tokens(payload: dict[str, Any], *, include_output: bool = T
     char_count = 0
     media_tokens = 0
 
-    for top_key in ("system", "instructions"):
+    for top_key in ("system", "instructions", "systemInstruction"):
         if top_key in payload and payload[top_key] is not None:
             c, m = _walk_content_counts(payload[top_key])
             char_count += c
@@ -462,6 +519,11 @@ def estimate_request_tokens(payload: dict[str, Any], *, include_output: bool = T
 
     if "input" in payload and not messages:
         c, m = _walk_content_counts(payload["input"])
+        char_count += c
+        media_tokens += m
+
+    if "contents" in payload and not messages and "input" not in payload:
+        c, m = _walk_content_counts(payload["contents"])
         char_count += c
         media_tokens += m
 
@@ -581,12 +643,43 @@ def _infer_provider_from_config(
     return None
 
 
-_API_TOKEN_PUBLIC_COLUMNS = (
-    "token_id, name, role, lifetime_kind, token_prefix, "
-    "ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by, "
-    "allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit, "
-    "max_tokens_budget, tokens_used_total, requests_used_total, metadata_json"
+_API_TOKEN_PUBLIC_COLUMN_NAMES: tuple[str, ...] = (
+    "token_id",
+    "name",
+    "role",
+    "lifetime_kind",
+    "token_prefix",
+    "ttl_seconds",
+    "created_at",
+    "expires_at",
+    "revoked_at",
+    "last_used_at",
+    "created_by",
+    "allowed_models_json",
+    "allowed_providers_json",
+    "rpm_limit",
+    "rpd_limit",
+    "max_tokens_budget",
+    "tokens_used_total",
+    "tokens_reserved_total",
+    "requests_used_total",
+    "metadata_json",
 )
+_API_TOKEN_PUBLIC_COLUMNS = ", ".join(_API_TOKEN_PUBLIC_COLUMN_NAMES)
+
+
+def sqlite_ro_uri(sqlite_path: str) -> str:
+    """Build a SQLite URI with mode=ro for read-only connections."""
+    if sqlite_path.startswith("file:"):
+        if "mode=" in sqlite_path:
+            return sqlite_path
+        sep = "&" if "?" in sqlite_path else "?"
+        return f"{sqlite_path}{sep}mode=ro"
+    resolved = Path(sqlite_path).resolve()
+    encoded = quote(resolved.as_posix(), safe="/:")
+    if not encoded.startswith("/"):
+        encoded = f"/{encoded}"
+    return f"file:{encoded}?mode=ro"
 
 
 def _decode_json_str_list(raw: Any) -> list[str] | None:
@@ -653,6 +746,7 @@ def serialize_token_row(
     rpd_raw = _row_value(row, "rpd_limit")
     budget_raw = _row_value(row, "max_tokens_budget")
     tokens_used_raw = _row_value(row, "tokens_used_total", 0)
+    tokens_reserved_raw = _row_value(row, "tokens_reserved_total", 0)
     reqs_used_raw = _row_value(row, "requests_used_total", 0)
     metadata = _decode_json_dict(_row_value(row, "metadata_json"))
 
@@ -676,6 +770,7 @@ def serialize_token_row(
         "rpd_limit": int(rpd_raw) if rpd_raw is not None else None,
         "max_tokens_budget": int(budget_raw) if budget_raw is not None else None,
         "tokens_used_total": int(tokens_used_raw or 0),
+        "tokens_reserved_total": int(tokens_reserved_raw or 0),
         "requests_used_total": int(reqs_used_raw or 0),
         "metadata": metadata,
     }
@@ -751,15 +846,33 @@ class QuotaLedger:
         self._pid = os.getpid()
         self._ttft_ewma_ms: dict[tuple[str, str, str], float] = {}
         self._closed = False
+        self._touch_lock = threading.Lock()
+        self._last_token_touch: dict[str, tuple[float, float]] = {}
+        self._pending_token_touches: dict[str, float] = {}
+        self._last_touch_future: Future[None] | None = None
+        self._next_lease_expiry_ts: float = float("inf")
+        self._next_probe_expiry_ts: float = float("inf")
+        self._next_res_expiry_ts: float = float("inf")
+        self._next_tombstone_gc_ts: float = float("inf")
+        self._ro_conn: sqlite3.Connection | None = None
 
         if sqlite_path != ":memory:" and not sqlite_path.startswith("file:"):
             Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
 
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="quota-sqlite")
         self._conn: sqlite3.Connection = self._executor.submit(self._init_sync).result()
+        self._ro_executor: ThreadPoolExecutor | None = (
+            None
+            if self._is_memory_db()
+            else ThreadPoolExecutor(max_workers=1, thread_name_prefix="quota-sqlite-ro")
+        )
 
     def _is_memory_db(self) -> bool:
-        return self._sqlite_path == ":memory:" or self._sqlite_path.startswith("file::memory:")
+        return (
+            self._sqlite_path == ":memory:"
+            or self._sqlite_path.startswith("file::memory:")
+            or "mode=memory" in self._sqlite_path
+        )
 
     def _init_sync(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._sqlite_path, check_same_thread=True, autocommit=True)
@@ -771,6 +884,7 @@ class QuotaLedger:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA temp_store = MEMORY")
         self._migrate_and_create_schema_sync(conn)
+        self._refresh_reap_watermarks_sync(conn)
         return conn
 
     def _create_v2_tables_sync(self, conn: sqlite3.Connection) -> None:
@@ -852,6 +966,13 @@ class QuotaLedger:
         )
         conn.execute(
             """
+            CREATE INDEX IF NOT EXISTS idx_circuit_breakers_half_open
+            ON circuit_breakers (probe_expires_at)
+            WHERE state = 'HALF_OPEN'
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS account_cooldowns (
                 provider TEXT NOT NULL,
                 quota_group TEXT NOT NULL,
@@ -883,6 +1004,7 @@ class QuotaLedger:
                 rpd_limit INTEGER,
                 max_tokens_budget INTEGER,
                 tokens_used_total INTEGER NOT NULL DEFAULT 0,
+                tokens_reserved_total INTEGER NOT NULL DEFAULT 0,
                 requests_used_total INTEGER NOT NULL DEFAULT 0,
                 metadata_json TEXT
             ) STRICT
@@ -955,6 +1077,44 @@ class QuotaLedger:
             """
         )
 
+    def _create_v4_tables_and_columns_sync(self, conn: sqlite3.Connection) -> None:
+        token_cols = self._table_columns(conn, "api_tokens")
+        if "tokens_reserved_total" not in token_cols:
+            conn.execute(
+                "ALTER TABLE api_tokens ADD COLUMN tokens_reserved_total INTEGER NOT NULL DEFAULT 0"
+            )
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS client_token_reservations (
+                reservation_id TEXT PRIMARY KEY,
+                token_id TEXT NOT NULL,
+                estimated_tokens INTEGER NOT NULL,
+                expires_at REAL NOT NULL
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_client_token_res_expires
+            ON client_token_reservations (expires_at)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reaped_leases (
+                lease_id TEXT PRIMARY KEY,
+                reaped_at REAL NOT NULL
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_reaped_leases_at
+            ON reaped_leases (reaped_at)
+            """
+        )
+
     def _table_exists(self, conn: sqlite3.Connection, table_name: str) -> bool:
         row = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -971,6 +1131,7 @@ class QuotaLedger:
         if user_version >= SCHEMA_VERSION:
             self._create_v2_tables_sync(conn)
             self._create_v3_tables_and_columns_sync(conn)
+            self._create_v4_tables_and_columns_sync(conn)
             return
 
         now_ts = time.time()
@@ -1014,6 +1175,7 @@ class QuotaLedger:
 
             self._create_v2_tables_sync(conn)
             self._create_v3_tables_and_columns_sync(conn)
+            self._create_v4_tables_and_columns_sync(conn)
 
             for prov, qgroup, model, pt_date, reqs, toks in legacy_daily_rows:
                 conn.execute(
@@ -1066,7 +1228,7 @@ class QuotaLedger:
             conn.execute("COMMIT")
 
     def close(self) -> None:
-        """Close the single SQLite writer connection and shut down its executor."""
+        """Flush pending token touches and close SQLite connections and executors."""
         if self._closed:
             return
         self._closed = True
@@ -1074,9 +1236,51 @@ class QuotaLedger:
             self._executor.submit(self._close_sync).result()
         finally:
             self._executor.shutdown(wait=True)
+            if self._ro_executor is not None:
+                try:
+                    self._ro_executor.submit(self._close_ro_sync).result()
+                finally:
+                    self._ro_executor.shutdown(wait=True)
 
     def _close_sync(self) -> None:
+        self._flush_pending_token_touches_tx_sync()
         self._conn.close()
+
+    def _close_ro_sync(self) -> None:
+        if self._ro_conn is not None:
+            self._ro_conn.close()
+            self._ro_conn = None
+
+    def _get_ro_conn_sync(self) -> sqlite3.Connection:
+        if self._ro_conn is None:
+            ro_uri = sqlite_ro_uri(self._sqlite_path)
+            conn = sqlite3.connect(ro_uri, uri=True, check_same_thread=True, autocommit=True)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            self._ro_conn = conn
+        return self._ro_conn
+
+    def _read_tx_sync(self, conn: sqlite3.Connection, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        conn.execute("BEGIN DEFERRED")
+        try:
+            return fn(conn)
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+
+    async def _run_read(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        loop = asyncio.get_running_loop()
+        if self._ro_executor is None:
+            return await loop.run_in_executor(
+                self._executor,
+                lambda: self._read_tx_sync(self._conn, fn),
+            )
+        return await loop.run_in_executor(
+            self._ro_executor,
+            lambda: self._read_tx_sync(self._get_ro_conn_sync(), fn),
+        )
 
     def _tx_sync(self, fn: Callable[[], _T]) -> _T:
         self._conn.execute("BEGIN IMMEDIATE")
@@ -1101,6 +1305,55 @@ class QuotaLedger:
             return
         for event_type, kwargs in pending_events:
             self._event_bus.publish(event_type, **kwargs)
+
+    def _refresh_lease_watermark_sync(self, conn: sqlite3.Connection | None = None) -> None:
+        target = conn or self._conn
+        row = target.execute("SELECT MIN(expires_at) AS m FROM inflight_leases").fetchone()
+        self._next_lease_expiry_ts = float(row["m"]) if row is not None and row["m"] is not None else float("inf")
+
+    def _refresh_probe_watermark_sync(self, conn: sqlite3.Connection | None = None) -> None:
+        target = conn or self._conn
+        row = target.execute(
+            """
+            SELECT MIN(
+                CASE
+                    WHEN probe_lease_id IS NULL OR probe_expires_at IS NULL THEN 0.0
+                    ELSE probe_expires_at
+                END
+            ) AS m
+            FROM circuit_breakers
+            WHERE state = 'HALF_OPEN'
+            """
+        ).fetchone()
+        self._next_probe_expiry_ts = float(row["m"]) if row is not None and row["m"] is not None else float("inf")
+
+    def _refresh_res_watermark_sync(self, conn: sqlite3.Connection | None = None) -> None:
+        target = conn or self._conn
+        row = target.execute("SELECT MIN(expires_at) AS m FROM client_token_reservations").fetchone()
+        self._next_res_expiry_ts = float(row["m"]) if row is not None and row["m"] is not None else float("inf")
+
+    def _refresh_tombstone_watermark_sync(self, conn: sqlite3.Connection | None = None) -> None:
+        target = conn or self._conn
+        row = target.execute("SELECT MIN(reaped_at) AS m FROM reaped_leases").fetchone()
+        if row is not None and row["m"] is not None:
+            retention = max(86400.0, self._lease_ttl_seconds * 10.0)
+            self._next_tombstone_gc_ts = float(row["m"]) + retention
+        else:
+            self._next_tombstone_gc_ts = float("inf")
+
+    def _refresh_reap_watermarks_sync(self, conn: sqlite3.Connection | None = None) -> None:
+        self._refresh_lease_watermark_sync(conn)
+        self._refresh_probe_watermark_sync(conn)
+        self._refresh_res_watermark_sync(conn)
+        self._refresh_tombstone_watermark_sync(conn)
+
+    def _needs_reap(self, now_ts: float) -> bool:
+        return (
+            now_ts >= self._next_lease_expiry_ts
+            or now_ts >= self._next_probe_expiry_ts
+            or now_ts >= self._next_res_expiry_ts
+            or now_ts >= self._next_tombstone_gc_ts
+        )
 
     def _get_gcra_sync(self, provider: str, quota_group: str, model: str) -> tuple[float, float, float]:
         row = self._conn.execute(
@@ -1154,95 +1407,199 @@ class QuotaLedger:
         config: GatewayConfig,
         events: list[tuple[str, dict[str, Any]]],
     ) -> None:
-        expired_rows = self._conn.execute(
+        if not self._needs_reap(now_ts):
+            return
+
+        reaped_lease_count = 0
+        lease_was_due = now_ts >= self._next_lease_expiry_ts
+        probe_was_due = now_ts >= self._next_probe_expiry_ts
+        tombstone_was_due = now_ts >= self._next_tombstone_gc_ts
+        res_was_due = now_ts >= self._next_res_expiry_ts
+
+        if lease_was_due:
+            expired_rows = self._conn.execute(
+                """
+                SELECT lease_id, provider, quota_group, model, account_id, estimated_tokens
+                FROM inflight_leases
+                WHERE expires_at <= ?
+                """,
+                (now_ts,),
+            ).fetchall()
+
+            for row in expired_rows:
+                lease_id = str(row["lease_id"])
+                provider = str(row["provider"])
+                quota_group = str(row["quota_group"])
+                model = str(row["model"])
+                account_id = str(row["account_id"])
+                est_tokens = int(row["estimated_tokens"])
+
+                deleted = self._conn.execute(
+                    "DELETE FROM inflight_leases WHERE lease_id = ?",
+                    (lease_id,),
+                ).rowcount
+                if deleted == 0:
+                    continue
+
+                reaped_lease_count += 1
+                self._conn.execute(
+                    """
+                    INSERT INTO reaped_leases (lease_id, reaped_at)
+                    VALUES (?, ?)
+                    ON CONFLICT(lease_id) DO UPDATE SET reaped_at = excluded.reaped_at
+                    """,
+                    (lease_id, now_ts),
+                )
+
+                spec = config.spec_for(provider, model)
+                self._refund_gcra_sync(
+                    provider=provider,
+                    quota_group=quota_group,
+                    model=model,
+                    spec=spec,
+                    estimated_tokens=est_tokens,
+                    now_ts=now_ts,
+                )
+                events.append(
+                    (
+                        "lease_expired_reaped",
+                        {
+                            "provider": provider,
+                            "account_id": account_id,
+                            "quota_group": quota_group,
+                            "resolved_model": model,
+                            "reason": "lease_ttl_expired",
+                        },
+                    )
+                )
+            self._refresh_lease_watermark_sync(self._conn)
+
+        if probe_was_due or reaped_lease_count > 0:
+            stale_probes = self._conn.execute(
+                """
+                SELECT cb.provider, cb.quota_group, cb.model, cb.probe_lease_id
+                FROM circuit_breakers AS cb
+                WHERE cb.state = 'HALF_OPEN'
+                  AND (
+                      cb.probe_lease_id IS NULL
+                      OR (cb.probe_expires_at IS NOT NULL AND cb.probe_expires_at <= ?)
+                      OR NOT EXISTS (
+                          SELECT 1 FROM inflight_leases AS il WHERE il.lease_id = cb.probe_lease_id
+                      )
+                  )
+                """,
+                (now_ts,),
+            ).fetchall()
+
+            for probe in stale_probes:
+                prov = str(probe["provider"])
+                qgroup = str(probe["quota_group"])
+                model = str(probe["model"])
+                self._conn.execute(
+                    """
+                    UPDATE circuit_breakers
+                    SET state = 'OPEN',
+                        open_until = ?,
+                        probe_lease_id = NULL,
+                        probe_expires_at = NULL
+                    WHERE provider = ? AND quota_group = ? AND model = ? AND state = 'HALF_OPEN'
+                    """,
+                    (now_ts, prov, qgroup, model),
+                )
+                events.append(
+                    (
+                        "circuit_opened",
+                        {
+                            "provider": prov,
+                            "quota_group": qgroup,
+                            "resolved_model": model,
+                            "circuit_state": "OPEN",
+                            "reason": "stale_half_open_probe_reaped",
+                        },
+                    )
+                )
+            self._refresh_probe_watermark_sync(self._conn)
+
+        if tombstone_was_due:
+            tombstone_cutoff = now_ts - max(86400.0, self._lease_ttl_seconds * 10.0)
+            self._conn.execute(
+                "DELETE FROM reaped_leases WHERE reaped_at <= ?",
+                (tombstone_cutoff,),
+            )
+            self._refresh_tombstone_watermark_sync(self._conn)
+        elif reaped_lease_count > 0:
+            self._refresh_tombstone_watermark_sync(self._conn)
+
+        if res_was_due:
+            self._reap_client_token_reservations_sync(now_ts)
+
+    def _reap_client_token_reservations_sync(self, now_ts: float) -> None:
+        if now_ts < self._next_res_expiry_ts:
+            return
+        expired = self._conn.execute(
             """
-            SELECT lease_id, provider, quota_group, model, account_id, estimated_tokens
-            FROM inflight_leases
+            SELECT reservation_id, token_id, estimated_tokens
+            FROM client_token_reservations
             WHERE expires_at <= ?
             """,
             (now_ts,),
         ).fetchall()
-
-        for row in expired_rows:
-            lease_id = str(row["lease_id"])
-            provider = str(row["provider"])
-            quota_group = str(row["quota_group"])
-            model = str(row["model"])
-            account_id = str(row["account_id"])
-            est_tokens = int(row["estimated_tokens"])
-
+        if not expired:
+            self._refresh_res_watermark_sync(self._conn)
+            return
+        reclaimed_by_token: dict[str, int] = defaultdict(int)
+        for row in expired:
+            res_id = str(row["reservation_id"])
+            tok_id = str(row["token_id"])
+            est = max(0, int(row["estimated_tokens"] or 0))
             deleted = self._conn.execute(
-                "DELETE FROM inflight_leases WHERE lease_id = ?",
-                (lease_id,),
+                "DELETE FROM client_token_reservations WHERE reservation_id = ?",
+                (res_id,),
             ).rowcount
-            if deleted == 0:
-                continue
-
-            spec = config.spec_for(provider, model)
-            self._refund_gcra_sync(
-                provider=provider,
-                quota_group=quota_group,
-                model=model,
-                spec=spec,
-                estimated_tokens=est_tokens,
-                now_ts=now_ts,
-            )
-            events.append(
-                (
-                    "lease_expired_reaped",
-                    {
-                        "provider": provider,
-                        "account_id": account_id,
-                        "quota_group": quota_group,
-                        "resolved_model": model,
-                        "reason": "lease_ttl_expired",
-                    },
-                )
-            )
-
-        stale_probes = self._conn.execute(
-            """
-            SELECT cb.provider, cb.quota_group, cb.model, cb.probe_lease_id
-            FROM circuit_breakers AS cb
-            WHERE cb.state = 'HALF_OPEN'
-              AND (
-                  cb.probe_lease_id IS NULL
-                  OR (cb.probe_expires_at IS NOT NULL AND cb.probe_expires_at <= ?)
-                  OR NOT EXISTS (
-                      SELECT 1 FROM inflight_leases AS il WHERE il.lease_id = cb.probe_lease_id
-                  )
-              )
-            """,
-            (now_ts,),
-        ).fetchall()
-
-        for probe in stale_probes:
-            prov = str(probe["provider"])
-            qgroup = str(probe["quota_group"])
-            model = str(probe["model"])
+            if deleted > 0 and est > 0:
+                reclaimed_by_token[tok_id] += est
+        for tok_id, reclaimed in reclaimed_by_token.items():
             self._conn.execute(
                 """
-                UPDATE circuit_breakers
-                SET state = 'OPEN',
-                    open_until = ?,
-                    probe_lease_id = NULL,
-                    probe_expires_at = NULL
-                WHERE provider = ? AND quota_group = ? AND model = ? AND state = 'HALF_OPEN'
+                UPDATE api_tokens
+                SET tokens_reserved_total = MAX(0, tokens_reserved_total - ?)
+                WHERE token_id = ?
                 """,
-                (now_ts, prov, qgroup, model),
+                (reclaimed, tok_id),
             )
-            events.append(
-                (
-                    "circuit_opened",
-                    {
-                        "provider": prov,
-                        "quota_group": qgroup,
-                        "resolved_model": model,
-                        "circuit_state": "OPEN",
-                        "reason": "stale_half_open_probe_reaped",
-                    },
-                )
+        self._refresh_res_watermark_sync(self._conn)
+
+    def _release_client_token_reservation_sync(
+        self,
+        *,
+        token_id: str,
+        reservation_id: str | None,
+    ) -> None:
+        if not reservation_id:
+            return
+        res_row = self._conn.execute(
+            "SELECT token_id, estimated_tokens FROM client_token_reservations WHERE reservation_id = ?",
+            (reservation_id,),
+        ).fetchone()
+        if res_row is None or str(res_row["token_id"]) != token_id:
+            return
+        deleted = self._conn.execute(
+            "DELETE FROM client_token_reservations WHERE reservation_id = ?",
+            (reservation_id,),
+        ).rowcount
+        if deleted <= 0:
+            return
+        est = max(0, int(res_row["estimated_tokens"] or 0))
+        if est > 0:
+            self._conn.execute(
+                """
+                UPDATE api_tokens
+                SET tokens_reserved_total = MAX(0, tokens_reserved_total - ?)
+                WHERE token_id = ?
+                """,
+                (est, token_id),
             )
+        self._refresh_res_watermark_sync(self._conn)
 
     def _get_daily_usage_sync(
         self,
@@ -1341,15 +1698,196 @@ class QuotaLedger:
         if new_rpm_tat > now_ts + GCRA_BURST_TOLERANCE_SECONDS + GCRA_EPSILON_SECONDS:
             return False, rpm_tat, tpm_tat, 1.0
 
-        tpm_inc = max(0, estimated_tokens) * (GCRA_PERIOD_SECONDS / max(1, spec.tpm))
+        safe_tokens = max(0, estimated_tokens)
+        tpm_inc = safe_tokens * (GCRA_PERIOD_SECONDS / max(1, spec.tpm))
         cold_tpm_bucket = tpm_tat <= now_ts + GCRA_EPSILON_SECONDS
+        cold_tpm_cap = max(spec.tpm, min(spec.context_window, spec.tpm * 4))
         new_tpm_tat = max(tpm_tat, now_ts) + tpm_inc
-        if not cold_tpm_bucket and new_tpm_tat > now_ts + GCRA_BURST_TOLERANCE_SECONDS + GCRA_EPSILON_SECONDS:
+        if cold_tpm_bucket:
+            if safe_tokens > cold_tpm_cap:
+                return False, rpm_tat, tpm_tat, 1.0
+        elif new_tpm_tat > now_ts + GCRA_BURST_TOLERANCE_SECONDS + GCRA_EPSILON_SECONDS:
             return False, rpm_tat, tpm_tat, 1.0
 
         rpm_debt = max(0.0, rpm_tat - now_ts)
         rpm_ratio = min(1.0, rpm_debt / GCRA_BURST_TOLERANCE_SECONDS)
         return True, new_rpm_tat, new_tpm_tat, rpm_ratio
+
+    def _compute_cold_ttft_baseline_ms(self) -> float:
+        """Compute baseline cold-slot TTFT penalty using median observed warm TTFT (>=200ms)."""
+        warm_values = [v for v in self._ttft_ewma_ms.values() if v > 0]
+        if not warm_values:
+            return 0.0
+        median_warm = sorted(warm_values)[len(warm_values) // 2]
+        return max(200.0, median_warm)
+
+    def _score_bucket_from_state(
+        self,
+        *,
+        provider: str,
+        quota_group: str,
+        model: str,
+        spec: ModelQuotaSpec,
+        estimated_tokens: int,
+        now_ts: float,
+        acct_cooldown: tuple[float, str] | None,
+        cb: dict[str, Any],
+        daily_reqs: int,
+        in_flight: int,
+        gcra: tuple[float, float, float],
+        cold_baseline_ms: float | None = None,
+    ) -> tuple[bool, bool, int, float, float, float, float, float, float]:
+        if spec.rpm <= 0 or spec.tpm <= 0 or spec.rpd <= 0:
+            return False, False, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+        if acct_cooldown is not None and acct_cooldown[0] > now_ts:
+            return False, False, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+        cb_state = cb["state"]
+        is_probe = False
+        if cb_state == "HALF_OPEN":
+            return False, False, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+        if cb_state == "OPEN":
+            if cb["open_until"] > now_ts:
+                return False, False, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            is_probe = True
+
+        if (daily_reqs + in_flight) >= spec.rpd:
+            return False, False, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+        rpm_tat, tpm_tat, last_used = gcra
+        gcra_ok, new_rpm_tat, new_tpm_tat, rpm_ratio = self._check_gcra_allowance(
+            rpm_tat=rpm_tat,
+            tpm_tat=tpm_tat,
+            spec=spec,
+            estimated_tokens=estimated_tokens,
+            now_ts=now_ts,
+        )
+        if not gcra_ok:
+            return False, False, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+        rpd_ratio = (daily_reqs + in_flight) / max(1, spec.rpd)
+        ewma_ms = self._ttft_ewma_ms.get((provider, quota_group, model))
+        if ewma_ms is not None and ewma_ms > 0:
+            ttft_penalty = min(1.0, ewma_ms / 10000.0)
+        else:
+            effective_cold = (
+                cold_baseline_ms
+                if cold_baseline_ms is not None
+                else self._compute_cold_ttft_baseline_ms()
+            )
+            ttft_penalty = min(1.0, effective_cold / 10000.0) if effective_cold > 0 else 0.0
+        return (
+            True,
+            is_probe,
+            in_flight,
+            round(rpm_ratio, 4),
+            round(rpd_ratio, 4),
+            round(ttft_penalty, 4),
+            last_used,
+            new_rpm_tat,
+            new_tpm_tat,
+        )
+
+    def _batch_get_account_cooldowns_sync(
+        self,
+        provider: str,
+        quota_groups: list[str],
+        now_ts: float,
+    ) -> dict[str, tuple[float, str]]:
+        result: dict[str, tuple[float, str]] = {}
+        for idx in range(0, len(quota_groups), _SQLITE_IN_BATCH_SIZE):
+            chunk = quota_groups[idx : idx + _SQLITE_IN_BATCH_SIZE]
+            placeholders = ", ".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"""
+                SELECT quota_group, open_until, reason
+                FROM account_cooldowns
+                WHERE provider = ? AND quota_group IN ({placeholders})
+                """,
+                (provider, *chunk),
+            ).fetchall()
+            for row in rows:
+                until = float(row["open_until"])
+                if until > now_ts:
+                    result[str(row["quota_group"])] = (until, str(row["reason"]))
+        return result
+
+    def _batch_prefetch_target_state_sync(
+        self,
+        *,
+        provider: str,
+        model: str,
+        quota_groups: list[str],
+        pt_date: str,
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[str, int],
+        dict[str, int],
+        dict[str, tuple[float, float, float]],
+    ]:
+        cb_map: dict[str, dict[str, Any]] = {}
+        daily_map: dict[str, int] = {}
+        inflight_map: dict[str, int] = {}
+        gcra_map: dict[str, tuple[float, float, float]] = {}
+
+        for idx in range(0, len(quota_groups), _SQLITE_IN_BATCH_SIZE):
+            chunk = quota_groups[idx : idx + _SQLITE_IN_BATCH_SIZE]
+            placeholders = ", ".join("?" for _ in chunk)
+
+            for row in self._conn.execute(
+                f"""
+                SELECT quota_group, state, consecutive_failures, open_until, reason, probe_lease_id, probe_expires_at
+                FROM circuit_breakers
+                WHERE provider = ? AND model = ? AND quota_group IN ({placeholders})
+                """,
+                (provider, model, *chunk),
+            ).fetchall():
+                cb_map[str(row["quota_group"])] = {
+                    "state": str(row["state"]),
+                    "consecutive_failures": int(row["consecutive_failures"]),
+                    "open_until": float(row["open_until"]),
+                    "reason": str(row["reason"]),
+                    "probe_lease_id": row["probe_lease_id"],
+                    "probe_expires_at": float(row["probe_expires_at"]) if row["probe_expires_at"] is not None else None,
+                }
+
+            for row in self._conn.execute(
+                f"""
+                SELECT quota_group, requests
+                FROM daily_usage
+                WHERE provider = ? AND model = ? AND pt_date = ? AND quota_group IN ({placeholders})
+                """,
+                (provider, model, pt_date, *chunk),
+            ).fetchall():
+                daily_map[str(row["quota_group"])] = int(row["requests"])
+
+            for row in self._conn.execute(
+                f"""
+                SELECT quota_group, COUNT(*) AS cnt
+                FROM inflight_leases
+                WHERE provider = ? AND model = ? AND quota_group IN ({placeholders})
+                GROUP BY quota_group
+                """,
+                (provider, model, *chunk),
+            ).fetchall():
+                inflight_map[str(row["quota_group"])] = int(row["cnt"])
+
+            for row in self._conn.execute(
+                f"""
+                SELECT quota_group, rpm_tat, tpm_tat, last_used_at
+                FROM gcra_state
+                WHERE provider = ? AND model = ? AND quota_group IN ({placeholders})
+                """,
+                (provider, model, *chunk),
+            ).fetchall():
+                gcra_map[str(row["quota_group"])] = (
+                    float(row["rpm_tat"]),
+                    float(row["tpm_tat"]),
+                    float(row["last_used_at"]),
+                )
+
+        return cb_map, daily_map, inflight_map, gcra_map
 
     def _score_candidate_sync(
         self,
@@ -1364,45 +1902,36 @@ class QuotaLedger:
         if not account.enabled or spec.rpm <= 0 or spec.tpm <= 0 or spec.rpd <= 0:
             return False, False, (), 0.0, 0.0
 
-        if self._get_account_cooldown_sync(account.provider, account.quota_group, now_ts) is not None:
-            return False, False, (), 0.0, 0.0
-
+        acct_cd = self._get_account_cooldown_sync(account.provider, account.quota_group, now_ts)
         cb = self._get_circuit_breaker_sync(account.provider, account.quota_group, model)
-        cb_state = cb["state"]
-        is_probe = False
-        if cb_state == "HALF_OPEN":
-            return False, False, (), 0.0, 0.0
-        if cb_state == "OPEN":
-            if cb["open_until"] > now_ts:
-                return False, False, (), 0.0, 0.0
-            is_probe = True
-
         daily_reqs, _ = self._get_daily_usage_sync(account.provider, account.quota_group, model, pt_date)
         in_flight = self._get_inflight_count_sync(account.provider, account.quota_group, model)
-        if (daily_reqs + in_flight) >= spec.rpd:
-            return False, False, (), 0.0, 0.0
+        gcra = self._get_gcra_sync(account.provider, account.quota_group, model)
 
-        rpm_tat, tpm_tat, last_used = self._get_gcra_sync(account.provider, account.quota_group, model)
-        gcra_ok, new_rpm_tat, new_tpm_tat, rpm_ratio = self._check_gcra_allowance(
-            rpm_tat=rpm_tat,
-            tpm_tat=tpm_tat,
-            spec=spec,
-            estimated_tokens=estimated_tokens,
-            now_ts=now_ts,
+        ok, is_probe, inflight_val, rpm_r, rpd_r, ttft_p, last_used, new_rpm_tat, new_tpm_tat = (
+            self._score_bucket_from_state(
+                provider=account.provider,
+                quota_group=account.quota_group,
+                model=model,
+                spec=spec,
+                estimated_tokens=estimated_tokens,
+                now_ts=now_ts,
+                acct_cooldown=acct_cd,
+                cb=cb,
+                daily_reqs=daily_reqs,
+                in_flight=in_flight,
+                gcra=gcra,
+            )
         )
-        if not gcra_ok:
+        if not ok:
             return False, False, (), 0.0, 0.0
-
-        rpd_ratio = (daily_reqs + in_flight) / max(1, spec.rpd)
-        ewma_ms = self._ttft_ewma_ms.get((account.provider, account.quota_group, model), 0.0)
-        ttft_penalty = min(1.0, ewma_ms / 10000.0) if ewma_ms > 0 else 0.0
         score = (
             1.0 if is_probe else 0.0,
-            float(in_flight),
-            round(rpm_ratio, 4),
-            round(rpd_ratio, 4),
+            float(inflight_val),
+            rpm_r,
+            rpd_r,
             float(account.priority),
-            round(ttft_penalty, 4),
+            ttft_p,
             last_used,
         )
         return True, is_probe, score, new_rpm_tat, new_tpm_tat
@@ -1426,120 +1955,184 @@ class QuotaLedger:
             events: list[tuple[str, dict[str, Any]]] = []
             self._reap_expired_sync(now_ts, config, events)
 
+            accounts_by_provider: dict[str, list[AccountSlot]] = defaultdict(list)
+            for acc in config.accounts:
+                if acc.enabled:
+                    accounts_by_provider[acc.provider].append(acc)
+
+            acct_cooldowns_by_provider: dict[str, dict[str, tuple[float, str]]] = {}
+            default_cb: dict[str, Any] = {
+                "state": "CLOSED",
+                "consecutive_failures": 0,
+                "open_until": 0.0,
+                "reason": "",
+                "probe_lease_id": None,
+                "probe_expires_at": None,
+            }
+
+            cold_baseline_ms = self._compute_cold_ttft_baseline_ms()
+            all_candidates: list[tuple[tuple[float, ...], AccountSlot, bool, float, float, str, str, Any]] = []
+
             for provider, model in targets:
                 spec = config.spec_for(provider, model)
-                ranked: list[tuple[tuple[float, ...], AccountSlot, bool, float, float]] = []
-                for account in config.accounts:
-                    if account.provider != provider:
-                        continue
-                    if (account.id, model) in excluded:
-                        continue
-                    ok, is_probe, score, new_rpm_tat, new_tpm_tat = self._score_candidate_sync(
-                        account=account,
+                if spec.rpm <= 0 or spec.tpm <= 0 or spec.rpd <= 0:
+                    continue
+
+                provider_accounts = accounts_by_provider.get(provider)
+                if not provider_accounts:
+                    continue
+
+                eligible_accounts = [
+                    acc for acc in provider_accounts if (acc.id, model) not in excluded
+                ]
+                if not eligible_accounts:
+                    continue
+
+                if provider not in acct_cooldowns_by_provider:
+                    all_provider_groups = list(dict.fromkeys(acc.quota_group for acc in provider_accounts))
+                    acct_cooldowns_by_provider[provider] = self._batch_get_account_cooldowns_sync(
+                        provider, all_provider_groups, now_ts
+                    )
+                acct_cd_map = acct_cooldowns_by_provider[provider]
+
+                quota_groups = list(dict.fromkeys(acc.quota_group for acc in eligible_accounts))
+                cb_map, daily_map, inflight_map, gcra_map = self._batch_prefetch_target_state_sync(
+                    provider=provider,
+                    model=model,
+                    quota_groups=quota_groups,
+                    pt_date=pt_date,
+                )
+
+                bucket_scores: dict[str, tuple[bool, bool, int, float, float, float, float, float, float]] = {}
+                for qgroup in quota_groups:
+                    bucket_scores[qgroup] = self._score_bucket_from_state(
+                        provider=provider,
+                        quota_group=qgroup,
                         model=model,
                         spec=spec,
                         estimated_tokens=estimated_tokens,
                         now_ts=now_ts,
-                        pt_date=pt_date,
+                        acct_cooldown=acct_cd_map.get(qgroup),
+                        cb=cb_map.get(qgroup, default_cb),
+                        daily_reqs=daily_map.get(qgroup, 0),
+                        in_flight=inflight_map.get(qgroup, 0),
+                        gcra=gcra_map.get(qgroup, (0.0, 0.0, 0.0)),
+                        cold_baseline_ms=cold_baseline_ms,
+                    )
+
+                for account in eligible_accounts:
+                    ok, is_probe, inflight_val, rpm_r, rpd_r, ttft_p, last_used, new_rpm_tat, new_tpm_tat = (
+                        bucket_scores[account.quota_group]
                     )
                     if ok:
-                        ranked.append((score, account, is_probe, new_rpm_tat, new_tpm_tat))
-
-                if not ranked:
-                    continue
-
-                ranked.sort(key=lambda item: item[0])
-                for _, best_account, is_probe, new_rpm_tat, new_tpm_tat in ranked:
-                    lease_id = uuid.uuid4().hex
-                    expires_at = now_ts + effective_ttl
-                    if is_probe:
-                        claimed = self._conn.execute(
-                            """
-                            UPDATE circuit_breakers
-                            SET state = 'HALF_OPEN',
-                                probe_lease_id = ?,
-                                probe_expires_at = ?
-                            WHERE provider = ? AND quota_group = ? AND model = ?
-                              AND state = 'OPEN' AND open_until <= ?
-                            """,
-                            (lease_id, expires_at, provider, best_account.quota_group, model, now_ts),
-                        ).rowcount
-                        if claimed != 1:
-                            continue
-                        events.append(
-                            (
-                                "circuit_half_open",
-                                {
-                                    "provider": provider,
-                                    "account_id": best_account.id,
-                                    "quota_group": best_account.quota_group,
-                                    "resolved_model": model,
-                                    "circuit_state": "HALF_OPEN",
-                                    "reason": "probe_claimed",
-                                },
-                            )
+                        score = (
+                            1.0 if is_probe else 0.0,
+                            float(inflight_val),
+                            rpm_r,
+                            rpd_r,
+                            float(account.priority),
+                            ttft_p,
+                            last_used,
                         )
+                        all_candidates.append((score, account, is_probe, new_rpm_tat, new_tpm_tat, provider, model, spec))
 
-                    self._conn.execute(
+            if not all_candidates:
+                return None, events
+
+            all_candidates.sort(key=lambda item: item[0])
+            for _, best_account, is_probe, new_rpm_tat, new_tpm_tat, provider, model, spec in all_candidates:
+                lease_id = uuid.uuid4().hex
+                expires_at = now_ts + effective_ttl
+                if is_probe:
+                    claimed = self._conn.execute(
                         """
-                        INSERT INTO gcra_state (provider, quota_group, model, rpm_tat, tpm_tat, last_used_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(provider, quota_group, model)
-                        DO UPDATE SET
-                            rpm_tat = excluded.rpm_tat,
-                            tpm_tat = excluded.tpm_tat,
-                            last_used_at = excluded.last_used_at,
-                            updated_at = excluded.updated_at
+                        UPDATE circuit_breakers
+                        SET state = 'HALF_OPEN',
+                            probe_lease_id = ?,
+                            probe_expires_at = ?
+                        WHERE provider = ? AND quota_group = ? AND model = ?
+                          AND state = 'OPEN' AND open_until <= ?
                         """,
-                        (provider, best_account.quota_group, model, new_rpm_tat, new_tpm_tat, now_ts, now_ts),
-                    )
-                    self._conn.execute(
-                        """
-                        INSERT INTO inflight_leases (
-                            lease_id, provider, quota_group, model, account_id,
-                            worker_id, pid, estimated_tokens, acquired_at, heartbeat_at, expires_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            lease_id,
-                            provider,
-                            best_account.quota_group,
-                            model,
-                            best_account.id,
-                            self._worker_id,
-                            self._pid,
-                            max(0, int(estimated_tokens)),
-                            now_ts,
-                            now_ts,
-                            expires_at,
-                        ),
-                    )
+                        (lease_id, expires_at, provider, best_account.quota_group, model, now_ts),
+                    ).rowcount
+                    if claimed != 1:
+                        continue
+                    self._next_probe_expiry_ts = min(self._next_probe_expiry_ts, expires_at)
                     events.append(
                         (
-                            "lease_acquired",
+                            "circuit_half_open",
                             {
                                 "provider": provider,
                                 "account_id": best_account.id,
                                 "quota_group": best_account.quota_group,
                                 "resolved_model": model,
-                                "circuit_state": "HALF_OPEN" if is_probe else "CLOSED",
+                                "circuit_state": "HALF_OPEN",
+                                "reason": "probe_claimed",
                             },
                         )
                     )
-                    return (
-                        CandidateLease(
-                            account=best_account,
-                            model=model,
-                            spec=spec,
-                            estimated_tokens=estimated_tokens,
-                            lease_id=lease_id,
-                            acquired_at=now_ts,
-                            expires_at=expires_at,
-                            is_probe=is_probe,
-                        ),
-                        events,
+
+                self._conn.execute(
+                    """
+                    INSERT INTO gcra_state (provider, quota_group, model, rpm_tat, tpm_tat, last_used_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(provider, quota_group, model)
+                    DO UPDATE SET
+                        rpm_tat = excluded.rpm_tat,
+                        tpm_tat = excluded.tpm_tat,
+                        last_used_at = excluded.last_used_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (provider, best_account.quota_group, model, new_rpm_tat, new_tpm_tat, now_ts, now_ts),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO inflight_leases (
+                        lease_id, provider, quota_group, model, account_id,
+                        worker_id, pid, estimated_tokens, acquired_at, heartbeat_at, expires_at
                     )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        lease_id,
+                        provider,
+                        best_account.quota_group,
+                        model,
+                        best_account.id,
+                        self._worker_id,
+                        self._pid,
+                        max(0, int(estimated_tokens)),
+                        now_ts,
+                        now_ts,
+                        expires_at,
+                    ),
+                )
+                self._next_lease_expiry_ts = min(self._next_lease_expiry_ts, expires_at)
+                events.append(
+                    (
+                        "lease_acquired",
+                        {
+                            "provider": provider,
+                            "account_id": best_account.id,
+                            "quota_group": best_account.quota_group,
+                            "resolved_model": model,
+                            "circuit_state": "HALF_OPEN" if is_probe else "CLOSED",
+                        },
+                    )
+                )
+                return (
+                    CandidateLease(
+                        account=best_account,
+                        model=model,
+                        spec=spec,
+                        estimated_tokens=estimated_tokens,
+                        lease_id=lease_id,
+                        acquired_at=now_ts,
+                        expires_at=expires_at,
+                        is_probe=is_probe,
+                    ),
+                    events,
+                )
 
             return None, events
 
@@ -1550,8 +2143,9 @@ class QuotaLedger:
         lease: CandidateLease,
         *,
         lease_ttl_seconds: float | None = None,
+        reservation_id: str | None = None,
     ) -> bool:
-        """Extend an active lease's TTL and update probe expiration if applicable."""
+        """Extend an active lease's TTL, probe expiration, and optional client token reservation."""
         effective_ttl = max(0.01, float(lease_ttl_seconds)) if lease_ttl_seconds is not None else self._lease_ttl_seconds
 
         def _op() -> tuple[bool, list[tuple[str, dict[str, Any]]]]:
@@ -1567,7 +2161,8 @@ class QuotaLedger:
             ).rowcount
             if updated > 0:
                 lease.expires_at = expires_at
-                self._conn.execute(
+                self._refresh_lease_watermark_sync(self._conn)
+                probe_updated = self._conn.execute(
                     """
                     UPDATE circuit_breakers
                     SET probe_expires_at = ?
@@ -1581,7 +2176,20 @@ class QuotaLedger:
                         lease.model,
                         lease.lease_id,
                     ),
-                )
+                ).rowcount
+                if probe_updated > 0:
+                    self._refresh_probe_watermark_sync(self._conn)
+                if reservation_id:
+                    res_updated = self._conn.execute(
+                        """
+                        UPDATE client_token_reservations
+                        SET expires_at = ?
+                        WHERE reservation_id = ?
+                        """,
+                        (expires_at, reservation_id),
+                    ).rowcount
+                    if res_updated > 0:
+                        self._refresh_res_watermark_sync(self._conn)
             return updated > 0, []
 
         return await self._run_db(_op)
@@ -1605,34 +2213,76 @@ class QuotaLedger:
                 "DELETE FROM inflight_leases WHERE lease_id = ?",
                 (lease.lease_id,),
             ).rowcount
+            was_reaped = False
             if deleted == 0:
-                return None, events
+                reaped_deleted = self._conn.execute(
+                    "DELETE FROM reaped_leases WHERE lease_id = ?",
+                    (lease.lease_id,),
+                ).rowcount
+                if reaped_deleted == 0:
+                    return None, events
+                was_reaped = True
+                self._refresh_tombstone_watermark_sync(self._conn)
+            elif lease.expires_at <= self._next_lease_expiry_ts + 1e-6:
+                self._refresh_lease_watermark_sync(self._conn)
 
             provider = lease.account.provider
             qgroup = lease.account.quota_group
             model = lease.model
 
-            delta_tokens = tokens - lease.estimated_tokens
-            if delta_tokens != 0:
-                row = self._conn.execute(
-                    """
-                    SELECT tpm_tat
-                    FROM gcra_state
-                    WHERE provider = ? AND quota_group = ? AND model = ?
-                    """,
-                    (provider, qgroup, model),
-                ).fetchone()
-                if row is not None:
-                    delta_tat = delta_tokens * (GCRA_PERIOD_SECONDS / max(1, lease.spec.tpm))
-                    new_tpm_tat = max(now_ts, float(row["tpm_tat"]) + delta_tat)
-                    self._conn.execute(
+            if was_reaped:
+                if tokens > 0:
+                    charge_tat = tokens * (GCRA_PERIOD_SECONDS / max(1, lease.spec.tpm))
+                    row = self._conn.execute(
                         """
-                        UPDATE gcra_state
-                        SET tpm_tat = ?, updated_at = ?
+                        SELECT tpm_tat
+                        FROM gcra_state
                         WHERE provider = ? AND quota_group = ? AND model = ?
                         """,
-                        (new_tpm_tat, now_ts, provider, qgroup, model),
-                    )
+                        (provider, qgroup, model),
+                    ).fetchone()
+                    if row is not None:
+                        new_tpm_tat = max(now_ts, float(row["tpm_tat"])) + charge_tat
+                        self._conn.execute(
+                            """
+                            UPDATE gcra_state
+                            SET tpm_tat = ?, updated_at = ?
+                            WHERE provider = ? AND quota_group = ? AND model = ?
+                            """,
+                            (new_tpm_tat, now_ts, provider, qgroup, model),
+                        )
+                    else:
+                        self._conn.execute(
+                            """
+                            INSERT INTO gcra_state (
+                                provider, quota_group, model, rpm_tat, tpm_tat, last_used_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (provider, qgroup, model, now_ts, now_ts + charge_tat, now_ts, now_ts),
+                        )
+            else:
+                delta_tokens = tokens - lease.estimated_tokens
+                if delta_tokens != 0:
+                    row = self._conn.execute(
+                        """
+                        SELECT tpm_tat
+                        FROM gcra_state
+                        WHERE provider = ? AND quota_group = ? AND model = ?
+                        """,
+                        (provider, qgroup, model),
+                    ).fetchone()
+                    if row is not None:
+                        delta_tat = delta_tokens * (GCRA_PERIOD_SECONDS / max(1, lease.spec.tpm))
+                        new_tpm_tat = max(now_ts, float(row["tpm_tat"]) + delta_tat)
+                        self._conn.execute(
+                            """
+                            UPDATE gcra_state
+                            SET tpm_tat = ?, updated_at = ?
+                            WHERE provider = ? AND quota_group = ? AND model = ?
+                            """,
+                            (new_tpm_tat, now_ts, provider, qgroup, model),
+                        )
 
             self._conn.execute(
                 """
@@ -1671,6 +2321,8 @@ class QuotaLedger:
                     """,
                     (half_open_succ, provider, qgroup, model),
                 )
+                if prev_state == "HALF_OPEN":
+                    self._refresh_probe_watermark_sync(self._conn)
                 if prev_state != "CLOSED":
                     events.append(
                         (
@@ -1689,7 +2341,11 @@ class QuotaLedger:
             if ttft_ms is not None and math.isfinite(ttft_ms) and ttft_ms >= 0:
                 key = (provider, qgroup, model)
                 prev = self._ttft_ewma_ms.get(key)
-                self._ttft_ewma_ms[key] = float(ttft_ms) if prev is None else (0.3 * float(ttft_ms) + 0.7 * prev)
+                if prev is None:
+                    self._ttft_ewma_ms[key] = float(ttft_ms)
+                else:
+                    alpha = 0.5 if float(ttft_ms) >= prev else 0.2
+                    self._ttft_ewma_ms[key] = alpha * float(ttft_ms) + (1.0 - alpha) * prev
 
             events.append(
                 (
@@ -1751,12 +2407,12 @@ class QuotaLedger:
             return duration, "rate_limit_429", account_wide
 
         if status_code >= 500 or status_code == 0:
-            if status_code == 503 and has_valid_ra and parsed_ra is not None:
+            if status_code in (503, 529) and has_valid_ra and parsed_ra is not None:
                 if provider == "gemini":
                     duration = min(max(parsed_ra, MIN_RETRY_AFTER_SECONDS), _seconds_until_pacific_midnight(now_ts))
                 else:
                     duration = min(max(parsed_ra, MIN_RETRY_AFTER_SECONDS), MAX_NON_GEMINI_RETRY_AFTER_SECONDS)
-                return duration, "upstream_503_retry_after", account_wide
+                return duration, f"upstream_{status_code}_retry_after", account_wide
             duration = _full_jitter_backoff_seconds(
                 consecutive_failures=consecutive_failures,
                 base_seconds=5.0,
@@ -1792,21 +2448,32 @@ class QuotaLedger:
                 "DELETE FROM inflight_leases WHERE lease_id = ?",
                 (lease.lease_id,),
             ).rowcount
+            was_reaped = False
             if deleted == 0:
-                return 0.0, events
+                reaped_deleted = self._conn.execute(
+                    "DELETE FROM reaped_leases WHERE lease_id = ?",
+                    (lease.lease_id,),
+                ).rowcount
+                if reaped_deleted == 0:
+                    return 0.0, events
+                was_reaped = True
+                self._refresh_tombstone_watermark_sync(self._conn)
+            elif lease.expires_at <= self._next_lease_expiry_ts + 1e-6:
+                self._refresh_lease_watermark_sync(self._conn)
 
             provider = lease.account.provider
             qgroup = lease.account.quota_group
             model = lease.model
 
-            self._refund_gcra_sync(
-                provider=provider,
-                quota_group=qgroup,
-                model=model,
-                spec=lease.spec,
-                estimated_tokens=lease.estimated_tokens,
-                now_ts=now_ts,
-            )
+            if not was_reaped:
+                self._refund_gcra_sync(
+                    provider=provider,
+                    quota_group=qgroup,
+                    model=model,
+                    spec=lease.spec,
+                    estimated_tokens=lease.estimated_tokens,
+                    now_ts=now_ts,
+                )
 
             existing_cb = self._conn.execute(
                 """
@@ -1840,6 +2507,7 @@ class QuotaLedger:
                         """,
                         (now_ts, provider, qgroup, model, lease.lease_id),
                     )
+                    self._refresh_probe_watermark_sync(self._conn)
                 return 0.0, events
 
             until = now_ts + duration
@@ -1881,6 +2549,8 @@ class QuotaLedger:
                     reason,
                 ),
             )
+            if existing_cb is not None and str(existing_cb["state"]) == "HALF_OPEN":
+                self._refresh_probe_watermark_sync(self._conn)
             events.append(
                 (
                     "circuit_opened",
@@ -1938,7 +2608,15 @@ class QuotaLedger:
                 (lease.lease_id,),
             ).rowcount
             if deleted == 0:
+                reaped_del = self._conn.execute(
+                    "DELETE FROM reaped_leases WHERE lease_id = ?",
+                    (lease.lease_id,),
+                ).rowcount
+                if reaped_del > 0:
+                    self._refresh_tombstone_watermark_sync(self._conn)
                 return None, events
+            if lease.expires_at <= self._next_lease_expiry_ts + 1e-6:
+                self._refresh_lease_watermark_sync(self._conn)
 
             provider = lease.account.provider
             qgroup = lease.account.quota_group
@@ -1951,7 +2629,7 @@ class QuotaLedger:
                 estimated_tokens=lease.estimated_tokens,
                 now_ts=now_ts,
             )
-            self._conn.execute(
+            cb_released = self._conn.execute(
                 """
                 UPDATE circuit_breakers
                 SET state = 'OPEN',
@@ -1962,7 +2640,9 @@ class QuotaLedger:
                   AND state = 'HALF_OPEN' AND probe_lease_id = ?
                 """,
                 (now_ts, provider, qgroup, model, lease.lease_id),
-            )
+            ).rowcount
+            if cb_released > 0:
+                self._refresh_probe_watermark_sync(self._conn)
             events.append(
                 (
                     "lease_released",
@@ -2023,14 +2703,120 @@ class QuotaLedger:
 
     async def snapshot(self, config: GatewayConfig, catalog: Any | None = None) -> dict[str, Any]:
         """Return redacted per-account and deduplicated pooled capacity metrics."""
+        available_providers = {acc.provider for acc in config.accounts}
+        base_pairs: set[tuple[str, str]] = set()
+        catalog_providers: dict[str, list[str]] = {}
 
-        def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+        if catalog is not None and hasattr(catalog, "list_openai_payload"):
+            payload = catalog.list_openai_payload(config.accounts, [])
+            for item in payload.get("data", []):
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or "").strip()
+                if not mid:
+                    continue
+                provs = [str(p) for p in item.get("providers", []) if p in available_providers]
+                if provs:
+                    catalog_providers[mid] = provs
+                    for prov in provs:
+                        base_pairs.add((prov, mid))
+
+        for model_id in config.model_limits:
+            inferred = _infer_provider_from_config(model_id, config, catalog_providers)
+            if inferred and inferred in available_providers:
+                base_pairs.add((inferred, model_id))
+
+        if self._needs_reap(time.time()):
+            def _reap_op() -> tuple[None, list[tuple[str, dict[str, Any]]]]:
+                reap_events: list[tuple[str, dict[str, Any]]] = []
+                self._reap_expired_sync(time.time(), config, reap_events)
+                return None, reap_events
+
+            await self._run_db(_reap_op)
+
+        default_cb: dict[str, Any] = {
+            "state": "CLOSED",
+            "consecutive_failures": 0,
+            "open_until": 0.0,
+            "reason": "",
+        }
+
+        def _read_op(conn: sqlite3.Connection) -> dict[str, Any]:
             now_ts = time.time()
             pt_date = _pacific_date_str(now_ts)
-            events: list[tuple[str, dict[str, Any]]] = []
-            self._reap_expired_sync(now_ts, config, events)
+            tracked_pairs = set(base_pairs)
+            daily_map: dict[tuple[str, str, str], tuple[int, int]] = {}
+            gcra_map: dict[tuple[str, str, str], tuple[float, float]] = {}
+            cb_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+            inflight_map: dict[tuple[str, str, str], int] = {}
+            acct_cd_map: dict[tuple[str, str], tuple[float, str]] = {}
 
-            tracked_models = self._active_tracked_models_sync(config, pt_date, catalog)
+            for row in conn.execute(
+                "SELECT provider, quota_group, model, requests, tokens FROM daily_usage WHERE pt_date = ?",
+                (pt_date,),
+            ).fetchall():
+                prov = str(row["provider"])
+                model = str(row["model"])
+                daily_map[(prov, str(row["quota_group"]), model)] = (
+                    int(row["requests"]),
+                    int(row["tokens"]),
+                )
+                if prov in available_providers:
+                    tracked_pairs.add((prov, model))
+
+            for row in conn.execute(
+                "SELECT provider, quota_group, model, rpm_tat, tpm_tat FROM gcra_state"
+            ).fetchall():
+                prov = str(row["provider"])
+                model = str(row["model"])
+                gcra_map[(prov, str(row["quota_group"]), model)] = (
+                    float(row["rpm_tat"]),
+                    float(row["tpm_tat"]),
+                )
+                if prov in available_providers:
+                    tracked_pairs.add((prov, model))
+
+            for row in conn.execute(
+                """
+                SELECT provider, quota_group, model, state, consecutive_failures, open_until, reason
+                FROM circuit_breakers
+                """
+            ).fetchall():
+                prov = str(row["provider"])
+                model = str(row["model"])
+                cb_map[(prov, str(row["quota_group"]), model)] = {
+                    "state": str(row["state"]),
+                    "consecutive_failures": int(row["consecutive_failures"]),
+                    "open_until": float(row["open_until"]),
+                    "reason": str(row["reason"]),
+                }
+                if prov in available_providers:
+                    tracked_pairs.add((prov, model))
+
+            for row in conn.execute(
+                """
+                SELECT provider, quota_group, model, COUNT(*) AS cnt
+                FROM inflight_leases
+                GROUP BY provider, quota_group, model
+                """
+            ).fetchall():
+                prov = str(row["provider"])
+                model = str(row["model"])
+                inflight_map[(prov, str(row["quota_group"]), model)] = int(row["cnt"])
+                if prov in available_providers:
+                    tracked_pairs.add((prov, model))
+
+            for row in conn.execute(
+                "SELECT provider, quota_group, open_until, reason FROM account_cooldowns"
+            ).fetchall():
+                until = float(row["open_until"])
+                if until > now_ts:
+                    acct_cd_map[(str(row["provider"]), str(row["quota_group"]))] = (
+                        until,
+                        str(row["reason"]),
+                    )
+
+            tracked_models = sorted(tracked_pairs)
             enabled_groups = {(acc.provider, acc.quota_group) for acc in config.accounts if acc.enabled}
             seen_pool_buckets: set[tuple[str, str, str]] = set()
             account_views: list[dict[str, Any]] = []
@@ -2038,16 +2824,17 @@ class QuotaLedger:
 
             for acc in config.accounts:
                 model_views: dict[str, Any] = {}
-                acct_cd = self._get_account_cooldown_sync(acc.provider, acc.quota_group, now_ts)
+                acct_cd = acct_cd_map.get((acc.provider, acc.quota_group))
 
                 for provider, model in tracked_models:
                     if provider != acc.provider:
                         continue
                     spec = config.spec_for(provider, model)
-                    rpm_tat, tpm_tat, _ = self._get_gcra_sync(provider, acc.quota_group, model)
-                    daily_reqs, daily_tokens = self._get_daily_usage_sync(provider, acc.quota_group, model, pt_date)
-                    in_flight = self._get_inflight_count_sync(provider, acc.quota_group, model)
-                    cb = self._get_circuit_breaker_sync(provider, acc.quota_group, model)
+                    bucket_key = (provider, acc.quota_group, model)
+                    rpm_tat, tpm_tat = gcra_map.get(bucket_key, (0.0, 0.0))
+                    daily_reqs, daily_tokens = daily_map.get(bucket_key, (0, 0))
+                    in_flight = inflight_map.get(bucket_key, 0)
+                    cb = cb_map.get(bucket_key, default_cb)
 
                     rpm_debt_sec = max(0.0, rpm_tat - now_ts)
                     emission_rpm = GCRA_PERIOD_SECONDS / max(1, spec.rpm)
@@ -2099,9 +2886,8 @@ class QuotaLedger:
                         "consecutive_failures": cb["consecutive_failures"],
                     }
 
-                    pool_key = (provider, acc.quota_group, model)
-                    if (provider, acc.quota_group) in enabled_groups and pool_key not in seen_pool_buckets:
-                        seen_pool_buckets.add(pool_key)
+                    if (provider, acc.quota_group) in enabled_groups and bucket_key not in seen_pool_buckets:
+                        seen_pool_buckets.add(bucket_key)
                         agg = pool_totals.setdefault(
                             model,
                             {
@@ -2134,17 +2920,14 @@ class QuotaLedger:
                     }
                 )
 
-            return (
-                {
-                    "pt_date": pt_date,
-                    "account_count": len(config.accounts),
-                    "pooled_models": pool_totals,
-                    "accounts": account_views,
-                },
-                events,
-            )
+            return {
+                "pt_date": pt_date,
+                "account_count": len(config.accounts),
+                "pooled_models": pool_totals,
+                "accounts": account_views,
+            }
 
-        return await self._run_db(_op)
+        return await self._run_read(_read_op)
 
     async def create_api_token(
         self,
@@ -2210,9 +2993,9 @@ class QuotaLedger:
                     token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
                     ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by,
                     allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit,
-                    max_tokens_budget, tokens_used_total, requests_used_total, metadata_json
+                    max_tokens_budget, tokens_used_total, tokens_reserved_total, requests_used_total, metadata_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)
                 """,
                 (
                     token_id,
@@ -2252,6 +3035,7 @@ class QuotaLedger:
                 "rpd_limit": constraints["rpd_limit"],
                 "max_tokens_budget": constraints["max_tokens_budget"],
                 "tokens_used_total": 0,
+                "tokens_reserved_total": 0,
                 "requests_used_total": 0,
                 "metadata_json": metadata_json,
             }
@@ -2288,11 +3072,18 @@ class QuotaLedger:
 
     async def list_api_tokens(self, *, include_revoked: bool = True) -> list[dict[str, Any]]:
         """List stored API tokens ordered newest-first without exposing salts or hashes."""
+        with self._touch_lock:
+            pending_fut = self._last_touch_future
+        if pending_fut is not None and not pending_fut.done():
+            try:
+                await asyncio.shield(asyncio.wrap_future(pending_fut))
+            except Exception:
+                pass
 
-        def _op() -> tuple[list[dict[str, Any]], list[tuple[str, dict[str, Any]]]]:
+        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             now_ts = time.time()
             where_clause = "" if include_revoked else "WHERE revoked_at IS NULL"
-            rows = self._conn.execute(
+            rows = conn.execute(
                 f"""
                 SELECT {_API_TOKEN_PUBLIC_COLUMNS}
                 FROM api_tokens
@@ -2300,9 +3091,9 @@ class QuotaLedger:
                 ORDER BY created_at DESC, rowid DESC
                 """
             ).fetchall()
-            return [serialize_token_row(row, now_ts=now_ts) for row in rows], []
+            return [serialize_token_row(row, now_ts=now_ts) for row in rows]
 
-        return await self._run_db(_op)
+        return await self._run_read(_op)
 
     async def revoke_api_token(
         self,
@@ -2421,6 +3212,10 @@ class QuotaLedger:
                 "UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?",
                 (now_ts, token_id),
             )
+            now_mono = time.monotonic()
+            with self._touch_lock:
+                self._last_token_touch[token_id] = (now_mono, now_ts)
+                self._pending_token_touches.pop(token_id, None)
             allowed_models = _decode_json_str_list(row["allowed_models_json"])
             allowed_providers = _decode_json_str_list(row["allowed_providers_json"])
             return ClientPrincipal(
@@ -2446,20 +3241,28 @@ class QuotaLedger:
         *,
         principal: ClientPrincipal,
         estimated_tokens: int = 0,
+        reservation_ttl_seconds: float | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Atomically enforce per-token RPM, RPD, and cumulative token budget limits."""
-        del estimated_tokens
+        """Atomically enforce per-token RPM, RPD, and pre-debited cumulative token budget limits."""
         if not principal.key_id.startswith("tok_"):
             return True, None
         if principal.rpm_limit is None and principal.rpd_limit is None and principal.max_tokens_budget is None:
             return True, None
 
+        effective_res_ttl = (
+            max(0.01, float(reservation_ttl_seconds))
+            if reservation_ttl_seconds is not None
+            else self._lease_ttl_seconds
+        )
+
         def _op() -> tuple[tuple[bool, dict[str, Any] | None], list[tuple[str, dict[str, Any]]]]:
             now_ts = time.time()
             pt_date = _pacific_date_str(now_ts)
+            self._reap_client_token_reservations_sync(now_ts)
             tok_row = self._conn.execute(
                 """
-                SELECT rpm_limit, rpd_limit, max_tokens_budget, tokens_used_total, revoked_at, expires_at
+                SELECT rpm_limit, rpd_limit, max_tokens_budget,
+                       tokens_used_total, tokens_reserved_total, revoked_at, expires_at
                 FROM api_tokens
                 WHERE token_id = ?
                 """,
@@ -2487,11 +3290,19 @@ class QuotaLedger:
                 else principal.max_tokens_budget
             )
             tokens_used_total = int(tok_row["tokens_used_total"] or 0)
+            tokens_reserved_total = max(0, int(tok_row["tokens_reserved_total"] or 0))
+            effective_used = tokens_used_total + tokens_reserved_total
 
-            if budget_limit is not None and tokens_used_total >= budget_limit:
+            if budget_limit is not None and effective_used >= budget_limit:
+                msg = (
+                    f"API token budget exhausted ({tokens_used_total}/{budget_limit} tokens used, "
+                    f"{tokens_reserved_total} reserved)."
+                    if tokens_reserved_total > 0
+                    else f"API token budget exhausted ({tokens_used_total}/{budget_limit} tokens used)."
+                )
                 err_info: dict[str, Any] = {
                     "code": "token_budget_exceeded",
-                    "message": f"API token budget exhausted ({tokens_used_total}/{budget_limit} tokens used).",
+                    "message": msg,
                     "status": 429,
                 }
                 return (False, err_info), [
@@ -2554,64 +3365,131 @@ class QuotaLedger:
                 """,
                 (principal.key_id, pt_date),
             )
-            self._conn.execute(
-                "UPDATE api_tokens SET requests_used_total = requests_used_total + 1 WHERE token_id = ?",
-                (principal.key_id,),
-            )
-            return (True, {"pt_date": pt_date}), []
+
+            reservation_id: str | None = None
+            reserved_tokens = 0
+            if budget_limit is not None:
+                remaining_budget = max(0, budget_limit - effective_used)
+                reserved_tokens = min(remaining_budget, max(1, int(estimated_tokens)))
+                if reserved_tokens > 0:
+                    reservation_id = uuid.uuid4().hex
+                    res_expires_at = now_ts + effective_res_ttl
+                    self._conn.execute(
+                        """
+                        INSERT INTO client_token_reservations (
+                            reservation_id, token_id, estimated_tokens, expires_at
+                        )
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (reservation_id, principal.key_id, reserved_tokens, res_expires_at),
+                    )
+                    self._next_res_expiry_ts = min(self._next_res_expiry_ts, res_expires_at)
+                    self._conn.execute(
+                        """
+                        UPDATE api_tokens
+                        SET requests_used_total = requests_used_total + 1,
+                            tokens_reserved_total = tokens_reserved_total + ?
+                        WHERE token_id = ?
+                        """,
+                        (reserved_tokens, principal.key_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE api_tokens SET requests_used_total = requests_used_total + 1 WHERE token_id = ?",
+                        (principal.key_id,),
+                    )
+            else:
+                self._conn.execute(
+                    "UPDATE api_tokens SET requests_used_total = requests_used_total + 1 WHERE token_id = ?",
+                    (principal.key_id,),
+                )
+
+            return (
+                True,
+                {
+                    "pt_date": pt_date,
+                    "reservation_id": reservation_id,
+                    "reserved_tokens": reserved_tokens,
+                },
+            ), []
 
         return await self._run_db(_op)
 
-    async def rollback_client_token_reservation(self, *, token_id: str, pt_date: str | None = None) -> None:
-        """Roll back a reserved request count when no upstream handled the call."""
+    async def rollback_client_token_reservation(
+        self,
+        *,
+        token_id: str,
+        pt_date: str | None = None,
+        reservation_id: str | None = None,
+        rollback_request_count: bool = True,
+    ) -> None:
+        """Roll back a client token budget reservation and optionally the request count."""
         if not token_id.startswith("tok_"):
+            return
+        if not rollback_request_count and not reservation_id:
             return
         resolved_date = pt_date or _pacific_date_str(time.time())
 
         def _op() -> tuple[None, list[tuple[str, dict[str, Any]]]]:
-            self._conn.execute(
-                """
-                UPDATE client_token_usage
-                SET requests = MAX(0, requests - 1)
-                WHERE token_id = ? AND pt_date = ?
-                """,
-                (token_id, resolved_date),
+            self._release_client_token_reservation_sync(
+                token_id=token_id,
+                reservation_id=reservation_id,
             )
-            self._conn.execute(
-                """
-                UPDATE api_tokens
-                SET requests_used_total = MAX(0, requests_used_total - 1)
-                WHERE token_id = ?
-                """,
-                (token_id,),
-            )
+            if rollback_request_count:
+                self._conn.execute(
+                    """
+                    UPDATE client_token_usage
+                    SET requests = MAX(0, requests - 1)
+                    WHERE token_id = ? AND pt_date = ?
+                    """,
+                    (token_id, resolved_date),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE api_tokens
+                    SET requests_used_total = MAX(0, requests_used_total - 1)
+                    WHERE token_id = ?
+                    """,
+                    (token_id,),
+                )
             return None, []
 
         await self._run_db(_op)
 
-    async def record_client_token_usage(self, *, token_id: str, total_tokens: int) -> None:
-        """Record actual billed/observed tokens against a dynamic API token."""
+    async def record_client_token_usage(
+        self,
+        *,
+        token_id: str,
+        total_tokens: int,
+        reservation_id: str | None = None,
+    ) -> None:
+        """Atomically release any pre-debit reservation and record actual tokens against a dynamic API token."""
         if not token_id.startswith("tok_"):
             return
         safe_tokens = max(0, int(total_tokens))
-        if safe_tokens == 0:
+        if safe_tokens == 0 and not reservation_id:
             return
 
         def _op() -> tuple[None, list[tuple[str, dict[str, Any]]]]:
-            pt_date = _pacific_date_str(time.time())
-            self._conn.execute(
-                """
-                INSERT INTO client_token_usage (token_id, pt_date, requests, tokens)
-                VALUES (?, ?, 0, ?)
-                ON CONFLICT(token_id, pt_date) DO UPDATE SET
-                    tokens = tokens + excluded.tokens
-                """,
-                (token_id, pt_date, safe_tokens),
+            self._release_client_token_reservation_sync(
+                token_id=token_id,
+                reservation_id=reservation_id,
             )
-            self._conn.execute(
-                "UPDATE api_tokens SET tokens_used_total = tokens_used_total + ? WHERE token_id = ?",
-                (safe_tokens, token_id),
-            )
+            if safe_tokens > 0:
+                pt_date = _pacific_date_str(time.time())
+                self._conn.execute(
+                    """
+                    INSERT INTO client_token_usage (token_id, pt_date, requests, tokens)
+                    VALUES (?, ?, 0, ?)
+                    ON CONFLICT(token_id, pt_date) DO UPDATE SET
+                        tokens = tokens + excluded.tokens
+                    """,
+                    (token_id, pt_date, safe_tokens),
+                )
+                self._conn.execute(
+                    "UPDATE api_tokens SET tokens_used_total = tokens_used_total + ? WHERE token_id = ?",
+                    (safe_tokens, token_id),
+                )
             return None, []
 
         await self._run_db(_op)
@@ -2872,6 +3750,8 @@ class QuotaLedger:
                 )
                 cleared_cooldowns = int(acct_cursor.rowcount or 0)
             reset_count = int(cb_cursor.rowcount or 0)
+            if reset_count > 0:
+                self._refresh_probe_watermark_sync(self._conn)
             events = [
                 (
                     "circuit_closed",
@@ -2888,22 +3768,42 @@ class QuotaLedger:
 
         return await self._run_db(_op)
 
-    def touch_api_token_last_used(self, token_id: str, used_at: float | None = None) -> None:
-        """Best-effort non-blocking update of last_used_at after cached token verification."""
-        if self._closed or not token_id:
-            return
-        ts = time.time() if used_at is None else float(used_at)
+    def _flush_pending_token_touches_tx_sync(self) -> None:
+        with self._touch_lock:
+            if not self._pending_token_touches:
+                return
+            items = [(wall_ts, tok_id) for tok_id, wall_ts in self._pending_token_touches.items()]
+            self._pending_token_touches.clear()
 
-        def _op() -> None:
-            try:
-                self._conn.execute(
-                    "UPDATE api_tokens SET last_used_at = ? WHERE token_id = ? AND revoked_at IS NULL",
-                    (ts, token_id),
-                )
-            except sqlite3.Error:
-                pass
+        def _write() -> None:
+            self._conn.executemany(
+                "UPDATE api_tokens SET last_used_at = ? WHERE token_id = ? AND revoked_at IS NULL",
+                items,
+            )
 
         try:
-            self._executor.submit(_op)
+            self._tx_sync(_write)
+        except sqlite3.Error:
+            pass
+
+    def touch_api_token_last_used(self, token_id: str, used_at: float | None = None) -> None:
+        """Debounced best-effort update of last_used_at after cached token verification."""
+        if self._closed or not token_id:
+            return
+        now_mono = time.monotonic()
+        wall_ts = time.time() if used_at is None else float(used_at)
+        should_flush = False
+        with self._touch_lock:
+            prev = self._last_token_touch.get(token_id)
+            self._pending_token_touches[token_id] = wall_ts
+            if prev is None or (now_mono - prev[0]) >= TOUCH_DEBOUNCE_SECONDS:
+                self._last_token_touch[token_id] = (now_mono, wall_ts)
+                should_flush = True
+        if not should_flush:
+            return
+        try:
+            fut = self._executor.submit(self._flush_pending_token_touches_tx_sync)
+            with self._touch_lock:
+                self._last_touch_future = fut
         except RuntimeError:
             pass

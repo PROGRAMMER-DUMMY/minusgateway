@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 import datetime
 import logging
+import os
 import time
-from collections.abc import Iterable
 from typing import Any
 
 import httpx
 import langfuse as langfuse_pkg
 from langfuse import Langfuse, LangfuseGeneration
 from opentelemetry import context as otel_context
+from opentelemetry.exporter.http.transport._base import BaseHTTPResult, BaseHTTPTransport
+from opentelemetry.exporter.otlp.proto.http import Compression
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.trace import Tracer
 
@@ -24,6 +30,103 @@ logger = logging.getLogger("minusgateway.telemetry")
 
 LANGFUSE_TRACER_NAME = "langfuse-sdk"
 TELEMETRY_QUEUE_MAXSIZE = 1024
+
+
+@dataclass(frozen=True, slots=True)
+class _HttpxOTLPResult(BaseHTTPResult):
+    """Outcome of a single OTLP HTTP export request routed through a hardened httpx.Client."""
+
+    response: httpx.Response | None = field(default=None, hash=False, compare=False)
+
+    def content(self) -> bytes:
+        if self.response is None:
+            return b""
+        return self.response.content
+
+    def text(self) -> str:
+        if self.response is None:
+            return ""
+        return self.response.text
+
+    def json(self) -> Any:
+        if self.response is None:
+            raise ValueError("No response available.")
+        return self.response.json()
+
+    def headers(self) -> Mapping[str, str]:
+        if self.response is None:
+            return {}
+        return self.response.headers
+
+
+class _HttpxOTLPTransport(BaseHTTPTransport):
+    """OTLP HTTP transport adapter sending trace batches through a hardened httpx.Client."""
+
+    def __init__(self, client: httpx.Client) -> None:
+        self._client = client
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+        data: bytes | None = None,
+    ) -> BaseHTTPResult:
+        try:
+            request_kwargs: dict[str, Any] = {
+                "headers": headers,
+                "content": data,
+            }
+            if timeout is not None:
+                request_kwargs["timeout"] = max(0.05, float(timeout))
+            response = self._client.request(method, url, **request_kwargs)
+        except Exception as exc:
+            return _HttpxOTLPResult(error=exc)
+        return _HttpxOTLPResult(
+            status_code=response.status_code,
+            reason=response.reason_phrase,
+            response=response,
+        )
+
+    def close(self) -> None:
+        # Underlying httpx.Client lifecycle is owned by TelemetryRecorder.flush(final_exit=True).
+        return
+
+    def is_connection_error(self, exception: Exception | None) -> bool:
+        return isinstance(
+            exception,
+            (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError),
+        )
+
+
+def _build_langfuse_span_exporter(
+    settings: LangfuseSettings,
+    *,
+    lf_version: str,
+    http_client: httpx.Client,
+) -> OTLPSpanExporter:
+    base_url = settings.base_url.rstrip("/")
+    export_path = os.environ.get("LANGFUSE_OTEL_TRACES_EXPORT_PATH", "").strip().lstrip("/")
+    endpoint = f"{base_url}/{export_path}" if export_path else f"{base_url}/api/public/otel/v1/traces"
+    basic_auth = base64.b64encode(
+        f"{settings.public_key}:{settings.secret_key}".encode("utf-8")
+    ).decode("ascii")
+    headers = {
+        "Authorization": f"Basic {basic_auth}",
+        "x-langfuse-sdk-name": "python",
+        "x-langfuse-sdk-version": lf_version,
+        "x-langfuse-public-key": settings.public_key,
+        "x-langfuse-ingestion-version": "4",
+    }
+    return OTLPSpanExporter(
+        endpoint=endpoint,
+        headers=headers,
+        timeout=10.0,
+        compression=Compression.Gzip,
+        _transport=_HttpxOTLPTransport(http_client),
+    )
 
 
 def _resolve_ttft_wall(
@@ -50,6 +153,9 @@ class TelemetryRecorder:
         known_secrets: Iterable[str] = (),
         metrics: GatewayMetrics | None = None,
         http_client: httpx.Client | None = None,
+        allow_local: bool = False,
+        gateway_port: int | None = None,
+        allowed_cidrs: Iterable[str] = (),
     ) -> None:
         self._settings = settings
         self._known_secrets = tuple(
@@ -69,10 +175,21 @@ class TelemetryRecorder:
 
         if settings.enabled:
             isolated_tp = TracerProvider()
-            chosen_http = http_client or build_hardened_sync_client(timeout=httpx.Timeout(10.0))
+            chosen_http = http_client or build_hardened_sync_client(
+                httpx.Timeout(10.0),
+                allow_local=allow_local,
+                gateway_port=gateway_port,
+                allowed_cidrs=tuple(allowed_cidrs),
+            )
             self._owns_http_client = http_client is None
             self._http_client = chosen_http
             try:
+                lf_version = str(getattr(langfuse_pkg, "__version__", "5.0.0"))
+                span_exporter = _build_langfuse_span_exporter(
+                    settings,
+                    lf_version=lf_version,
+                    http_client=chosen_http,
+                )
                 self._client = Langfuse(
                     public_key=settings.public_key,
                     secret_key=settings.secret_key,
@@ -80,6 +197,7 @@ class TelemetryRecorder:
                     tracer_provider=isolated_tp,
                     mask=self._mask_data,
                     httpx_client=chosen_http,
+                    span_exporter=span_exporter,
                 )
                 effective_tp = isolated_tp
                 resources = getattr(self._client, "_resources", None)
@@ -87,7 +205,6 @@ class TelemetryRecorder:
                     effective_tp = resources.tracer_provider
 
                 self._tracer_provider = effective_tp
-                lf_version = str(getattr(langfuse_pkg, "__version__", "5.0.0"))
                 self._tracer = effective_tp.get_tracer(
                     LANGFUSE_TRACER_NAME,
                     lf_version,
@@ -331,15 +448,17 @@ class TelemetryRecorder:
     async def aclose(self, timeout: float = 5.0, *, final_exit: bool = False) -> None:
         """Drain bounded worker within timeout and flush (or shut down on final_exit=True)."""
         self._closed = True
+        total_budget = max(0.05, float(timeout))
+        deadline = time.monotonic() + total_budget
         worker = self._worker_task
         if worker is not None and not worker.done():
-            wait_budget = max(0.05, float(timeout))
+            wait_budget = max(0.05, deadline - time.monotonic())
             try:
                 try:
                     self._queue.put_nowait(None)
                 except asyncio.QueueFull:
                     await asyncio.wait_for(self._queue.put(None), timeout=min(0.5, wait_budget))
-                await asyncio.wait_for(worker, timeout=wait_budget)
+                await asyncio.wait_for(worker, timeout=max(0.05, deadline - time.monotonic()))
             except (TimeoutError, asyncio.CancelledError, Exception):
                 if not worker.done():
                     worker.cancel()
@@ -348,4 +467,14 @@ class TelemetryRecorder:
                 except (asyncio.CancelledError, Exception):
                     pass
         self._worker_task = None
-        await asyncio.to_thread(self.flush, final_exit=final_exit)
+        flush_budget = max(min(0.25, total_budget), deadline - time.monotonic())
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(self.flush, final_exit=final_exit),
+                timeout=flush_budget,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Telemetry flush timed out after %.2fs during shutdown; continuing.",
+                flush_budget,
+            )

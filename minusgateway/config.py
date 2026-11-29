@@ -21,7 +21,7 @@ from minusgateway.providers.registry import (
     ProviderRegistry,
     ServerConfigYaml,
 )
-from minusgateway.security import is_loopback_bind_host
+from minusgateway.security import is_loopback_bind_host, validate_provider_url
 
 logger = logging.getLogger("minusgateway.config")
 
@@ -162,14 +162,35 @@ def load_config(
     server = _build_server_settings(yaml_schema.server, env_map)
     client_keys = _resolve_client_keys(env_map, server.host)
     admin_keys = extract_admin_keys(env_map)
+    if not admin_keys and client_keys:
+        if is_loopback_bind_host(server.host):
+            logger.warning(
+                "No GATEWAY_ADMIN_KEY or GATEWAY_ADMIN_KEYS configured on loopback host '%s'; "
+                "static client keys retain loopback admin fallback access.",
+                server.host,
+            )
+        else:
+            logger.warning(
+                "No GATEWAY_ADMIN_KEY or GATEWAY_ADMIN_KEYS configured on non-loopback host '%s'; "
+                "loopback admin fallback is disabled and static client keys remain inference-only.",
+                server.host,
+            )
 
     lf_enabled_raw = env_map.get("LANGFUSE_ENABLED", "true").strip().lower()
     lf_capture_raw = env_map.get("LANGFUSE_CAPTURE_CONTENT", "false").strip().lower()
     lf_pub = env_map.get("LANGFUSE_PUBLIC_KEY", "").strip()
     lf_sec = env_map.get("LANGFUSE_SECRET_KEY", "").strip()
     lf_url = env_map.get("LANGFUSE_BASE_URL", "https://cloud.langfuse.com").strip()
+    lf_enabled = (lf_enabled_raw not in {"0", "false", "no", "off"}) and bool(lf_pub and lf_sec)
+    if lf_enabled or lf_url:
+        lf_url = validate_provider_url(
+            lf_url,
+            allow_local=server.allow_local_providers,
+            gateway_port=server.port,
+            allowed_cidrs=server.allowed_local_cidrs,
+        )
     langfuse = LangfuseSettings(
-        enabled=(lf_enabled_raw not in {"0", "false", "no", "off"}) and bool(lf_pub and lf_sec),
+        enabled=lf_enabled,
         public_key=lf_pub,
         secret_key=lf_sec,
         base_url=lf_url,

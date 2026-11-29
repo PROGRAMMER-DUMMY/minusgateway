@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
 
+from minusgateway.config import load_config
 from minusgateway.env_parser import (
     extract_accounts,
     extract_admin_keys,
@@ -164,3 +166,106 @@ def test_dotenv_duplicate_lines_indexed_vars_nim_alias_and_admin_keys(tmp_path: 
     assert len({acc.quota_group for acc in nim_slots}) == 6
     assert extract_client_keys(env_map) == {"mgw-client-only"}
     assert extract_admin_keys(env_map) == {"mgw-admin-a", "mgw-admin-b"}
+
+
+def test_load_config_validates_langfuse_base_url_and_respects_allow_local(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text('GATEWAY_API_KEY="mgw-lf-test"\n', encoding="utf-8")
+
+    with pytest.raises(SSRFBlockedError):
+        load_config(
+            config_path="gateway.yaml",
+            env_path=env_file,
+            process_env={
+                "LANGFUSE_ENABLED": "true",
+                "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+                "LANGFUSE_SECRET_KEY": "sk-lf-test",
+                "LANGFUSE_BASE_URL": "http://169.254.169.254/latest",
+            },
+        )
+
+    with pytest.raises(SSRFBlockedError):
+        load_config(
+            config_path="gateway.yaml",
+            env_path=env_file,
+            process_env={
+                "LANGFUSE_ENABLED": "true",
+                "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+                "LANGFUSE_SECRET_KEY": "sk-lf-test",
+                "LANGFUSE_BASE_URL": "http://127.0.0.1:3000",
+            },
+        )
+
+    local_yaml = tmp_path / "local_lf.yaml"
+    local_yaml.write_text("server:\n  allow_local_providers: true\n", encoding="utf-8")
+    local_cfg = load_config(
+        config_path=local_yaml,
+        env_path=env_file,
+        process_env={
+            "LANGFUSE_ENABLED": "true",
+            "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+            "LANGFUSE_SECRET_KEY": "sk-lf-test",
+            "LANGFUSE_BASE_URL": "http://127.0.0.1:3000",
+        },
+    )
+    assert local_cfg.langfuse.enabled is True
+    assert local_cfg.langfuse.base_url == "http://127.0.0.1:3000"
+
+    with pytest.raises(SSRFBlockedError):
+        load_config(
+            config_path=local_yaml,
+            env_path=env_file,
+            process_env={
+                "LANGFUSE_ENABLED": "true",
+                "LANGFUSE_PUBLIC_KEY": "pk-lf-test",
+                "LANGFUSE_SECRET_KEY": "sk-lf-test",
+                "LANGFUSE_BASE_URL": "http://127.0.0.1:8000",
+            },
+        )
+
+    disabled_blank = load_config(
+        config_path="gateway.yaml",
+        env_path=env_file,
+        process_env={
+            "LANGFUSE_ENABLED": "false",
+            "LANGFUSE_BASE_URL": "",
+        },
+    )
+    assert disabled_blank.langfuse.enabled is False
+
+
+def test_load_config_admin_key_warnings_and_dotenv_example_documentation(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text('GATEWAY_API_KEY="mgw-only-client"\nLANGFUSE_ENABLED="false"\n', encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="minusgateway.config"):
+        loopback_cfg = load_config(config_path="gateway.yaml", env_path=env_file, process_env={})
+    assert loopback_cfg.admin_keys == set()
+    assert any("GATEWAY_ADMIN_KEY" in rec.message and "loopback" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="minusgateway.config"):
+        non_loopback_cfg = load_config(
+            config_path="gateway.yaml",
+            env_path=env_file,
+            process_env={"GATEWAY_HOST": "0.0.0.0"},
+        )
+    assert non_loopback_cfg.admin_keys == set()
+    assert any("GATEWAY_ADMIN_KEY" in rec.message and "non-loopback" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="minusgateway.config"):
+        explicit_admin_cfg = load_config(
+            config_path="gateway.yaml",
+            env_path=env_file,
+            process_env={"GATEWAY_HOST": "0.0.0.0", "GATEWAY_ADMIN_KEY": "mgw-explicit-admin"},
+        )
+    assert explicit_admin_cfg.admin_keys == {"mgw-explicit-admin"}
+    assert not any("GATEWAY_ADMIN_KEY" in rec.message for rec in caplog.records)
+
+    example_text = Path(".env.example").read_text(encoding="utf-8")
+    assert "GATEWAY_API_KEY" in example_text
+    assert "GATEWAY_ADMIN_KEY" in example_text

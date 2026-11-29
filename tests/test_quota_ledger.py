@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import datetime
 import json
@@ -9,6 +10,8 @@ import sqlite3
 import struct
 import time
 from pathlib import Path
+
+import pytest
 
 import minusgateway.quota_ledger as quota_ledger_mod
 from minusgateway.catalog import ModelCatalog
@@ -24,6 +27,7 @@ from minusgateway.models import (
     ServerSettings,
 )
 from minusgateway.quota_ledger import QuotaLedger, estimate_request_tokens, parse_retry_after
+from minusgateway.security import ClientPrincipal
 
 
 def _make_config(
@@ -823,6 +827,7 @@ async def test_v2_to_v3_migration_preserves_daily_usage_and_tokens(tmp_path: Pat
         assert len(tokens) == 1
         assert tokens[0]["token_id"] == "tok_existing01"
         assert tokens[0]["tokens_used_total"] == 0
+        assert tokens[0]["tokens_reserved_total"] == 0
         assert tokens[0]["requests_used_total"] == 0
 
         nim_accounts = [
@@ -839,9 +844,711 @@ async def test_v2_to_v3_migration_preserves_daily_usage_and_tokens(tmp_path: Pat
 
         ro = sqlite3.connect(db_path)
         try:
-            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == 3
+            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == quota_ledger_mod.SCHEMA_VERSION
         finally:
             ro.close()
     finally:
         ledger.close()
 
+
+async def test_v3_to_v4_migration_preserves_rows_and_adds_reservations_schema(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "migrate_v3.db")
+    pt_date = quota_ledger_mod._pacific_date_str(time.time())
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE daily_usage (
+                provider TEXT NOT NULL,
+                quota_group TEXT NOT NULL,
+                model TEXT NOT NULL,
+                pt_date TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (provider, quota_group, model, pt_date)
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE api_tokens (
+                token_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('inference', 'admin')),
+                lifetime_kind TEXT NOT NULL CHECK(lifetime_kind IN ('short', 'long')),
+                token_prefix TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                ttl_seconds INTEGER,
+                created_at REAL NOT NULL,
+                expires_at REAL,
+                revoked_at REAL,
+                last_used_at REAL,
+                created_by TEXT NOT NULL,
+                allowed_models_json TEXT,
+                allowed_providers_json TEXT,
+                rpm_limit INTEGER,
+                rpd_limit INTEGER,
+                max_tokens_budget INTEGER,
+                tokens_used_total INTEGER NOT NULL DEFAULT 0,
+                requests_used_total INTEGER NOT NULL DEFAULT 0,
+                metadata_json TEXT
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE client_token_usage (
+                token_id TEXT NOT NULL,
+                pt_date TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (token_id, pt_date)
+            ) STRICT
+            """
+        )
+        conn.execute(
+            "INSERT INTO daily_usage (provider, quota_group, model, pt_date, requests, tokens) VALUES (?, ?, ?, ?, ?, ?)",
+            ("gemini", "gemini-proj-0", "models/gemini-2.5-flash", pt_date, 9, 4500),
+        )
+        conn.execute(
+            """
+            INSERT INTO api_tokens (
+                token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
+                ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by,
+                allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit,
+                max_tokens_budget, tokens_used_total, requests_used_total, metadata_json
+            ) VALUES (
+                'tok_v3existing', 'v3-infer', 'inference', 'long', 'mgw_live_tok_...abcd',
+                's', 'h', NULL, 200.0, NULL, NULL, NULL, 'bootstrap',
+                '["models/gemini-2.5-flash"]', '["gemini"]', 10, 100, 1000, 250, 4, '{"env":"prod"}'
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO client_token_usage (token_id, pt_date, requests, tokens) VALUES (?, ?, ?, ?)",
+            ("tok_v3existing", pt_date, 4, 250),
+        )
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+    finally:
+        conn.close()
+
+    ledger = QuotaLedger(sqlite_path=db_path)
+    try:
+        tokens = await ledger.list_api_tokens()
+        assert len(tokens) == 1
+        tok = tokens[0]
+        assert tok["token_id"] == "tok_v3existing"
+        assert tok["max_tokens_budget"] == 1000
+        assert tok["tokens_used_total"] == 250
+        assert tok["tokens_reserved_total"] == 0
+        assert tok["requests_used_total"] == 4
+        assert tok["metadata"] == {"env": "prod"}
+
+        snap = await ledger.snapshot(_make_config(_make_gemini_accounts(1), sqlite_path=db_path))
+        assert snap["accounts"][0]["models"]["models/gemini-2.5-flash"]["rpd_used"] == 9
+        assert snap["accounts"][0]["models"]["models/gemini-2.5-flash"]["daily_tokens_used"] == 4500
+
+        ro = sqlite3.connect(db_path)
+        try:
+            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == 4
+            api_cols = {row[1] for row in ro.execute("PRAGMA table_info(api_tokens)").fetchall()}
+            assert "tokens_reserved_total" in api_cols
+            res_table = ro.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='client_token_reservations'"
+            ).fetchone()
+            assert res_table is not None
+            assert "STRICT" in res_table[0]
+            res_idx = ro.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_client_token_res_expires'"
+            ).fetchone()
+            assert res_idx is not None
+            usage_row = ro.execute(
+                "SELECT requests, tokens FROM client_token_usage WHERE token_id = 'tok_v3existing'"
+            ).fetchone()
+            assert tuple(usage_row) == (4, 250)
+        finally:
+            ro.close()
+    finally:
+        ledger.close()
+
+
+async def test_late_commit_and_mark_failure_after_reap_idempotent_settlement(monkeypatch) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(quota_ledger_mod.time, "time", lambda: clock[0])
+
+    bus = GatewayEventBus()
+    ledger = QuotaLedger(sqlite_path=":memory:", event_bus=bus, lease_ttl_seconds=10.0)
+    try:
+        cfg = _make_config(
+            _make_gemini_accounts(1),
+            model_limits={"models/gemini-4-hydrogen": ModelQuotaSpec(rpm=10, tpm=10000, rpd=50)},
+        )
+        targets = [("gemini", "models/gemini-4-hydrogen")]
+
+        # 1) Late commit_success after _reap_expired_sync still records daily_usage, TPM debt, and EWMA idempotently.
+        lease1 = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=500)
+        assert lease1 is not None
+
+        clock[0] = 1015.0
+        snap_reaped = await ledger.snapshot(cfg)
+        mv_reaped = snap_reaped["accounts"][0]["models"]["models/gemini-4-hydrogen"]
+        assert mv_reaped["in_flight"] == 0
+        assert mv_reaped["rpd_used"] == 0
+
+        await ledger.commit_success(lease1, actual_tokens=3000, ttft_ms=125.0)
+        await ledger.commit_success(lease1, actual_tokens=3000, ttft_ms=125.0)
+
+        snap_after_commit = await ledger.snapshot(cfg)
+        mv_after = snap_after_commit["accounts"][0]["models"]["models/gemini-4-hydrogen"]
+        assert mv_after["rpd_used"] == 1
+        assert mv_after["daily_tokens_used"] == 3000
+        assert mv_after["tpm_used"] >= 2900
+        assert ledger._ttft_ewma_ms[("gemini", "gemini-proj-0", "models/gemini-4-hydrogen")] == 125.0
+
+        # 2) Late mark_failure after _reap_expired_sync still opens circuit breaker with cooldown idempotently.
+        clock[0] = 2000.0
+        lease2 = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=200)
+        assert lease2 is not None
+
+        clock[0] = 2015.0
+        await ledger.snapshot(cfg)
+
+        cd1 = await ledger.mark_failure(lease2, status_code=429, retry_after_seconds=30.0)
+        cd2 = await ledger.mark_failure(lease2, status_code=429, retry_after_seconds=30.0)
+        assert cd1 >= 30.0
+        assert cd2 == 0.0
+
+        snap_after_fail = await ledger.snapshot(cfg)
+        mv_fail = snap_after_fail["accounts"][0]["models"]["models/gemini-4-hydrogen"]
+        assert mv_fail["circuit_state"] == "OPEN"
+        assert mv_fail["consecutive_failures"] == 1
+        assert mv_fail["cooldown_seconds"] >= 29.0
+
+        # 3) release_without_commit after reap stays idempotent and prevents later commit_success from counting.
+        clock[0] = 2100.0
+        lease3 = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=200)
+        assert lease3 is not None
+        clock[0] = 2115.0
+        await ledger.snapshot(cfg)
+        await ledger.release_without_commit(lease3)
+        await ledger.release_without_commit(lease3)
+        await ledger.commit_success(lease3, actual_tokens=400)
+        snap_final = await ledger.snapshot(cfg)
+        assert snap_final["accounts"][0]["models"]["models/gemini-4-hydrogen"]["rpd_used"] == 1
+    finally:
+        ledger.close()
+
+
+async def test_cold_tpm_bucket_cap_and_gemini_inline_data_estimation() -> None:
+    ledger = QuotaLedger(sqlite_path=":memory:")
+    try:
+        cfg = _make_config(_make_gemini_accounts(1))
+        # gemma-4-31b-it has tpm=16000, context_window=262144 -> cold cap 64000.
+        targets = [("gemini", "models/gemma-4-31b-it")]
+        too_large = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=64001)
+        assert too_large is None
+
+        at_cap = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=64000)
+        assert at_cap is not None
+        await ledger.release_without_commit(at_cap)
+
+        # Embedding spec has context_window=8192 < tpm=250000 -> cap stays >= spec.tpm (250000).
+        emb_targets = [("gemini", "models/gemini-embedding-2")]
+        emb_ok = await ledger.acquire_next_lease(targets=emb_targets, config=cfg, estimated_tokens=250000)
+        assert emb_ok is not None
+        await ledger.release_without_commit(emb_ok)
+        emb_over = await ledger.acquire_next_lease(targets=emb_targets, config=cfg, estimated_tokens=250001)
+        assert emb_over is None
+    finally:
+        ledger.close()
+
+    png_bytes = _make_png_bytes(1024, 1024, pad_bytes=150000)
+    png_b64 = base64.b64encode(png_bytes).decode("ascii")
+    assert len(png_b64) > 200000
+
+    gemini_inline_messages = {
+        "model": "models/gemini-2.5-flash",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"text": "Inspect these media items"},
+                    {"inlineData": {"mimeType": "image/png", "data": png_b64}},
+                    {"inline_data": {"mime_type": "application/pdf", "data": "A" * 200000}},
+                    {"inlineData": {"mimeType": "audio/wav", "data": "B" * 160000}},
+                ],
+            }
+        ],
+        "max_tokens": 128,
+    }
+    est_messages = estimate_request_tokens(gemini_inline_messages)
+    # Without inlineData handling, 560KB base64 // 4 would exceed 140,000 tokens.
+    assert est_messages < 4000
+
+    gemini_native_contents = {
+        "model": "models/gemini-2.5-flash",
+        "systemInstruction": {"parts": [{"text": "Be concise"}]},
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {"text": "Describe image"},
+                    {"inlineData": {"mimeType": "image/png", "data": png_b64}},
+                ],
+            }
+        ],
+        "max_tokens": 64,
+    }
+    est_contents = estimate_request_tokens(gemini_native_contents)
+    assert est_contents < 2000
+
+
+async def test_client_token_reservation_ttl_reaping_and_unrestricted_compatibility(monkeypatch) -> None:
+    clock = [5000.0]
+    monkeypatch.setattr(quota_ledger_mod.time, "time", lambda: clock[0])
+
+    ledger = QuotaLedger(sqlite_path=":memory:", lease_ttl_seconds=10.0)
+    try:
+        restricted = await ledger.create_api_token(
+            name="budget-50",
+            role="inference",
+            lifetime_kind="short",
+            ttl_seconds=300,
+            max_tokens_budget=50,
+            rpm_limit=20,
+            rpd_limit=20,
+        )
+        p_restricted = ClientPrincipal(
+            key_id=restricted["token_id"],
+            role="inference",
+            max_tokens_budget=50,
+            rpm_limit=20,
+            rpd_limit=20,
+        )
+
+        ok1, info1 = await ledger.check_and_reserve_client_token(principal=p_restricted, estimated_tokens=25)
+        ok2, info2 = await ledger.check_and_reserve_client_token(principal=p_restricted, estimated_tokens=25)
+        assert ok1 is True and info1 is not None and info1["reservation_id"]
+        assert ok2 is True and info2 is not None and info2["reservation_id"]
+
+        # Budget is 100% reserved -> third concurrent request blocked immediately.
+        ok3, err3 = await ledger.check_and_reserve_client_token(principal=p_restricted, estimated_tokens=25)
+        assert ok3 is False and err3 is not None and err3["code"] == "token_budget_exceeded"
+
+        # Advance past reservation TTL (simulating crashed worker) -> next admission reaps stale reservations.
+        clock[0] = 5011.0
+        ok4, info4 = await ledger.check_and_reserve_client_token(principal=p_restricted, estimated_tokens=20)
+        assert ok4 is True and info4 is not None and info4["reservation_id"]
+
+        await ledger.record_client_token_usage(
+            token_id=p_restricted.key_id,
+            total_tokens=15,
+            reservation_id=info4["reservation_id"],
+        )
+        rows = {row["token_id"]: row for row in await ledger.list_api_tokens()}
+        assert rows[p_restricted.key_id]["tokens_used_total"] == 15
+        assert rows[p_restricted.key_id]["tokens_reserved_total"] == 0
+
+        # Unrestricted MinusFlow token (max_tokens_budget=None) remains frictionless and leaves zero reservations.
+        unrestricted = await ledger.create_api_token(
+            name="minusflow-unrestricted",
+            role="inference",
+            lifetime_kind="long",
+            ttl_seconds=None,
+        )
+        p_unrestricted = ClientPrincipal(key_id=unrestricted["token_id"], role="inference")
+        res_ok, res_info = await ledger.check_and_reserve_client_token(
+            principal=p_unrestricted,
+            estimated_tokens=10000,
+        )
+        assert res_ok is True and res_info is None
+        res_count = ledger._executor.submit(
+            lambda: ledger._conn.execute("SELECT COUNT(*) FROM client_token_reservations").fetchone()[0]
+        ).result()
+        assert int(res_count) == 0
+    finally:
+        ledger.close()
+
+
+async def test_touch_api_token_last_used_debounce_and_close_flush(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = str(tmp_path / "touch_debounce.db")
+    mono_clock = [100.0]
+    monkeypatch.setattr(quota_ledger_mod.time, "monotonic", lambda: mono_clock[0])
+
+    ledger = QuotaLedger(sqlite_path=db_path)
+    try:
+        tok = await ledger.create_api_token(
+            name="debounce-tok",
+            role="inference",
+            lifetime_kind="short",
+            ttl_seconds=600,
+        )
+        tok_id = tok["token_id"]
+
+        flush_calls = 0
+        orig_flush = ledger._flush_pending_token_touches_tx_sync
+
+        def _counting_flush() -> None:
+            nonlocal flush_calls
+            flush_calls += 1
+            orig_flush()
+
+        monkeypatch.setattr(ledger, "_flush_pending_token_touches_tx_sync", _counting_flush)
+
+        # First touch writes promptly so last_used_at is immediately populated.
+        ledger.touch_api_token_last_used(tok_id, used_at=1000.0)
+        rows1 = await ledger.list_api_tokens()
+        assert flush_calls == 1
+        assert rows1[0]["last_used_at"] == 1000.0
+
+        # Rapid repeat hits within 60s coalesce in RAM with zero DB writes.
+        for offset in range(1, 21):
+            mono_clock[0] = 100.0 + float(offset)
+            ledger.touch_api_token_last_used(tok_id, used_at=1000.0 + float(offset))
+
+        assert flush_calls == 1
+
+        # Crossing the 60s debounce window triggers one batched flush with latest timestamp.
+        mono_clock[0] = 161.0
+        ledger.touch_api_token_last_used(tok_id, used_at=1061.0)
+        rows2 = await ledger.list_api_tokens()
+        assert flush_calls == 2
+        assert rows2[0]["last_used_at"] == 1061.0
+
+        # A subsequent hit within the new 60s window stays queued until close() flushes it.
+        mono_clock[0] = 165.0
+        ledger.touch_api_token_last_used(tok_id, used_at=1065.0)
+        assert flush_calls == 2
+    finally:
+        ledger.close()
+
+    assert flush_calls == 3
+    ro = sqlite3.connect(db_path)
+    try:
+        stored = ro.execute(
+            "SELECT last_used_at FROM api_tokens WHERE token_id = ?",
+            (tok_id,),
+        ).fetchone()
+        assert stored is not None and float(stored[0]) == 1065.0
+    finally:
+        ro.close()
+
+
+async def test_snapshot_ro_watermark_reap_skip_and_batched_shared_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = str(tmp_path / "batched_ro.db")
+    clock = [1000.0]
+    monkeypatch.setattr(quota_ledger_mod.time, "time", lambda: clock[0])
+
+    ledger = QuotaLedger(sqlite_path=db_path, lease_ttl_seconds=10.0)
+    try:
+        # Verify partial index for HALF_OPEN probes exists.
+        idx_sql = ledger._executor.submit(
+            lambda: ledger._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_circuit_breakers_half_open'"
+            ).fetchone()
+        ).result()
+        assert idx_sql is not None
+        assert "HALF_OPEN" in str(idx_sql[0])
+
+        accounts = [
+            AccountSlot(
+                id="gemini-low-prio",
+                provider="gemini",
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                api_key="AIzaSharedLowPrio",
+                quota_group="shared-group",
+                priority=5,
+            ),
+            AccountSlot(
+                id="gemini-high-prio",
+                provider="gemini",
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                api_key="AIzaSharedHighPrio",
+                quota_group="shared-group",
+                priority=1,
+            ),
+            AccountSlot(
+                id="gemini-second-group",
+                provider="gemini",
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                api_key="AIzaOtherGroupKey",
+                quota_group="other-group",
+                priority=1,
+            ),
+        ]
+        cfg = _make_config(accounts, sqlite_path=db_path)
+        targets = [("gemini", "models/gemini-4-hydrogen")]
+
+        run_db_calls = 0
+        orig_run_db = ledger._run_db
+
+        async def _spy_run_db(fn):
+            nonlocal run_db_calls
+            run_db_calls += 1
+            return await orig_run_db(fn)
+
+        monkeypatch.setattr(ledger, "_run_db", _spy_run_db)
+
+        # Idle snapshot() must skip BEGIN IMMEDIATE (_run_db) completely.
+        snap_idle = await ledger.snapshot(cfg)
+        assert run_db_calls == 0
+        assert snap_idle["account_count"] == 3
+
+        # Trace SQL during acquire_next_lease to verify batched queries instead of 5*K point queries.
+        traced_sql: list[str] = []
+        ledger._executor.submit(lambda: ledger._conn.set_trace_callback(traced_sql.append)).result()
+        try:
+            lease1 = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=100)
+        finally:
+            ledger._executor.submit(lambda: ledger._conn.set_trace_callback(None)).result()
+
+        assert lease1 is not None
+        assert lease1.account.id == "gemini-high-prio"
+        assert ledger._next_lease_expiry_ts == 1010.0
+
+        select_queries = [q for q in traced_sql if q.lstrip().upper().startswith("SELECT")]
+        # 5 batch SELECTs (cooldowns, circuit_breakers, daily_usage, inflight_leases, gcra_state), NOT 5*3=15.
+        assert len(select_queries) == 5
+
+        # Before lease expiry, snapshot() skips _run_db & _reap_expired_sync in O(1).
+        clock[0] = 1005.0
+        reap_spy_calls = 0
+        orig_reap = ledger._reap_expired_sync
+
+        def _spy_reap(now_ts, cfg_arg, evs):
+            nonlocal reap_spy_calls
+            reap_spy_calls += 1
+            return orig_reap(now_ts, cfg_arg, evs)
+
+        monkeypatch.setattr(ledger, "_reap_expired_sync", _spy_reap)
+
+        run_db_before = run_db_calls
+        snap_active = await ledger.snapshot(cfg)
+        assert run_db_calls == run_db_before
+        assert reap_spy_calls == 0
+        assert snap_active["accounts"][1]["models"]["models/gemini-4-hydrogen"]["in_flight"] == 1
+
+        # Next acquire before expiry calls _reap_expired_sync which skips DB scans in O(1).
+        traced_before_exp: list[str] = []
+        ledger._executor.submit(lambda: ledger._conn.set_trace_callback(traced_before_exp.append)).result()
+        try:
+            lease2 = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=100)
+        finally:
+            ledger._executor.submit(lambda: ledger._conn.set_trace_callback(None)).result()
+
+        assert lease2 is not None
+        assert lease2.account.quota_group == "other-group"
+        assert reap_spy_calls == 1
+        assert not any("expires_at <=" in q for q in traced_before_exp)
+
+        # After lease expiry, snapshot() triggers one reap pass and updates watermark back to inf after commit.
+        clock[0] = 1015.0
+        snap_reaped = await ledger.snapshot(cfg)
+        assert reap_spy_calls == 2
+        assert snap_reaped["accounts"][1]["models"]["models/gemini-4-hydrogen"]["in_flight"] == 0
+        assert ledger._next_lease_expiry_ts == float("inf")
+
+        # Subsequent snapshot when nothing is due skips _run_db again.
+        run_db_after_reap = run_db_calls
+        clock[0] = 1020.0
+        await ledger.snapshot(cfg)
+        assert run_db_calls == run_db_after_reap
+    finally:
+        ledger.close()
+
+
+
+async def test_cross_provider_acquire_and_peak_ewma_cold_baseline() -> None:
+    """Test global cross-provider scoring, PeakEWMA asymmetry, cold TTFT baseline, and prefix preservation."""
+    accounts = [
+        AccountSlot(
+            id="gemini-0",
+            provider="gemini",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            api_key="AIzaCrossProvider01",
+            quota_group="gemini-proj-0",
+            priority=5,
+        ),
+        AccountSlot(
+            id="nvidia-0",
+            provider="nvidia",
+            base_url="https://nvidia.mock/v1",
+            api_key="nvapi-cross-provider-01",
+            quota_group="nvidia-proj-0",
+            priority=1,
+        ),
+    ]
+
+    cfg = _make_config(accounts)
+    ledger = QuotaLedger(sqlite_path=":memory:")
+    try:
+        # 1. Cross-provider acquire: even when gemini appears first in targets,
+        # higher-priority (priority=1) idle nvidia must outrank priority=5 gemini globally.
+        targets = [
+            ("gemini", "models/gemini-3.5-flash-lite"),
+            ("nvidia", "meta/llama-3.3-70b-instruct"),
+        ]
+        lease = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=100)
+        assert lease is not None
+        assert lease.account.provider == "nvidia"
+        assert lease.account.id == "nvidia-0"
+
+        # Acquire a second concurrent lease -> falls over to gemini while nvidia is in_flight=1.
+        lease2 = await ledger.acquire_next_lease(
+            targets=targets,
+            config=cfg,
+            estimated_tokens=100,
+            excluded_pairs={(lease.account.id, lease.model)},
+        )
+        assert lease2 is not None
+        assert lease2.account.provider == "gemini"
+
+        # Commit both leases using valid keyword arguments (actual_tokens, ttft_ms).
+        await ledger.commit_success(lease, actual_tokens=50, ttft_ms=500.0)
+        await ledger.commit_success(lease2, actual_tokens=60, ttft_ms=300.0)
+
+        # 2. PeakEWMA asymmetry test: spike alpha=0.5 upward, slow alpha=0.2 downward.
+        key_gem = ("gemini", "gemini-proj-0", "models/gemini-3.5-flash-lite")
+        assert ledger._ttft_ewma_ms.get(key_gem) == 300.0
+
+        lease3 = await ledger.acquire_next_lease(
+            targets=[("gemini", "models/gemini-3.5-flash-lite")],
+            config=cfg,
+            estimated_tokens=100,
+        )
+        assert lease3 is not None
+        await ledger.commit_success(lease3, actual_tokens=50, ttft_ms=800.0)
+        ewma_after_spike = ledger._ttft_ewma_ms[key_gem]
+        assert abs(ewma_after_spike - 550.0) < 0.01
+
+        lease4 = await ledger.acquire_next_lease(
+            targets=[("gemini", "models/gemini-3.5-flash-lite")],
+            config=cfg,
+            estimated_tokens=100,
+        )
+        assert lease4 is not None
+        await ledger.commit_success(lease4, actual_tokens=50, ttft_ms=200.0)
+        ewma_after_recovery = ledger._ttft_ewma_ms[key_gem]
+        assert abs(ewma_after_recovery - 480.0) < 0.01
+
+        # 3. Cold TTFT baseline test: untested cold slots do NOT unfairly outrank fast warm slots.
+        cold_accounts = [
+            AccountSlot(
+                id="opencode-cold",
+                provider="opencode",
+                base_url="https://opencode.mock/inference/v1",
+                api_key="oc_sk_cold_test_01",
+                quota_group="opencode-proj-0",
+                priority=1,
+            ),
+            AccountSlot(
+                id="nvidia-warm-fast",
+                provider="nvidia",
+                base_url="https://nvidia.mock/v1",
+                api_key="nvapi-warm-fast-01",
+                quota_group="nvidia-fast-group",
+                priority=1,
+            ),
+        ]
+        cfg_cold = _make_config(cold_accounts)
+        # Seed nvidia-fast-group with fast 50ms TTFT on a separate ledger so ties come down to TTFT penalty.
+        ledger_cold = QuotaLedger(sqlite_path=":memory:")
+        try:
+            fast_targets = [("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b")]
+            warm_lease = await ledger_cold.acquire_next_lease(
+                targets=fast_targets, config=cfg_cold, estimated_tokens=50
+            )
+            assert warm_lease is not None
+            await ledger_cold.commit_success(warm_lease, actual_tokens=50, ttft_ms=50.0)
+
+            # Equalize RPD/last_used penalty cleanly via _score_bucket_from_state AND via equal priority acquire:
+            warm_score = ledger_cold._score_bucket_from_state(
+                provider="nvidia",
+                quota_group="nvidia-fast-group",
+                model="nvidia/nemotron-3.5-lightning-30b-a3b",
+                spec=cfg_cold.spec_for("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b"),
+                estimated_tokens=50,
+                now_ts=time.time(),
+                acct_cooldown=None,
+                cb={
+                    "state": "CLOSED",
+                    "consecutive_failures": 0,
+                    "open_until": 0.0,
+                    "reason": "",
+                    "probe_lease_id": None,
+                    "probe_expires_at": None,
+                },
+                daily_reqs=0,
+                in_flight=0,
+                gcra=(0.0, 0.0, 0.0),
+            )
+            cold_score = ledger_cold._score_bucket_from_state(
+                provider="opencode",
+                quota_group="opencode-proj-0",
+                model="qwen/qwen3-235b-a22b",
+                spec=cfg_cold.spec_for("opencode", "qwen/qwen3-235b-a22b"),
+                estimated_tokens=50,
+                now_ts=time.time(),
+                acct_cooldown=None,
+                cb={
+                    "state": "CLOSED",
+                    "consecutive_failures": 0,
+                    "open_until": 0.0,
+                    "reason": "",
+                    "probe_lease_id": None,
+                    "probe_expires_at": None,
+                },
+                daily_reqs=0,
+                in_flight=0,
+                gcra=(0.0, 0.0, 0.0),
+            )
+            assert warm_score[0] is True and cold_score[0] is True
+            warm_ttft_pen = warm_score[5]
+            cold_ttft_pen = cold_score[5]
+            assert warm_ttft_pen == round(50.0 / 10000.0, 4)
+            # Cold baseline enforces >= 200ms floor -> 0.0200 > 0.0050 (proven fast slot beats cold slot).
+            assert cold_ttft_pen >= 0.02
+            assert cold_ttft_pen > warm_ttft_pen
+
+            # Check median_warm calculation with existing warm entries (480ms and 500ms) on primary ledger.
+            warm_values = sorted(v for v in ledger._ttft_ewma_ms.values() if v > 0)
+            median_warm = warm_values[len(warm_values) // 2]
+            cold_primary = ledger._score_bucket_from_state(
+                provider="opencode",
+                quota_group="opencode-proj-0",
+                model="qwen/qwen3-235b-a22b",
+                spec=cfg_cold.spec_for("opencode", "qwen/qwen3-235b-a22b"),
+                estimated_tokens=50,
+                now_ts=time.time(),
+                acct_cooldown=None,
+                cb={
+                    "state": "CLOSED",
+                    "consecutive_failures": 0,
+                    "open_until": 0.0,
+                    "reason": "",
+                    "probe_lease_id": None,
+                    "probe_expires_at": None,
+                },
+                daily_reqs=0,
+                in_flight=0,
+                gcra=(0.0, 0.0, 0.0),
+            )
+            expected_pen = min(1.0, max(200.0, median_warm) / 10000.0)
+            assert abs(cold_primary[5] - round(expected_pen, 4)) < 0.001
+
+            # Explicit provider:model prefix boundary never crosses providers in ModelCatalog.resolve.
+            catalog = ModelCatalog()
+            explicit_targets = catalog.resolve("gemini:models/gemini-3.5-flash-lite", accounts)
+            assert explicit_targets == [("gemini", "models/gemini-3.5-flash-lite")]
+        finally:
+            ledger_cold.close()
+    finally:
+        ledger.close()

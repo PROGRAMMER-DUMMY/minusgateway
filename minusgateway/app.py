@@ -41,6 +41,7 @@ from minusgateway.security import (
     ClientPrincipal,
     MaxBodySizeMiddleware,
     build_hardened_async_client,
+    is_loopback_bind_host,
     normalize_token_constraints,
     scrub_secrets,
 )
@@ -503,6 +504,7 @@ def create_app(
             event_bus=event_bus,
         )
         ledger.apply_runtime_overrides_sync(resolved_config)
+        max_connections = max(1, int(resolved_config.server.http_max_connections))
         http_client = build_hardened_async_client(
             timeout=httpx.Timeout(
                 connect=10.0,
@@ -513,6 +515,8 @@ def create_app(
             allow_local=resolved_config.server.allow_local_providers,
             allowed_cidrs=resolved_config.server.allowed_local_cidrs,
             gateway_port=resolved_config.server.port,
+            max_connections=max_connections,
+            max_keepalive_connections=min(256, max_connections),
             transport=transport,
         )
         catalog = ModelCatalog(
@@ -524,6 +528,9 @@ def create_app(
             resolved_config.langfuse,
             known_secrets=[acc.api_key for acc in resolved_config.accounts],
             metrics=metrics,
+            allow_local=resolved_config.server.allow_local_providers,
+            gateway_port=resolved_config.server.port,
+            allowed_cidrs=resolved_config.server.allowed_local_cidrs,
         )
         runtime: GatewayRuntime | None = None
         try:
@@ -542,6 +549,7 @@ def create_app(
             key_store = ClientKeyStore(
                 client_keys=resolved_config.client_keys,
                 admin_keys=resolved_config.admin_keys,
+                allow_loopback_admin_fallback=is_loopback_bind_host(resolved_config.server.host),
                 dynamic_lookup=ledger.verify_and_record_dynamic_token_sync,
                 dynamic_touch=ledger.touch_api_token_last_used,
             )
@@ -705,39 +713,59 @@ def create_app(
         authorization: str | None = Header(default=None),
         x_api_key: str | None = Header(default=None),
     ) -> dict[str, Any]:
-        principal = try_verify_gateway_key(request, authorization, x_api_key)
+        principal = await asyncio.to_thread(
+            try_verify_gateway_key,
+            request,
+            authorization,
+            x_api_key,
+        )
         if principal is None:
             return {"status": "ok", "version": __version__}
 
         runtime: GatewayRuntime = request.app.state.runtime
         cfg = runtime.config
+        allowed_providers_set = (
+            set(principal.allowed_providers)
+            if principal.allowed_providers is not None
+            else None
+        )
         providers: dict[str, int] = {}
         for acc in cfg.accounts:
-            if acc.enabled:
+            if acc.enabled and (allowed_providers_set is None or acc.provider in allowed_providers_set):
                 providers[acc.provider] = providers.get(acc.provider, 0) + 1
+        visible_degraded = (
+            [item for item in cfg.degraded_providers if item.provider in allowed_providers_set]
+            if allowed_providers_set is not None
+            else cfg.degraded_providers
+        )
         catalog_payload = runtime.catalog.list_openai_payload(
             cfg.accounts,
             [],
             allowed_models=principal.allowed_models,
             allowed_providers=principal.allowed_providers,
+            config=cfg,
         )
         known_secrets = _collect_known_secrets(cfg)
+        include_admin_telemetry = principal.role == "admin" or not cfg.server.strict_admin_telemetry
         health_payload: dict[str, Any] = {
             "status": "ok",
             "version": __version__,
             "role": principal.role,
             "providers": providers,
-            "degraded_providers": _serialize_degraded_providers(
-                cfg.degraded_providers,
-                known_secrets=known_secrets,
-            ),
             "catalog_model_count": len(catalog_payload["data"]),
-            "uptime_seconds": round(max(0.0, time.monotonic() - runtime.metrics.started_at), 2),
-            "requests_total": runtime.metrics.total_requests,
-            "failovers_total": runtime.metrics.total_failovers,
-            "active_requests": runtime.active_requests,
-            "langfuse_enabled": runtime.telemetry.enabled,
         }
+        if include_admin_telemetry:
+            health_payload["degraded_providers"] = _serialize_degraded_providers(
+                visible_degraded,
+                known_secrets=known_secrets,
+            )
+            health_payload["uptime_seconds"] = round(
+                max(0.0, time.monotonic() - runtime.metrics.started_at), 2
+            )
+            health_payload["requests_total"] = runtime.metrics.total_requests
+            health_payload["failovers_total"] = runtime.metrics.total_failovers
+            health_payload["active_requests"] = runtime.active_requests
+            health_payload["langfuse_enabled"] = runtime.telemetry.enabled
         if (
             principal.allowed_models is not None
             or principal.allowed_providers is not None
@@ -756,9 +784,23 @@ def create_app(
             }
         return health_payload
 
-    @app.get("/metrics", dependencies=[Depends(verify_gateway_key)])
-    async def prometheus_metrics(request: Request) -> Response:
+    @app.get("/metrics")
+    async def prometheus_metrics(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
         runtime: GatewayRuntime = request.app.state.runtime
+        if runtime.config.server.strict_admin_telemetry and principal.role != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": {
+                        "message": "Admin privileges required for this endpoint.",
+                        "type": "authentication_error",
+                        "code": "admin_required",
+                    }
+                },
+            )
         if not runtime.config.server.metrics_enabled:
             raise HTTPException(
                 status_code=404,
@@ -808,6 +850,7 @@ def create_app(
             runtime.config.accounts,
             allowed_models=principal.allowed_models,
             allowed_providers=principal.allowed_providers,
+            config=runtime.config,
         )
         if entry is None:
             if (

@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from minusgateway.models import AccountSlot, CatalogModel, ProviderSpec
+from minusgateway.models import AccountSlot, CatalogModel, GatewayConfig, ProviderSpec
 from minusgateway.providers.registry import ProviderRegistry, resolve_provider_alias
 
 logger = logging.getLogger("minusgateway.catalog")
@@ -329,8 +329,14 @@ class ModelCatalog:
             if self._provider_models:
                 self._models = self._rebuild_merged_models()
 
-    def _serialize_model(self, entry: CatalogModel, active_providers: list[str]) -> dict[str, Any]:
-        return {
+    def _serialize_model(
+        self,
+        entry: CatalogModel,
+        active_providers: list[str],
+        *,
+        config: GatewayConfig | None = None,
+    ) -> dict[str, Any]:
+        result = {
             "id": entry.id,
             "object": "model",
             "created": entry.created,
@@ -338,6 +344,11 @@ class ModelCatalog:
             "providers": active_providers,
             **entry.metadata,
         }
+        if "context_window" not in result and config is not None:
+            provider = active_providers[0] if active_providers else ""
+            spec = config.spec_for(provider, entry.id)
+            result["context_window"] = spec.context_window
+        return result
 
     def resolve(
         self,
@@ -397,6 +408,7 @@ class ModelCatalog:
         *,
         allowed_models: Iterable[str] | None = None,
         allowed_providers: Iterable[str] | None = None,
+        config: GatewayConfig | None = None,
     ) -> dict[str, Any] | None:
         """Lookup a single model by exact id or models/{id} shorthand for GET /v1/models/{model_id:path}."""
         clean_id = model_id.strip()
@@ -426,7 +438,7 @@ class ModelCatalog:
             )
             allowed_active = [p for p, _ in filtered_pairs]
             if allowed_active:
-                return self._serialize_model(entry, allowed_active)
+                return self._serialize_model(entry, allowed_active, config=config)
         return None
 
     def list_openai_payload(
@@ -435,6 +447,7 @@ class ModelCatalog:
         fallback_models: Iterable[str],
         allowed_models: Iterable[str] | None = None,
         allowed_providers: Iterable[str] | None = None,
+        config: GatewayConfig | None = None,
     ) -> dict[str, Any]:
         """Serialize exposed model catalog in OpenAI /v1/models format with optional ACL filter."""
         available = {acc.provider for acc in accounts if acc.enabled}
@@ -454,7 +467,7 @@ class ModelCatalog:
                 allowed_active = [p for p, _ in filtered_pairs]
                 if not allowed_active:
                     continue
-                data.append(self._serialize_model(entry, allowed_active))
+                data.append(self._serialize_model(entry, allowed_active, config=config))
         else:
             for model_id in fallback_models:
                 provider = self._infer_provider(model_id, available) or "unknown"
@@ -466,14 +479,16 @@ class ModelCatalog:
                 )
                 if not filtered_pairs:
                     continue
-                data.append(
-                    {
-                        "id": model_id,
-                        "object": "model",
-                        "created": 1700000000,
-                        "owned_by": provider,
-                    }
-                )
+                fallback_entry: dict[str, Any] = {
+                    "id": model_id,
+                    "object": "model",
+                    "created": 1700000000,
+                    "owned_by": provider,
+                }
+                if config is not None:
+                    spec = config.spec_for(provider, model_id)
+                    fallback_entry["context_window"] = spec.context_window
+                data.append(fallback_entry)
         return {"object": "list", "data": data}
 
     def tracked_pairs(

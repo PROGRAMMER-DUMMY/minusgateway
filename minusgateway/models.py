@@ -109,6 +109,8 @@ class ServerSettings:
     allow_local_providers: bool = False
     allowed_local_cidrs: tuple[str, ...] = ()
     metrics_enabled: bool = True
+    strict_admin_telemetry: bool = False
+    http_max_connections: int = 512
 
 
 @dataclass(slots=True)

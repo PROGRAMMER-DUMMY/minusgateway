@@ -13,8 +13,9 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 from typing import Any, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 from pydantic import ValidationError
@@ -39,10 +40,16 @@ from minusgateway.models import (
 )
 from minusgateway.providers.base import ProviderAdapter
 from minusgateway.providers.registry import BUILTIN_ADAPTERS, ProviderRegistry
-from minusgateway.quota_ledger import QuotaLedger
+from minusgateway.quota_ledger import (
+    _API_TOKEN_PUBLIC_COLUMN_NAMES,
+    QuotaLedger,
+    serialize_token_row,
+    sqlite_ro_uri,
+)
 from minusgateway.security import (
     SSRFBlockedError,
     build_hardened_async_client,
+    is_loopback_bind_host,
     scrub_secrets,
     validate_provider_url,
 )
@@ -1008,10 +1015,26 @@ def _resolve_tui_base_url(cfg: GatewayConfig, url: str | None) -> str:
     return f"http://{connect_host}:{cfg.server.port}"
 
 
-def _resolve_tui_api_key(cfg: GatewayConfig, api_key: str | None) -> str | None:
+def _resolve_tui_api_key(
+    cfg: GatewayConfig,
+    api_key: str | None,
+    *,
+    base_url: str | None = None,
+) -> str | None:
     if api_key is not None:
         cleaned = api_key.strip()
-        return cleaned or None
+        if cleaned:
+            return cleaned
+    target_url = base_url if base_url is not None else _resolve_tui_base_url(cfg, None)
+    target_host = urlsplit(target_url).hostname or ""
+    if not is_loopback_bind_host(target_host):
+        raise typer.BadParameter(
+            f"Refusing to auto-forward local .env API keys to non-loopback URL '{target_url}'. "
+            "Pass --api-key explicitly for remote targets.",
+            param_hint="--api-key",
+        )
+    if api_key is not None:
+        return None
     if cfg.admin_keys:
         return sorted(cfg.admin_keys)[0]
     if cfg.client_keys:
@@ -1199,7 +1222,7 @@ def tui(
     """Launch the hybrid live/offline observability TUI dashboard."""
     cfg = load_config(config_path=config_path, env_path=env_path)
     resolved_url = _resolve_tui_base_url(cfg, url)
-    resolved_key = _resolve_tui_api_key(cfg, api_key)
+    resolved_key = None if offline else _resolve_tui_api_key(cfg, api_key, base_url=resolved_url)
     client = _build_tui_client(
         base_url=resolved_url,
         api_key=resolved_key,
@@ -1388,12 +1411,49 @@ async def _offline_create_token(
 
 
 async def _offline_list_tokens(sqlite_path: str) -> dict[str, Any]:
-    ledger = QuotaLedger(sqlite_path=sqlite_path)
+    if (
+        not sqlite_path
+        or sqlite_path == ":memory:"
+        or sqlite_path.startswith("file::memory:")
+        or "mode=memory" in sqlite_path
+    ):
+        return {"object": "list", "data": []}
+    if not sqlite_path.startswith("file:") and not Path(sqlite_path).exists():
+        return {"object": "list", "data": []}
+
+    ro_uri = sqlite_ro_uri(sqlite_path)
+    conn: sqlite3.Connection | None = None
     try:
-        rows = await ledger.list_api_tokens()
-        return {"object": "list", "data": rows}
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=1.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'"
+        ).fetchone()
+        if has_table is None:
+            return {"object": "list", "data": []}
+        existing_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(api_tokens)").fetchall()
+        }
+        selected_cols = [col for col in _API_TOKEN_PUBLIC_COLUMN_NAMES if col in existing_cols]
+        if not selected_cols:
+            return {"object": "list", "data": []}
+        now_ts = time.time()
+        rows = conn.execute(
+            f"""
+            SELECT {", ".join(selected_cols)}
+            FROM api_tokens
+            ORDER BY created_at DESC, rowid DESC
+            """
+        ).fetchall()
+        return {
+            "object": "list",
+            "data": [serialize_token_row(row, now_ts=now_ts) for row in rows],
+        }
     finally:
-        ledger.close()
+        if conn is not None:
+            conn.close()
 
 
 async def _offline_revoke_token(sqlite_path: str, token_id: str) -> dict[str, Any] | None:
@@ -1484,7 +1544,8 @@ def tokens_create(
     clean_allowed_providers = _normalize_cli_csv_flag(allowed_provider)
 
     cfg = load_config(config_path=config_path, env_path=env_path)
-    resolved_key = _resolve_tui_api_key(cfg, api_key)
+    base_url = _resolve_tui_base_url(cfg, url)
+    resolved_key = None if offline else _resolve_tui_api_key(cfg, api_key, base_url=base_url)
     known_secrets = _known_secrets_for_tokens_cli(cfg, resolved_key)
 
     try:
@@ -1504,7 +1565,6 @@ def tokens_create(
                 )
             )
         else:
-            base_url = _resolve_tui_base_url(cfg, url)
             request_payload: dict[str, Any] = {
                 "name": clean_name,
                 "lifetime": clean_lifetime,
@@ -1584,14 +1644,14 @@ def tokens_list(
 ) -> None:
     """List gateway API tokens without exposing secrets."""
     cfg = load_config(config_path=config_path, env_path=env_path)
-    resolved_key = _resolve_tui_api_key(cfg, api_key)
+    base_url = _resolve_tui_base_url(cfg, url)
+    resolved_key = None if offline else _resolve_tui_api_key(cfg, api_key, base_url=base_url)
     known_secrets = _known_secrets_for_tokens_cli(cfg, resolved_key)
 
     try:
         if offline:
             payload = asyncio.run(_offline_list_tokens(cfg.server.sqlite_path))
         else:
-            base_url = _resolve_tui_base_url(cfg, url)
             status_code, body = asyncio.run(
                 _tokens_http_request(
                     method="GET",
@@ -1674,7 +1734,8 @@ def tokens_revoke(
         raise typer.BadParameter("Token ID must not be blank.", param_hint="TOKEN_ID")
 
     cfg = load_config(config_path=config_path, env_path=env_path)
-    resolved_key = _resolve_tui_api_key(cfg, api_key)
+    base_url = _resolve_tui_base_url(cfg, url)
+    resolved_key = None if offline else _resolve_tui_api_key(cfg, api_key, base_url=base_url)
     known_secrets = _known_secrets_for_tokens_cli(cfg, resolved_key)
 
     try:
@@ -1685,7 +1746,6 @@ def tokens_revoke(
                 console.print(f"[red]Error revoking token: Token '{safe_id}' not found.[/red]")
                 raise typer.Exit(code=1)
         else:
-            base_url = _resolve_tui_base_url(cfg, url)
             encoded_id = quote(clean_token_id, safe="")
             status_code, body = asyncio.run(
                 _tokens_http_request(

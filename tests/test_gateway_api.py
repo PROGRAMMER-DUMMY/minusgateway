@@ -9,17 +9,30 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import re
+import socket
+import threading
+import time
 from typing import Any
 
 import httpx
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 import pytest
 
 from minusgateway import __version__
+import minusgateway.app as app_mod
 from minusgateway.app import create_app
 from minusgateway.catalog import ModelCatalog
 from minusgateway.config import load_config
-from minusgateway.models import GatewayConfig
-from minusgateway.security import SSRFBlockedError, build_hardened_async_client
+from minusgateway.models import GatewayConfig, LangfuseSettings, ServerSettings
+from minusgateway.security import (
+    SSRFBlockedError,
+    SSRFPinnedTransport,
+    SyncSSRFPinnedTransport,
+    build_hardened_async_client,
+    build_hardened_sync_client,
+)
+from minusgateway.telemetry import TelemetryRecorder
 
 MOCK_GEMINI_MODELS = [
     {"id": "models/gemini-3.5-flash-lite", "object": "model", "owned_by": "google"},
@@ -1028,5 +1041,386 @@ async def test_nim_alias_strict_prefix_error_headers_and_runtime_admin_controls(
             assert acc_map["nvidia-0"]["enabled"] is False
             assert acc_map["nvidia-0"]["priority"] == 4
             assert acc_map["nvidia-1"]["models"]["meta/llama-3.3-70b-instruct"]["rpm_limit"] == 17
+
+
+def test_sync_ssrf_pinned_transport_blocks_private_imds_dns_rebinding_and_self_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.bind(("127.0.0.1", 0))
+    server_sock.listen(4)
+    port = int(server_sock.getsockname()[1])
+    stop_event = threading.Event()
+
+    def _serve_once() -> None:
+        server_sock.settimeout(0.2)
+        while not stop_event.is_set():
+            try:
+                conn, _ = server_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.recv(4096)
+                body = b'{"ok":true}'
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                conn.sendall(resp)
+
+    srv_thread = threading.Thread(target=_serve_once, daemon=True)
+    srv_thread.start()
+    try:
+        with build_hardened_sync_client(
+            httpx.Timeout(3.0, connect=2.0),
+            allow_local=True,
+            gateway_port=port + 1,
+        ) as ok_client:
+            assert ok_client.trust_env is False
+            assert ok_client.follow_redirects is False
+            assert isinstance(ok_client._transport, SyncSSRFPinnedTransport)
+            resp = ok_client.get(f"http://127.0.0.1:{port}/ping")
+            assert resp.status_code == 200
+            assert resp.json() == {"ok": True}
+
+        with build_hardened_sync_client(
+            httpx.Timeout(3.0, connect=2.0),
+            allow_local=True,
+            gateway_port=port,
+        ) as self_port_client:
+            with pytest.raises(SSRFBlockedError):
+                self_port_client.get(f"http://127.0.0.1:{port}/ping")
+
+        with build_hardened_sync_client(
+            httpx.Timeout(2.0, connect=1.0),
+            allow_local=False,
+        ) as strict_client:
+            for blocked_url in (
+                "http://169.254.169.254/latest/meta-data",
+                "https://10.0.0.1/v1/models",
+                f"http://127.0.0.1:{port}/ping",
+            ):
+                with pytest.raises(SSRFBlockedError):
+                    strict_client.get(blocked_url)
+
+            def _rebound_getaddrinfo(
+                host: str,
+                target_port: Any,
+                family: int = 0,
+                type: int = 0,
+                proto: int = 0,
+                flags: int = 0,
+            ) -> list[Any]:
+                if host == "rebind.example":
+                    return [
+                        (
+                            socket.AF_INET,
+                            socket.SOCK_STREAM,
+                            socket.IPPROTO_TCP,
+                            "",
+                            ("169.254.169.254", int(target_port)),
+                        )
+                    ]
+                if host == "mixed.example":
+                    return [
+                        (
+                            socket.AF_INET,
+                            socket.SOCK_STREAM,
+                            socket.IPPROTO_TCP,
+                            "",
+                            ("93.184.216.34", int(target_port)),
+                        ),
+                        (
+                            socket.AF_INET,
+                            socket.SOCK_STREAM,
+                            socket.IPPROTO_TCP,
+                            "",
+                            ("10.0.0.5", int(target_port)),
+                        ),
+                    ]
+                return []
+
+            monkeypatch.setattr(socket, "getaddrinfo", _rebound_getaddrinfo)
+            with pytest.raises(SSRFBlockedError):
+                strict_client.get("https://rebind.example/v1/models")
+            with pytest.raises(SSRFBlockedError):
+                strict_client.get("https://mixed.example/v1/models")
+    finally:
+        stop_event.set()
+        server_sock.close()
+        srv_thread.join(timeout=2.0)
+
+
+async def test_telemetry_recorder_aclose_bounded_and_otlp_transport_hardened() -> None:
+    release_flush = threading.Event()
+    flush_entered = threading.Event()
+
+    class _BlockingLangfuseClient:
+        def flush(self) -> None:
+            flush_entered.set()
+            release_flush.wait(timeout=10.0)
+
+        def shutdown(self) -> None:
+            flush_entered.set()
+            release_flush.wait(timeout=10.0)
+
+    rec_hung = TelemetryRecorder(LangfuseSettings(enabled=False))
+    rec_hung._client = _BlockingLangfuseClient()  # type: ignore[assignment]
+
+    started = time.monotonic()
+    try:
+        await rec_hung.aclose(timeout=0.25, final_exit=True)
+        elapsed = time.monotonic() - started
+        assert flush_entered.is_set()
+        assert elapsed < 1.0
+    finally:
+        release_flush.set()
+
+    rec_ssrf = TelemetryRecorder(
+        LangfuseSettings(
+            enabled=True,
+            public_key="pk-lf-t011-ssrf-check",
+            secret_key="sk-lf-t011-ssrf-check",
+            base_url="http://169.254.169.254",
+            capture_content=False,
+        ),
+        allow_local=False,
+        gateway_port=8000,
+    )
+    try:
+        assert rec_ssrf.enabled is True
+        assert rec_ssrf._http_client is not None
+        assert rec_ssrf._http_client.trust_env is False
+        assert isinstance(rec_ssrf._http_client._transport, SyncSSRFPinnedTransport)
+        assert rec_ssrf.tracer_provider is not None
+
+        mem_exp = InMemorySpanExporter()
+        rec_ssrf.tracer_provider.add_span_processor(SimpleSpanProcessor(mem_exp))
+        rec_ssrf.record_generation(
+            name="chat.completions",
+            requested_model="m",
+            resolved_model="m",
+            provider="gemini",
+            account_id="gemini-0",
+            quota_group="g0",
+            input_payload=None,
+            output_payload=None,
+            prompt_tokens=1,
+            completion_tokens=1,
+            total_tokens=2,
+            latency_ms=10.0,
+            ttft_ms=None,
+            attempts=1,
+            stream=False,
+            error=None,
+        )
+        rec_ssrf._drain_queue_sync()
+        finished_spans = mem_exp.get_finished_spans()
+        assert len(finished_spans) == 1
+
+        langfuse_proc = rec_ssrf.tracer_provider._active_span_processor._span_processors[0]  # type: ignore[union-attr]
+        otlp_exporter = langfuse_proc.span_exporter._exporter  # type: ignore[attr-defined]
+        otlp_transport = otlp_exporter._client._transport  # type: ignore[attr-defined]
+        direct_res = otlp_transport.request(
+            "POST",
+            "http://169.254.169.254/api/public/otel/v1/traces",
+            data=b"{}",
+        )
+        assert isinstance(direct_res.error, SSRFBlockedError)
+        export_start = time.monotonic()
+        otlp_result = langfuse_proc.span_exporter.export(finished_spans)  # type: ignore[union-attr]
+        assert otlp_result == SpanExportResult.FAILURE
+        assert (time.monotonic() - export_start) < 1.0
+    finally:
+        await rec_ssrf.aclose(timeout=1.0, final_exit=True)
+
+
+async def test_health_off_loop_uncached_dynamic_token_scoping_and_non_loopback_keystore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_BASE_URL", raising=False)
+
+    non_loopback_env = tmp_path / "non_loopback.env"
+    non_loopback_env.write_text(
+        "\n".join(
+            [
+                'GATEWAY_HOST="0.0.0.0"',
+                'GATEWAY_API_KEY="mgw-remote-static"',
+                f'GATEWAY_SQLITE_PATH="{(tmp_path / "nonloopback.db").as_posix()}"',
+                'LANGFUSE_ENABLED="false"',
+                'GEMINI_API_URL="https://gemini.mock/v1beta/openai/"',
+                'GEMINI_API_KEYS="AIzaNonLoop0"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    non_loopback_cfg = load_config(config_path="gateway.yaml", env_path=non_loopback_env, process_env={})
+    assert non_loopback_cfg.server.host == "0.0.0.0"
+    assert non_loopback_cfg.admin_keys == set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        models_resp = _mock_models_route(request)
+        if models_resp is not None:
+            return models_resp
+        return httpx.Response(404)
+
+    non_loopback_app = create_app(config=non_loopback_cfg, transport=httpx.MockTransport(handler))
+    async with non_loopback_app.router.lifespan_context(non_loopback_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=non_loopback_app),
+            base_url="http://gateway.local",
+        ) as client:
+            remote_headers = {"Authorization": "Bearer mgw-remote-static"}
+            remote_health = await client.get("/health", headers=remote_headers)
+            assert remote_health.status_code == 200
+            assert remote_health.json()["role"] == "inference"
+            assert (await client.get("/v1/models", headers=remote_headers)).status_code == 200
+            assert (await client.get("/v1/quotas", headers=remote_headers)).status_code == 403
+            assert (await client.get("/v1/tokens", headers=remote_headers)).status_code == 403
+
+    loopback_env = tmp_path / "scoped_health.env"
+    loopback_env.write_text(
+        "\n".join(
+            [
+                'GATEWAY_API_KEY="mgw-admin-seed"',
+                'GATEWAY_ADMIN_KEYS="mgw-admin-seed"',
+                f'GATEWAY_SQLITE_PATH="{(tmp_path / "scoped_health.db").as_posix()}"',
+                'LANGFUSE_ENABLED="false"',
+                'GEMINI_API_URL="https://gemini.mock/v1beta/openai/"',
+                'GEMINI_API_KEYS="AIzaScoped0,AIzaScoped1"',
+                'NVIDIA_BASE_URL="https://nvidia.mock/v1"',
+                'NVIDIA_API_KEY="nvapi-scoped-0,nvapi-scoped-1"',
+                'CLOUDFLARE_API_KEY="cfut_degraded_scope"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    scoped_cfg = load_config(config_path="gateway.yaml", env_path=loopback_env, process_env={})
+    scoped_app = create_app(config=scoped_cfg, transport=httpx.MockTransport(handler))
+    admin_headers = {"Authorization": "Bearer mgw-admin-seed"}
+
+    async with scoped_app.router.lifespan_context(scoped_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=scoped_app),
+            base_url="http://gateway.local",
+        ) as client:
+            created_tok = await client.post(
+                "/v1/tokens",
+                headers=admin_headers,
+                json={
+                    "name": "gemini-only-health",
+                    "lifetime": "short",
+                    "role": "inference",
+                    "allowed_providers": ["gemini"],
+                },
+            )
+            assert created_tok.status_code == 201
+            tok_data = created_tok.json()
+            token_id = tok_data["token_id"]
+            token_secret = tok_data["token"]
+
+            # Evict token from in-memory cache so /health exercises SQLite dynamic_lookup off-loop.
+            with scoped_app.state.runtime.key_store._lock:
+                scoped_app.state.runtime.key_store._dynamic_tokens.pop(token_id, None)
+
+            main_thread_id = threading.get_ident()
+            verify_threads: list[int] = []
+            orig_try_verify = app_mod.try_verify_gateway_key
+
+            def _spy_try_verify(
+                request: Any,
+                authorization: str | None = None,
+                x_api_key: str | None = None,
+            ) -> Any:
+                verify_threads.append(threading.get_ident())
+                return orig_try_verify(request, authorization, x_api_key)
+
+            monkeypatch.setattr(app_mod, "try_verify_gateway_key", _spy_try_verify)
+
+            scoped_health = await client.get(
+                "/health",
+                headers={"Authorization": f"Bearer {token_secret}"},
+            )
+            assert scoped_health.status_code == 200
+            assert verify_threads and verify_threads[0] != main_thread_id
+            sdata = scoped_health.json()
+            assert sdata["role"] == "inference"
+            assert sdata["providers"] == {"gemini": 2}
+            assert sdata["degraded_providers"] == []
+            assert sdata["catalog_model_count"] == len(MOCK_GEMINI_MODELS)
+
+            admin_health = await client.get("/health", headers=admin_headers)
+            assert admin_health.status_code == 200
+            adata = admin_health.json()
+            assert adata["providers"] == {"gemini": 2, "nvidia": 2}
+            assert len(adata["degraded_providers"]) == 1
+            assert adata["degraded_providers"][0]["provider"] == "cloudflare"
+
+    strict_cfg = replace(
+        scoped_cfg,
+        client_keys={"mgw-admin-seed", "mgw-infer-strict"},
+        admin_keys={"mgw-admin-seed"},
+        server=replace(scoped_cfg.server, strict_admin_telemetry=True),
+    )
+    strict_app = create_app(config=strict_cfg, transport=httpx.MockTransport(handler))
+    async with strict_app.router.lifespan_context(strict_app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=strict_app),
+            base_url="http://gateway.local",
+        ) as client:
+            infer_headers = {"Authorization": "Bearer mgw-infer-strict"}
+            infer_health = await client.get("/health", headers=infer_headers)
+            assert infer_health.status_code == 200
+            ih = infer_health.json()
+            assert "providers" in ih
+            assert "catalog_model_count" in ih
+            assert "requests_total" not in ih
+            assert "failovers_total" not in ih
+            assert "active_requests" not in ih
+            assert "degraded_providers" not in ih
+            assert (await client.get("/metrics", headers=infer_headers)).status_code == 403
+
+            adm_health = await client.get("/health", headers=admin_headers)
+            assert adm_health.status_code == 200
+            assert "requests_total" in adm_health.json()
+            assert (await client.get("/metrics", headers=admin_headers)).status_code == 200
+
+
+async def test_http_pool_sizing_exceeds_uvicorn_limit_concurrency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    defaults = ServerSettings()
+    assert defaults.http_max_connections >= 512
+
+    async with build_hardened_async_client(timeout=httpx.Timeout(5.0)) as direct_client:
+        assert isinstance(direct_client._transport, SSRFPinnedTransport)
+        assert direct_client._transport._pool._max_connections >= 512
+
+    cfg = _build_test_config(tmp_path)
+    custom_cfg = replace(cfg, server=replace(cfg.server, http_max_connections=640))
+
+    async def _noop_ensure_fresh(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(ModelCatalog, "ensure_fresh", _noop_ensure_fresh)
+
+    app_default = create_app(config=cfg)
+    async with app_default.router.lifespan_context(app_default):
+        assert isinstance(app_default.state.http_client._transport, SSRFPinnedTransport)
+        assert app_default.state.http_client._transport._pool._max_connections >= 512
+
+    app_custom = create_app(config=custom_cfg)
+    async with app_custom.router.lifespan_context(app_custom):
+        assert isinstance(app_custom.state.http_client._transport, SSRFPinnedTransport)
+        assert app_custom.state.http_client._transport._pool._max_connections == 640
 
 

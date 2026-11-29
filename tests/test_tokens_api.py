@@ -7,14 +7,19 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import time
+import tomllib
 from typing import Any
 
 import httpx
 import pytest
+import typer
+from typer.testing import CliRunner
 
+import minusgateway.cli as cli_mod
 from minusgateway.app import create_app
 from minusgateway.config import load_config
 from minusgateway.models import GatewayConfig
+from minusgateway.security import ClientKeyStore, ClientPrincipal
 
 _FORBIDDEN_TOKEN_FIELDS = frozenset(
     {
@@ -515,3 +520,161 @@ async def test_scoped_token_acls_rpm_rpd_and_token_budget_enforcement(tmp_path: 
             assert rpm_denied.status_code == 429
             assert rpm_denied.json()["error"]["code"] == "token_rpm_exceeded"
             assert int(rpm_denied.headers.get("retry-after", "0")) >= 1
+
+
+def test_client_principal_defaults_fail_closed_and_keystore_loopback_fallback() -> None:
+    default_principal = ClientPrincipal(key_id="tok_default")
+    assert default_principal.role == "inference"
+
+    non_loopback_store = ClientKeyStore(
+        client_keys=["mgw-static-key"],
+        admin_keys=(),
+        allow_loopback_admin_fallback=False,
+    )
+    non_loopback_principal = non_loopback_store.verify("mgw-static-key")
+    assert non_loopback_principal is not None
+    assert non_loopback_principal.role == "inference"
+
+    loopback_store = ClientKeyStore(
+        client_keys=["mgw-static-key"],
+        admin_keys=(),
+        allow_loopback_admin_fallback=True,
+    )
+    loopback_principal = loopback_store.verify("mgw-static-key")
+    assert loopback_principal is not None
+    assert loopback_principal.role == "admin"
+
+    explicit_admin_store = ClientKeyStore(
+        client_keys=["mgw-infer-key", "mgw-admin-key"],
+        admin_keys=["mgw-admin-key"],
+        allow_loopback_admin_fallback=False,
+    )
+    infer_p = explicit_admin_store.verify("mgw-infer-key")
+    admin_p = explicit_admin_store.verify("mgw-admin-key")
+    assert infer_p is not None and infer_p.role == "inference"
+    assert admin_p is not None and admin_p.role == "admin"
+
+    empty_admin_entry_store = ClientKeyStore(
+        client_keys=["mgw-static-key"],
+        admin_keys=[""],
+        allow_loopback_admin_fallback=False,
+    )
+    empty_admin_p = empty_admin_entry_store.verify("mgw-static-key")
+    assert empty_admin_p is not None and empty_admin_p.role == "inference"
+
+
+def test_cli_refuses_remote_env_key_forwarding_without_explicit_api_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                'GATEWAY_API_KEY="mgw-local-client-secret"',
+                'GATEWAY_ADMIN_KEY="mgw-local-admin-secret"',
+                f'GATEWAY_SQLITE_PATH="{(tmp_path / "cli_remote.db").as_posix()}"',
+                'LANGFUSE_ENABLED="false"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(config_path="gateway.yaml", env_path=env_file, process_env={})
+
+    assert cli_mod._resolve_tui_api_key(cfg, None, base_url="http://127.0.0.1:8000") == "mgw-local-admin-secret"
+    assert cli_mod._resolve_tui_api_key(cfg, None, base_url="http://localhost:8000") == "mgw-local-admin-secret"
+    assert cli_mod._resolve_tui_api_key(cfg, None, base_url="http://[::1]:8000") == "mgw-local-admin-secret"
+    assert (
+        cli_mod._resolve_tui_api_key(
+            cfg,
+            "mgw-explicit-remote",
+            base_url="https://remote.example:8000",
+        )
+        == "mgw-explicit-remote"
+    )
+    for bad_url in (
+        "https://remote.example:8000",
+        "http://10.0.0.5:8000",
+        "http://127.0.0.1.evil.com:8000",
+    ):
+        with pytest.raises(typer.BadParameter):
+            cli_mod._resolve_tui_api_key(cfg, None, base_url=bad_url)
+
+    recorded_calls: list[dict[str, Any]] = []
+
+    async def fake_tokens_http_request(
+        *,
+        method: str,
+        base_url: str,
+        path: str,
+        api_key: str | None,
+        allowed_cidrs: tuple[str, ...],
+        json_body: dict[str, Any] | None = None,
+    ) -> tuple[int, Any]:
+        recorded_calls.append({"method": method, "base_url": base_url, "path": path, "api_key": api_key})
+        return 200, {"object": "list", "data": []}
+
+    monkeypatch.setattr(cli_mod, "_tokens_http_request", fake_tokens_http_request)
+    cli_runner = CliRunner()
+
+    for args in (
+        ["tokens", "list", "--url", "https://remote.example:8000", "--config-path", "gateway.yaml", "--env-path", str(env_file)],
+        ["tokens", "create", "--name", "test-tok", "--url", "https://remote.example:8000", "--config-path", "gateway.yaml", "--env-path", str(env_file)],
+        ["tokens", "revoke", "tok_abc123", "--url", "https://remote.example:8000", "--config-path", "gateway.yaml", "--env-path", str(env_file)],
+        ["tui", "--plain", "--url", "https://remote.example:8000", "--config-path", "gateway.yaml", "--env-path", str(env_file)],
+    ):
+        res = cli_runner.invoke(cli_mod.app, args)
+        assert res.exit_code != 0
+        assert "mgw-local-admin-secret" not in res.output
+        assert "mgw-local-client-secret" not in res.output
+
+    assert recorded_calls == []
+
+    explicit_res = cli_runner.invoke(
+        cli_mod.app,
+        [
+            "tokens",
+            "list",
+            "--url",
+            "https://remote.example:8000",
+            "--api-key",
+            "mgw-explicit-remote",
+            "--json",
+            "--config-path",
+            "gateway.yaml",
+            "--env-path",
+            str(env_file),
+        ],
+    )
+    assert explicit_res.exit_code == 0, explicit_res.output
+    assert recorded_calls[-1]["api_key"] == "mgw-explicit-remote"
+
+    loopback_res = cli_runner.invoke(
+        cli_mod.app,
+        [
+            "tokens",
+            "list",
+            "--url",
+            "http://127.0.0.1:8000",
+            "--json",
+            "--config-path",
+            "gateway.yaml",
+            "--env-path",
+            str(env_file),
+        ],
+    )
+    assert loopback_res.exit_code == 0, loopback_res.output
+    assert recorded_calls[-1]["api_key"] == "mgw-local-admin-secret"
+
+
+def test_packaging_license_and_starlette_cve_floor() -> None:
+    license_text = Path("LICENSE").read_text(encoding="utf-8")
+    assert "Apache License" in license_text
+    assert "Version 2.0, January 2004" in license_text
+    assert "\u2014" not in license_text
+    assert "\u2013" not in license_text
+
+    pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["license"] == "Apache-2.0"
+    assert "starlette>=1.0.1" in pyproject["project"]["dependencies"]

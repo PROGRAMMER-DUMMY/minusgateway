@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Counter, Gauge, Histogram, generate_latest
+
+MAX_METRIC_MODEL_SAMPLES = 512
+SAMPLE_WINDOW_LEN = 60
+MAX_FAILOVER_REASON_LABELS = 64
+_HTTP_REASON_RE = re.compile(r"^http_[1-5][0-9]{2}$")
+_FAILOVER_TOKEN_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 
 @dataclass(slots=True)
@@ -172,11 +179,43 @@ class GatewayMetrics:
             registry=self.registry,
         )
 
-        self._ttft_samples: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=60))
-        self._latency_samples: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=60))
+        self._max_model_samples = MAX_METRIC_MODEL_SAMPLES
+        self._max_failover_reasons = MAX_FAILOVER_REASON_LABELS
+        self._ttft_samples: OrderedDict[str, deque[float]] = OrderedDict()
+        self._latency_samples: OrderedDict[str, deque[float]] = OrderedDict()
+        self._seen_failover_reasons: set[str] = set()
         self.total_requests: int = 0
         self.total_failovers: int = 0
         self.started_at: float = time.monotonic()
+
+    def _append_bounded_sample(
+        self,
+        store: OrderedDict[str, deque[float]],
+        model: str,
+        value: float,
+    ) -> None:
+        buf = store.get(model)
+        if buf is None:
+            buf = deque(maxlen=SAMPLE_WINDOW_LEN)
+            store[model] = buf
+        else:
+            store.move_to_end(model)
+        buf.append(round(value, 2))
+        while len(store) > self._max_model_samples:
+            store.popitem(last=False)
+
+    def _normalize_failover_reason(self, reason: str) -> str:
+        cleaned = str(reason or "").strip().lower()
+        if not (_HTTP_REASON_RE.fullmatch(cleaned) or _FAILOVER_TOKEN_RE.fullmatch(cleaned)):
+            return "other"
+        if cleaned == "other":
+            return "other"
+        if cleaned in self._seen_failover_reasons:
+            return cleaned
+        if len(self._seen_failover_reasons) >= max(0, self._max_failover_reasons - 1):
+            return "other"
+        self._seen_failover_reasons.add(cleaned)
+        return cleaned
 
     def record_request(
         self,
@@ -212,10 +251,10 @@ class GatewayMetrics:
             outcome=outcome,
         ).observe(max(0.0, duration_ms / 1000.0))
 
-        self._latency_samples[model].append(round(duration_ms, 2))
+        self._append_bounded_sample(self._latency_samples, model, duration_ms)
         if ttft_ms is not None:
             self.ttft_hist.labels(provider=provider, model=label_model).observe(max(0.0, ttft_ms / 1000.0))
-            self._ttft_samples[model].append(round(ttft_ms, 2))
+            self._append_bounded_sample(self._ttft_samples, model, ttft_ms)
 
         if prompt_tokens > 0:
             self.tokens_counter.labels(provider=provider, model=label_model, token_type="prompt").inc(prompt_tokens)
@@ -225,8 +264,10 @@ class GatewayMetrics:
             )
 
     def record_failover(self, *, provider: str, reason: str) -> None:
+        """Increment total failovers and bounded-cardinality Prometheus failover counter."""
         self.total_failovers += 1
-        self.failovers_counter.labels(provider=provider, reason=reason).inc()
+        safe_reason = self._normalize_failover_reason(reason)
+        self.failovers_counter.labels(provider=provider, reason=safe_reason).inc()
 
     def model_latency_summary(self, model: str) -> dict[str, Any]:
         """Return rolling p50/p95 and raw sparkline samples for TUI display."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any
 
 import pytest
@@ -12,6 +13,7 @@ from typer.testing import CliRunner
 
 import minusgateway.cli as cli_mod
 from minusgateway.cli import app
+from minusgateway.quota_ledger import QuotaLedger
 
 runner = CliRunner()
 
@@ -378,3 +380,95 @@ def test_tokens_cli_supports_limits_and_scope_flags(tmp_path: Path) -> None:
     assert data["rpm_limit"] == 10
     assert data["rpd_limit"] == 200
     assert data["max_tokens_budget"] == 50000
+
+
+def test_tokens_list_offline_reads_ro_without_ddl_or_creating_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = (tmp_path / "missing_tokens.db").resolve()
+    env_file = _write_cli_tokens_env(tmp_path, db_name="missing_tokens.db")
+    base_args = ["--config-path", "gateway.yaml", "--env-path", str(env_file)]
+
+    # 1) Missing SQLite file returns empty list without creating a new DB file.
+    missing_res = runner.invoke(app, ["tokens", "list", "--offline", "--json", *base_args])
+    assert missing_res.exit_code == 0, missing_res.output
+    assert json.loads(missing_res.stdout) == {"object": "list", "data": []}
+    assert not db_path.exists()
+
+    # 2) Existing DB without api_tokens table returns empty list without running DDL.
+    empty_conn = sqlite3.connect(str(db_path))
+    try:
+        empty_conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        empty_conn.commit()
+    finally:
+        empty_conn.close()
+
+    no_table_res = runner.invoke(app, ["tokens", "list", "--offline", "--json", *base_args])
+    assert no_table_res.exit_code == 0, no_table_res.output
+    assert json.loads(no_table_res.stdout) == {"object": "list", "data": []}
+
+    verify_conn = sqlite3.connect(str(db_path))
+    try:
+        has_api_tokens = verify_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'api_tokens'"
+        ).fetchone()
+        assert has_api_tokens is None
+    finally:
+        verify_conn.close()
+
+    # 3) Legacy v2 api_tokens table lacking newer columns works in pure RO mode.
+    v2_path = (tmp_path / "v2_ro.db").resolve()
+    v2_env = _write_cli_tokens_env(tmp_path, db_name="v2_ro.db")
+    v2_conn = sqlite3.connect(str(v2_path))
+    try:
+        v2_conn.execute(
+            """
+            CREATE TABLE api_tokens (
+                token_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                lifetime_kind TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                ttl_seconds INTEGER,
+                created_at REAL NOT NULL,
+                expires_at REAL,
+                revoked_at REAL,
+                last_used_at REAL,
+                created_by TEXT NOT NULL
+            ) STRICT
+            """
+        )
+        v2_conn.execute(
+            """
+            INSERT INTO api_tokens (
+                token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
+                ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by
+            ) VALUES (
+                'tok_v2ro01', 'legacy-ro', 'inference', 'long', 'mgw_live_tok_...9999',
+                'salt_secret', 'hash_secret', NULL, 100.0, NULL, NULL, NULL, 'cli-offline'
+            )
+            """
+        )
+        v2_conn.commit()
+    finally:
+        v2_conn.close()
+
+    class _ForbidQuotaLedger:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            raise AssertionError("QuotaLedger must not be instantiated for offline RO list")
+
+    monkeypatch.setattr(cli_mod, "QuotaLedger", _ForbidQuotaLedger)
+    ro_res = runner.invoke(
+        app,
+        ["tokens", "list", "--offline", "--json", "--config-path", "gateway.yaml", "--env-path", str(v2_env)],
+    )
+    assert ro_res.exit_code == 0, ro_res.output
+    payload = json.loads(ro_res.stdout)
+    assert len(payload["data"]) == 1
+    assert payload["data"][0]["token_id"] == "tok_v2ro01"
+    assert payload["data"][0]["name"] == "legacy-ro"
+    assert "salt_secret" not in ro_res.stdout
+    assert "hash_secret" not in ro_res.stdout
