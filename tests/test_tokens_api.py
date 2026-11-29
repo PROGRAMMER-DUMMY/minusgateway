@@ -372,3 +372,146 @@ async def test_self_hosted_font_routes_csp_and_traversal_protection(tmp_path: Pa
             ):
                 bad_resp = await client.get(bad_path)
                 assert bad_resp.status_code == 404
+
+
+async def test_scoped_token_acls_rpm_rpd_and_token_budget_enforcement(tmp_path: Path) -> None:
+    cfg = _build_tokens_config(tmp_path, sqlite_name="scoped.db")
+    cfg = replace(
+        cfg,
+        accounts=[
+            *cfg.accounts,
+            cfg.accounts[0].__class__(
+                id="nvidia-0",
+                provider="nvidia",
+                base_url="https://nim.mock/v1",
+                api_key="nvapi-scoped-0",
+                quota_group="nvidia-proj-0",
+                priority=1,
+                source_var="NVIDIA_API_KEY",
+            ),
+        ],
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            if "nim.mock" in str(request.url):
+                return httpx.Response(
+                    200,
+                    json={"object": "list", "data": [{"id": "meta/llama-3.3-70b-instruct", "owned_by": "nvidia"}]},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {"id": "models/gemini-2.5-flash", "owned_by": "google"},
+                        {"id": "models/gemini-3.5-flash-lite", "owned_by": "google"},
+                    ],
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-scoped",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "scoped ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 15, "total_tokens": 25},
+            },
+        )
+
+    app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    admin_headers = {"Authorization": "Bearer mgw-admin-bootstrap-key"}
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://gateway.local",
+        ) as client:
+            scoped_res = await client.post(
+                "/v1/tokens",
+                headers=admin_headers,
+                json={
+                    "name": "gemini-flash-only-rpm2",
+                    "role": "inference",
+                    "lifetime": "short",
+                    "ttl_seconds": 600,
+                    "allowed_providers": ["gemini"],
+                    "allowed_models": ["models/gemini-2.5-flash"],
+                    "rpm_limit": 2,
+                    "rpd_limit": 5,
+                    "max_tokens_budget": 30,
+                },
+            )
+            assert scoped_res.status_code == 201
+            scoped_tok = scoped_res.json()["token"]
+            scoped_headers = {"Authorization": f"Bearer {scoped_tok}"}
+
+            # Catalog filtering strictly matches allowed models & providers
+            models_list = await client.get("/v1/models", headers=scoped_headers)
+            assert models_list.status_code == 200
+            assert [m["id"] for m in models_list.json()["data"]] == ["models/gemini-2.5-flash"]
+
+            # Disallowed provider or model returns 403 cleanly
+            blocked_prov = await client.post(
+                "/v1/chat/completions",
+                headers=scoped_headers,
+                json={"model": "meta/llama-3.3-70b-instruct", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert blocked_prov.status_code == 403
+            assert blocked_prov.json()["error"]["code"] == "provider_not_allowed"
+
+            blocked_model = await client.post(
+                "/v1/chat/completions",
+                headers=scoped_headers,
+                json={"model": "models/gemini-3.5-flash-lite", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert blocked_model.status_code == 403
+            assert blocked_model.json()["error"]["code"] == "model_not_allowed"
+
+            # Request 1 uses 25/30 budget tokens (succeeds), Request 2 uses 25 more -> next blocked by budget!
+            ok1 = await client.post(
+                "/v1/chat/completions",
+                headers=scoped_headers,
+                json={"model": "gemini-2.5-flash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert ok1.status_code == 200
+            ok2 = await client.post(
+                "/v1/chat/completions",
+                headers=scoped_headers,
+                json={"model": "models/gemini-2.5-flash", "messages": [{"role": "user", "content": "hi2"}]},
+            )
+            assert ok2.status_code == 200
+
+            budget_blocked = await client.post(
+                "/v1/chat/completions",
+                headers=scoped_headers,
+                json={"model": "models/gemini-2.5-flash", "messages": [{"role": "user", "content": "hi3"}]},
+            )
+            assert budget_blocked.status_code == 429
+            assert budget_blocked.json()["error"]["code"] == "token_budget_exceeded"
+
+            # Separate RPM=1 token triggers token_rpm_exceeded with Retry-After header
+            rpm_tok_res = await client.post(
+                "/v1/tokens",
+                headers=admin_headers,
+                json={"name": "rpm1", "role": "inference", "lifetime": "short", "ttl_seconds": 300, "rpm_limit": 1},
+            )
+            assert rpm_tok_res.status_code == 201
+            rpm_headers = {"Authorization": f"Bearer {rpm_tok_res.json()['token']}"}
+            assert (
+                await client.post(
+                    "/v1/chat/completions",
+                    headers=rpm_headers,
+                    json={"model": "models/gemini-2.5-flash", "messages": [{"role": "user", "content": "1"}]},
+                )
+            ).status_code == 200
+            rpm_denied = await client.post(
+                "/v1/chat/completions",
+                headers=rpm_headers,
+                json={"model": "models/gemini-2.5-flash", "messages": [{"role": "user", "content": "2"}]},
+            )
+            assert rpm_denied.status_code == 429
+            assert rpm_denied.json()["error"]["code"] == "token_rpm_exceeded"
+            assert int(rpm_denied.headers.get("retry-after", "0")) >= 1

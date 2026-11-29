@@ -339,3 +339,42 @@ def test_tokens_online_mode_create_list_revoke_and_error_handling(
         "ttl_seconds": 900,
     }
     assert all(c["api_key"] == "mgw-cli-admin-key" for c in recorded_calls)
+
+
+def test_tokens_cli_supports_limits_and_scope_flags(tmp_path: Path) -> None:
+    env_file = _write_cli_tokens_env(tmp_path, db_name="scoped_cli.db")
+    base_args = ["--config-path", "gateway.yaml", "--env-path", str(env_file)]
+
+    res = runner.invoke(
+        app,
+        [
+            "tokens",
+            "create",
+            "--name",
+            "cli-scoped",
+            "--lifetime",
+            "short",
+            "--ttl",
+            "1h",
+            "--allowed-provider",
+            "nvidia",
+            "--allowed-model",
+            "meta/llama-3.3-70b-instruct,z-ai/glm4.7",
+            "--rpm",
+            "10",
+            "--rpd",
+            "200",
+            "--budget-tokens",
+            "50000",
+            "--offline",
+            "--json",
+            *base_args,
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.stdout)
+    assert data["allowed_providers"] == ["nvidia"]
+    assert data["allowed_models"] == ["meta/llama-3.3-70b-instruct", "z-ai/glm4.7"]
+    assert data["rpm_limit"] == 10
+    assert data["rpd_limit"] == 200
+    assert data["max_tokens_budget"] == 50000

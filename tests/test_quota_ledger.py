@@ -184,13 +184,13 @@ async def test_sqlite_persists_rpd_cooldown_and_gcra_across_restart(tmp_path: Pa
 
     ledger1 = QuotaLedger(sqlite_path=db_path)
     try:
-        # Verify WAL and user_version == 2 via a separate read-only inspection connection.
+        # Verify WAL and user_version == SCHEMA_VERSION via a separate read-only inspection connection.
         ro = sqlite3.connect(db_path)
         try:
             mode = ro.execute("PRAGMA journal_mode").fetchone()[0]
             version = ro.execute("PRAGMA user_version").fetchone()[0]
             assert str(mode).lower() == "wal"
-            assert int(version) == 2
+            assert int(version) == quota_ledger_mod.SCHEMA_VERSION
         finally:
             ro.close()
 
@@ -303,7 +303,7 @@ async def test_v1_schema_migration_adds_provider_and_strict_tables(tmp_path: Pat
 
         check = sqlite3.connect(db_path)
         try:
-            assert int(check.execute("PRAGMA user_version").fetchone()[0]) == 2
+            assert int(check.execute("PRAGMA user_version").fetchone()[0]) == quota_ledger_mod.SCHEMA_VERSION
             cols = {row[1] for row in check.execute("PRAGMA table_info(daily_usage)").fetchall()}
             assert "provider" in cols
             old_cooldowns = check.execute(
@@ -724,6 +724,124 @@ async def test_gcra_cold_bucket_bypass_and_tpm_reconciliation(monkeypatch) -> No
             targets=targets, config=cfg, estimated_tokens=1000
         )
         assert blocked_after_overage is None
+    finally:
+        ledger.close()
+
+
+async def test_two_nim_keys_load_balance_and_failover(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "nim_pool.db")
+    nim_accounts = [
+        AccountSlot(
+            id=f"nvidia-{i}",
+            provider="nvidia",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key=f"nvapi-test-{i}",
+            quota_group=f"nvidia-proj-{i}",
+            priority=1,
+            source_var="NVIDIA_API_KEY",
+        )
+        for i in range(2)
+    ]
+    cfg = _make_config(nim_accounts, sqlite_path=db_path)
+    targets = [("nvidia", "meta/llama-3.3-70b-instruct")]
+    ledger = QuotaLedger(sqlite_path=db_path)
+    try:
+        lease_a = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=100)
+        assert lease_a is not None
+        lease_b = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=100)
+        assert lease_b is not None
+        assert {lease_a.account.id, lease_b.account.id} == {"nvidia-0", "nvidia-1"}
+
+        await ledger.commit_success(lease_a, actual_tokens=100)
+        await ledger.commit_success(lease_b, actual_tokens=100)
+
+        await ledger.set_slot_override(config=cfg, account_id="nvidia-0", enabled=False)
+        lease_only_1 = await ledger.acquire_next_lease(targets=targets, config=cfg, estimated_tokens=100)
+        assert lease_only_1 is not None
+        assert lease_only_1.account.id == "nvidia-1"
+    finally:
+        ledger.close()
+
+
+async def test_v2_to_v3_migration_preserves_daily_usage_and_tokens(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "migrate_v2.db")
+    pt_date = quota_ledger_mod._pacific_date_str(time.time())
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE daily_usage (
+                provider TEXT NOT NULL,
+                quota_group TEXT NOT NULL,
+                model TEXT NOT NULL,
+                pt_date TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (provider, quota_group, model, pt_date)
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE api_tokens (
+                token_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('inference', 'admin')),
+                lifetime_kind TEXT NOT NULL CHECK(lifetime_kind IN ('short', 'long')),
+                token_prefix TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                ttl_seconds INTEGER,
+                created_at REAL NOT NULL,
+                expires_at REAL,
+                revoked_at REAL,
+                last_used_at REAL,
+                created_by TEXT NOT NULL
+            ) STRICT
+            """
+        )
+        conn.execute(
+            "INSERT INTO daily_usage (provider, quota_group, model, pt_date, requests, tokens) VALUES (?, ?, ?, ?, ?, ?)",
+            ("nvidia", "nvidia-proj-0", "meta/llama-3.3-70b-instruct", pt_date, 5, 1200),
+        )
+        conn.execute(
+            """
+            INSERT INTO api_tokens (
+                token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
+                ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by
+            ) VALUES ('tok_existing01', 'legacy-tok', 'admin', 'long', 'mgw_live_tok_...1234', 's', 'h', NULL, 100.0, NULL, NULL, NULL, 'bootstrap')
+            """
+        )
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+    finally:
+        conn.close()
+
+    ledger = QuotaLedger(sqlite_path=db_path)
+    try:
+        tokens = await ledger.list_api_tokens()
+        assert len(tokens) == 1
+        assert tokens[0]["token_id"] == "tok_existing01"
+        assert tokens[0]["tokens_used_total"] == 0
+        assert tokens[0]["requests_used_total"] == 0
+
+        nim_accounts = [
+            AccountSlot(
+                id="nvidia-0",
+                provider="nvidia",
+                base_url="https://integrate.api.nvidia.com/v1",
+                api_key="nvapi-0",
+                quota_group="nvidia-proj-0",
+            )
+        ]
+        snap = await ledger.snapshot(_make_config(nim_accounts, sqlite_path=db_path))
+        assert snap["accounts"][0]["models"]["meta/llama-3.3-70b-instruct"]["rpd_used"] == 5
+
+        ro = sqlite3.connect(db_path)
+        try:
+            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == 3
+        finally:
+            ro.close()
     finally:
         ledger.close()
 

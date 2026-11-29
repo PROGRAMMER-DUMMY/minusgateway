@@ -1341,6 +1341,18 @@ async def _tokens_http_request(
         return resp.status_code, body
 
 
+def _normalize_cli_csv_flag(values: list[str] | None) -> list[str] | None:
+    if not values:
+        return None
+    items: list[str] = []
+    for raw in values:
+        for part in str(raw).split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+    return items or None
+
+
 async def _offline_create_token(
     sqlite_path: str,
     *,
@@ -1348,6 +1360,11 @@ async def _offline_create_token(
     role: str,
     lifetime: str,
     ttl_seconds: int | None,
+    allowed_models: list[str] | None = None,
+    allowed_providers: list[str] | None = None,
+    rpm_limit: int | None = None,
+    rpd_limit: int | None = None,
+    max_tokens_budget: int | None = None,
 ) -> dict[str, Any]:
     ledger = QuotaLedger(sqlite_path=sqlite_path)
     try:
@@ -1357,6 +1374,11 @@ async def _offline_create_token(
             lifetime_kind=lifetime,
             ttl_seconds=ttl_seconds,
             created_by="cli-offline",
+            allowed_models=allowed_models,
+            allowed_providers=allowed_providers,
+            rpm_limit=rpm_limit,
+            rpd_limit=rpd_limit,
+            max_tokens_budget=max_tokens_budget,
         )
         created.pop("_auth_record", None)
         created["warning"] = "Copy this token now; it will not be shown again."
@@ -1404,6 +1426,21 @@ def tokens_create(
     role: str = typer.Option(
         "inference", "--role", help="Token permission role: 'inference' or 'admin'."
     ),
+    allowed_model: list[str] | None = typer.Option(
+        None, "--allowed-model", help="Optional allowed model ID (repeatable or comma-separated)."
+    ),
+    allowed_provider: list[str] | None = typer.Option(
+        None, "--allowed-provider", help="Optional allowed provider slug (repeatable or comma-separated)."
+    ),
+    rpm: int | None = typer.Option(
+        None, "--rpm", min=1, help="Optional per-token requests per minute limit."
+    ),
+    rpd: int | None = typer.Option(
+        None, "--rpd", min=1, help="Optional per-token requests per day limit."
+    ),
+    budget_tokens: int | None = typer.Option(
+        None, "--budget-tokens", min=1, help="Optional total token budget for this API token."
+    ),
     url: str | None = typer.Option(
         None, "--url", help="Gateway base URL (defaults to GATEWAY_HOST/GATEWAY_PORT)."
     ),
@@ -1443,6 +1480,8 @@ def tokens_create(
         )
 
     ttl_seconds = _parse_token_ttl(ttl, lifetime=clean_lifetime)
+    clean_allowed_models = _normalize_cli_csv_flag(allowed_model)
+    clean_allowed_providers = _normalize_cli_csv_flag(allowed_provider)
 
     cfg = load_config(config_path=config_path, env_path=env_path)
     resolved_key = _resolve_tui_api_key(cfg, api_key)
@@ -1457,10 +1496,31 @@ def tokens_create(
                     role=clean_role,
                     lifetime=clean_lifetime,
                     ttl_seconds=ttl_seconds,
+                    allowed_models=clean_allowed_models,
+                    allowed_providers=clean_allowed_providers,
+                    rpm_limit=rpm,
+                    rpd_limit=rpd,
+                    max_tokens_budget=budget_tokens,
                 )
             )
         else:
             base_url = _resolve_tui_base_url(cfg, url)
+            request_payload: dict[str, Any] = {
+                "name": clean_name,
+                "lifetime": clean_lifetime,
+                "role": clean_role,
+                "ttl_seconds": ttl_seconds,
+            }
+            if clean_allowed_models is not None:
+                request_payload["allowed_models"] = clean_allowed_models
+            if clean_allowed_providers is not None:
+                request_payload["allowed_providers"] = clean_allowed_providers
+            if rpm is not None:
+                request_payload["rpm_limit"] = rpm
+            if rpd is not None:
+                request_payload["rpd_limit"] = rpd
+            if budget_tokens is not None:
+                request_payload["max_tokens_budget"] = budget_tokens
             status_code, body = asyncio.run(
                 _tokens_http_request(
                     method="POST",
@@ -1468,12 +1528,7 @@ def tokens_create(
                     path="/v1/tokens",
                     api_key=resolved_key,
                     allowed_cidrs=cfg.server.allowed_local_cidrs,
-                    json_body={
-                        "name": clean_name,
-                        "lifetime": clean_lifetime,
-                        "role": clean_role,
-                        "ttl_seconds": ttl_seconds,
-                    },
+                    json_body=request_payload,
                 )
             )
             if status_code not in (200, 201) or not isinstance(body, dict):

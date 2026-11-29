@@ -11,11 +11,73 @@ from typing import Any
 import httpx
 
 from minusgateway.models import AccountSlot, CatalogModel, ProviderSpec
-from minusgateway.providers.registry import ProviderRegistry
+from minusgateway.providers.registry import ProviderRegistry, resolve_provider_alias
 
 logger = logging.getLogger("minusgateway.catalog")
 
 FAILURE_BACKOFF_SECONDS = 5.0
+
+
+def filter_targets_for_acl(
+    targets: list[tuple[str, str]],
+    *,
+    allowed_models: Iterable[str] | None = None,
+    allowed_providers: Iterable[str] | None = None,
+    registry: ProviderRegistry | None = None,
+    known_specs: Iterable[str] = (),
+) -> tuple[list[tuple[str, str]], str | None]:
+    """Filter candidate (provider, canonical_model) pairs against optional token ACLs.
+
+    Returns `(matching_targets, denial_reason)` where `denial_reason` is
+    `'provider_not_allowed'` or `'model_not_allowed'` when blocked, else `None`.
+    """
+    active_registry = registry or ProviderRegistry.builtin()
+    known = set(known_specs) | set(active_registry.specs_dict().keys())
+
+    filtered = list(targets)
+    if allowed_providers is not None:
+        allowed_prov_set = {
+            resolve_provider_alias(str(item), known)
+            for item in allowed_providers
+            if str(item).strip()
+        }
+        filtered = [pair for pair in filtered if pair[0].lower() in allowed_prov_set]
+        if not filtered:
+            return [], "provider_not_allowed"
+
+    if allowed_models is not None:
+        allowed_raw = [str(item).strip() for item in allowed_models if str(item).strip()]
+        model_matched: list[tuple[str, str]] = []
+        for prov, canonical_model in filtered:
+            canonical_norm = active_registry.normalize_model(prov, canonical_model)
+            canonical_bare = canonical_model.removeprefix("models/")
+            matched = False
+            for rule in allowed_raw:
+                if ":" in rule:
+                    rule_prov, rule_rest = rule.split(":", 1)
+                    resolved_rule_prov = resolve_provider_alias(rule_prov, known)
+                    if resolved_rule_prov == prov.lower() and rule_rest.strip():
+                        rule_norm = active_registry.normalize_model(prov, rule_rest.strip())
+                        if rule_norm == canonical_norm or rule_rest.strip() == canonical_model:
+                            matched = True
+                            break
+                    continue
+                rule_norm = active_registry.normalize_model(prov, rule)
+                if (
+                    rule == canonical_model
+                    or rule == canonical_bare
+                    or rule_norm == canonical_norm
+                    or rule.removeprefix("models/") == canonical_bare
+                ):
+                    matched = True
+                    break
+            if matched:
+                model_matched.append((prov, canonical_model))
+        if not model_matched:
+            return [], "model_not_allowed"
+        filtered = model_matched
+
+    return filtered, None
 
 
 class ModelCatalog:
@@ -288,11 +350,18 @@ class ModelCatalog:
         if not available_providers:
             return []
 
+        specs_source = providers if providers is not None else self._registry.specs_dict()
+        known_slugs = set(specs_source.keys()) | available_providers
+
         if ":" in requested_model:
             prefix, rest = requested_model.split(":", 1)
-            plower = prefix.lower()
-            if plower in available_providers and rest:
-                return [(plower, self._normalize_for_provider(plower, rest, providers))]
+            plower = resolve_provider_alias(prefix, known_slugs)
+            if plower in available_providers and rest.strip():
+                return [(plower, self._normalize_for_provider(plower, rest.strip(), providers))]
+            if plower in specs_source:
+                # Explicit known provider prefix without an enabled slot must not
+                # silently fall back to another provider.
+                return []
 
         if requested_model in self._models:
             entry = self._models[requested_model]
@@ -308,7 +377,6 @@ class ModelCatalog:
                 if matches:
                     return matches
 
-        specs_source = providers if providers is not None else self._registry.specs_dict()
         for prov in available_providers:
             spec = specs_source.get(prov)
             if spec and spec.required_prefix and not requested_model.startswith(spec.required_prefix):
@@ -322,7 +390,14 @@ class ModelCatalog:
             return []
         return [(inferred, self._normalize_for_provider(inferred, requested_model, providers))]
 
-    def get_model(self, model_id: str, accounts: list[AccountSlot]) -> dict[str, Any] | None:
+    def get_model(
+        self,
+        model_id: str,
+        accounts: list[AccountSlot],
+        *,
+        allowed_models: Iterable[str] | None = None,
+        allowed_providers: Iterable[str] | None = None,
+    ) -> dict[str, Any] | None:
         """Lookup a single model by exact id or models/{id} shorthand for GET /v1/models/{model_id:path}."""
         clean_id = model_id.strip()
         if not clean_id:
@@ -341,8 +416,17 @@ class ModelCatalog:
             if entry is None:
                 continue
             active = [p for p in entry.providers if p in available_providers]
-            if active:
-                return self._serialize_model(entry, active)
+            if not active:
+                continue
+            filtered_pairs, _ = filter_targets_for_acl(
+                [(p, entry.id) for p in active],
+                allowed_models=allowed_models,
+                allowed_providers=allowed_providers,
+                registry=self._registry,
+            )
+            allowed_active = [p for p, _ in filtered_pairs]
+            if allowed_active:
+                return self._serialize_model(entry, allowed_active)
         return None
 
     def list_openai_payload(
@@ -350,25 +434,38 @@ class ModelCatalog:
         accounts: list[AccountSlot],
         fallback_models: Iterable[str],
         allowed_models: Iterable[str] | None = None,
+        allowed_providers: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Serialize exposed model catalog in OpenAI /v1/models format with optional ACL filter."""
         available = {acc.provider for acc in accounts if acc.enabled}
-        allowed_set = set(allowed_models) if allowed_models is not None else None
         data: list[dict[str, Any]] = []
 
         if self._models:
             for entry in self._models.values():
-                if allowed_set is not None and entry.id not in allowed_set:
-                    continue
                 active_providers = [p for p in entry.providers if p in available]
                 if not active_providers:
                     continue
-                data.append(self._serialize_model(entry, active_providers))
+                filtered_pairs, _ = filter_targets_for_acl(
+                    [(p, entry.id) for p in active_providers],
+                    allowed_models=allowed_models,
+                    allowed_providers=allowed_providers,
+                    registry=self._registry,
+                )
+                allowed_active = [p for p, _ in filtered_pairs]
+                if not allowed_active:
+                    continue
+                data.append(self._serialize_model(entry, allowed_active))
         else:
             for model_id in fallback_models:
-                if allowed_set is not None and model_id not in allowed_set:
-                    continue
                 provider = self._infer_provider(model_id, available) or "unknown"
+                filtered_pairs, _ = filter_targets_for_acl(
+                    [(provider, model_id)],
+                    allowed_models=allowed_models,
+                    allowed_providers=allowed_providers,
+                    registry=self._registry,
+                )
+                if not filtered_pairs:
+                    continue
                 data.append(
                     {
                         "id": model_id,

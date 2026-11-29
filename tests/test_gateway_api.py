@@ -885,3 +885,148 @@ async def test_ssrf_pinned_transport_real_tcp_roundtrip_and_self_port_guard() ->
         await tcp_server.wait_closed()
 
 
+async def test_nim_alias_strict_prefix_error_headers_and_runtime_admin_controls(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    db_path = (tmp_path / "runtime_controls.db").resolve()
+    env_file.write_text(
+        "\n".join(
+            [
+                'GATEWAY_API_KEY="mgw-client-test"',
+                'GATEWAY_ADMIN_KEYS="mgw-admin-test"',
+                f'GATEWAY_SQLITE_PATH="{db_path.as_posix()}"',
+                'LANGFUSE_ENABLED="false"',
+                'GEMINI_API_URL="https://gemini.mock/v1beta/openai/"',
+                'GEMINI_API_KEYS="AIzaRuntime0"',
+                'NVIDIA_BASE_URL="https://nim.mock/v1"',
+                'NVIDIA_API_KEY="nvapi-nim-a"',
+                'NVIDIA_API_KEY="nvapi-nim-b"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    seen_tokens: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"object": "list", "data": [{"id": "meta/llama-3.3-70b-instruct", "owned_by": "nvidia"}]},
+            )
+        token = request.headers["Authorization"].replace("Bearer ", "")
+        body = json.loads(request.content.decode("utf-8"))
+        seen_tokens.append((token, body["model"]))
+        if body["model"] == "unknown-upstream-model":
+            return httpx.Response(404, json={"error": {"message": "Not found upstream"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-nim",
+                "object": "chat.completion",
+                "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": token}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7},
+            },
+        )
+
+    admin_headers = {"Authorization": "Bearer mgw-admin-test"}
+    client_headers = {"Authorization": "Bearer mgw-client-test"}
+
+    cfg = load_config(config_path="gateway.yaml", env_path=env_file, process_env={})
+    app = create_app(config=cfg, transport=httpx.MockTransport(handler))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.local"
+        ) as client:
+            # Explicit unconfigured provider prefix fails cleanly with 400 instead of falling back
+            unconf = await client.post(
+                "/v1/chat/completions",
+                headers=admin_headers,
+                json={"model": "openrouter:google/gemini-2.5-flash", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert unconf.status_code == 400
+            assert unconf.json()["error"]["code"] == "model_not_found"
+
+            # 'nim:' alias routes cleanly across nvidia-0 and nvidia-1 and strips prefix upstream
+            r1 = await client.post(
+                "/v1/chat/completions",
+                headers=admin_headers,
+                json={"model": "nim:meta/llama-3.3-70b-instruct", "messages": [{"role": "user", "content": "hi"}]},
+            )
+            r2 = await client.post(
+                "/v1/chat/completions",
+                headers=admin_headers,
+                json={"model": "nim:meta/llama-3.3-70b-instruct", "messages": [{"role": "user", "content": "hi2"}]},
+            )
+            assert r1.status_code == 200 and r2.status_code == 200
+            assert {r1.headers["x-gateway-account"], r2.headers["x-gateway-account"]} == {"nvidia-0", "nvidia-1"}
+            assert seen_tokens[:2] == [
+                (seen_tokens[0][0], "meta/llama-3.3-70b-instruct"),
+                (seen_tokens[1][0], "meta/llama-3.3-70b-instruct"),
+            ]
+
+            # 404 upstream preserves X-Gateway-* headers
+            err404 = await client.post(
+                "/v1/chat/completions",
+                headers=admin_headers,
+                json={"model": "nim:unknown-upstream-model", "messages": [{"role": "user", "content": "x"}]},
+            )
+            assert err404.status_code == 404
+            assert err404.headers["x-gateway-provider"] == "nvidia"
+            assert err404.headers["x-gateway-model"] == "unknown-upstream-model"
+
+            # Client key cannot mutate slots/limits/circuits
+            assert (
+                await client.patch("/v1/slots/nvidia-0", headers=client_headers, json={"enabled": False})
+            ).status_code == 403
+            assert (
+                await client.put("/v1/limits", headers=client_headers, json={"provider": "nvidia", "rpm": 12})
+            ).status_code == 403
+            assert (await client.post("/v1/circuits/reset", headers=client_headers, json={})).status_code == 403
+
+            # Admin can disable nvidia-0 and update limits + reset circuits, persisted across restart
+            patch_res = await client.patch(
+                "/v1/slots/nvidia-0",
+                headers=admin_headers,
+                json={"enabled": False, "priority": 4},
+            )
+            assert patch_res.status_code == 200
+            assert patch_res.json()["enabled"] is False
+            assert patch_res.json()["priority"] == 4
+
+            limit_res = await client.put(
+                "/v1/limits",
+                headers=admin_headers,
+                json={"provider": "nim", "model": "meta/llama-3.3-70b-instruct", "rpm": 17, "rpd": 333},
+            )
+            assert limit_res.status_code == 200
+            assert limit_res.json()["provider"] == "nvidia"
+            assert limit_res.json()["rpm"] == 17
+            assert limit_res.json()["rpd"] == 333
+
+            r3 = await client.post(
+                "/v1/chat/completions",
+                headers=admin_headers,
+                json={"model": "nvidia:meta/llama-3.3-70b-instruct", "messages": [{"role": "user", "content": "only 1"}]},
+            )
+            assert r3.status_code == 200
+            assert r3.headers["x-gateway-account"] == "nvidia-1"
+
+            reset_res = await client.post("/v1/circuits/reset", headers=admin_headers, json={"provider": "nim"})
+            assert reset_res.status_code == 200
+            assert "reset_circuits" in reset_res.json()
+
+    cfg_restarted = load_config(config_path="gateway.yaml", env_path=env_file, process_env={})
+    app_restarted = create_app(config=cfg_restarted, transport=httpx.MockTransport(handler))
+    async with app_restarted.router.lifespan_context(app_restarted):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_restarted), base_url="http://gateway.local"
+        ) as client:
+            quotas_after = await client.get("/v1/quotas", headers=admin_headers)
+            assert quotas_after.status_code == 200
+            acc_map = {a["id"]: a for a in quotas_after.json()["accounts"]}
+            assert acc_map["nvidia-0"]["enabled"] is False
+            assert acc_map["nvidia-0"]["priority"] == 4
+            assert acc_map["nvidia-1"]["models"]["meta/llama-3.3-70b-instruct"]["rpm_limit"] == 17
+
+

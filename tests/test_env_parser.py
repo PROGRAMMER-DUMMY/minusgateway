@@ -8,6 +8,7 @@ import pytest
 
 from minusgateway.env_parser import (
     extract_accounts,
+    extract_admin_keys,
     extract_client_keys,
     merge_env,
     parse_tagged_key_entry,
@@ -128,3 +129,38 @@ def test_resolve_accounts_isolates_missing_required_vars_and_blocks_ssrf_urls() 
                 "GEMINI_API_URL": "http://169.254.169.254/latest",
             }
         )
+
+
+def test_dotenv_duplicate_lines_indexed_vars_nim_alias_and_admin_keys(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(
+            [
+                'NVIDIA_API_KEY="nvapi-first-line"',
+                'NVIDIA_API_KEY="nvapi-second-line"',
+                'NVIDIA_API_KEY_1="nvapi-indexed-1"',
+                'NVIDIA_API_KEY_2="nvapi-indexed-2"',
+                'NVIDIA_API_KEY_10="nvapi-indexed-10"',
+                'NVIDIA_API_KEY_BASE_URL="https://ignore.example/not-a-key"',
+                'NIM_API_KEY="nvapi-nim-alias"',
+                'GATEWAY_API_KEY="mgw-client-only"',
+                'GATEWAY_ADMIN_KEYS="mgw-admin-a,mgw-admin-b"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env_map = read_dotenv_map(env_file)
+    accounts = extract_accounts(env_map)
+    nim_slots = [acc for acc in accounts if acc.provider == "nvidia"]
+    assert len(nim_slots) == 6
+    assert [acc.api_key for acc in nim_slots] == [
+        "nvapi-first-line",
+        "nvapi-second-line",
+        "nvapi-indexed-1",
+        "nvapi-indexed-2",
+        "nvapi-indexed-10",
+        "nvapi-nim-alias",
+    ]
+    assert len({acc.quota_group for acc in nim_slots}) == 6
+    assert extract_client_keys(env_map) == {"mgw-client-only"}
+    assert extract_admin_keys(env_map) == {"mgw-admin-a", "mgw-admin-b"}

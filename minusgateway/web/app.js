@@ -1,6 +1,9 @@
 const SESSION_KEY_STORAGE = "minusgateway_api_key";
 const PAGE_SIZE = 12;
 const MAX_EVENTS = 150;
+const CATALOG_POLL_INTERVAL_MS = 60000;
+const DEFAULT_PLAYGROUND_MODEL = "models/gemini-3.5-flash-lite";
+const DEFAULT_PLAYGROUND_PROMPT = "Explain GCRA rate limiting in two concise sentences.";
 const READY_PROMPT_TEXT = "Ready.";
 const TOKENS_ADMIN_NOTICE_TEXT = "Admin key required to create or revoke tokens.";
 
@@ -37,14 +40,22 @@ const state = {
   events: [],
   lastEventId: null,
   eventsPaused: false,
+  eventsGrouped: true,
+  eventsSearchQuery: "",
   eventFilter: "all",
   selectedEventKey: null,
   eventSeqCounter: 0,
+  mobileEventDrawerOpen: false,
+  lastEventTriggerEl: null,
   sseStatus: "standby",
   searchQuery: "",
   providerFilter: "all",
+  modalityFilter: "all",
+  sortCol: "",
+  sortDir: "asc",
   activeOnly: false,
   selectedModel: "",
+  selectedSlotId: "",
   snippetLang: "langchain",
   page: 1,
   mobileInspectorOpen: false,
@@ -53,14 +64,20 @@ const state = {
   sseAbort: null,
   sseReconnectTimer: null,
   pgAbort: null,
-  pgTurns: [{ role: "user", content: "Explain GCRA rate limiting in two concise sentences." }],
+  pgTurns: [{ role: "user", content: DEFAULT_PLAYGROUND_PROMPT }],
   pgActiveTab: "preview",
+  pgCodeLang: "python",
+  pgModelUserEdited: false,
   pgLastResponseText: "",
   pgLastWireResponse: "",
   isRefreshing: false,
+  lastCatalogSyncMs: 0,
   lastDatalistSig: "",
   lastInspectorSig: "",
   tokens: [],
+  tokenStatusFilter: "active",
+  tokenSearchQuery: "",
+  tokenConfirmRevokeId: "",
   tokenLifetime: "short",
   tokenTtlSeconds: 3600,
   tokenRole: "inference",
@@ -87,6 +104,7 @@ const dom = {
   authFeedback: document.getElementById("auth-feedback"),
   overviewHeadline: document.getElementById("overview-headline"),
   overviewRecentEvents: document.getElementById("overview-recent-events"),
+  overviewResetAllBtn: document.getElementById("overview-reset-all-btn"),
   kpiProviders: document.getElementById("kpi-providers"),
   kpiModels: document.getElementById("kpi-models"),
   kpiRequests: document.getElementById("kpi-requests"),
@@ -97,6 +115,8 @@ const dom = {
   catalogSearchKbd: document.getElementById("catalog-search-kbd"),
   catalogSearchClear: document.getElementById("catalog-search-clear"),
   providerFilterPills: document.getElementById("provider-filter-pills"),
+  modalityFilterPills: document.getElementById("modality-filter-pills"),
+  catalogDataTable: document.getElementById("catalog-data-table"),
   toggleActiveOnly: document.getElementById("toggle-active-only"),
   adminRefreshBtn: document.getElementById("admin-refresh-btn"),
   catalogTbody: document.getElementById("catalog-tbody"),
@@ -109,7 +129,17 @@ const dom = {
   inspectorCloseBtn: document.getElementById("inspector-close-btn"),
   inspectorTitle: document.getElementById("inspector-title"),
   inspectorMeta: document.getElementById("inspector-meta"),
+  inspectorQuickActions: document.getElementById("inspector-quick-actions"),
+  copyModelIdBtn: document.getElementById("copy-model-id-btn"),
+  copyQualifiedIdBtn: document.getElementById("copy-qualified-id-btn"),
+  inspectorResetCircuitBtn: document.getElementById("inspector-reset-circuit-btn"),
   inspectorSlots: document.getElementById("inspector-slots"),
+  inspectorLimitsForm: document.getElementById("inspector-limits-form"),
+  inspectorLimitsStatus: document.getElementById("inspector-limits-status"),
+  limitRpmInput: document.getElementById("limit-rpm-input"),
+  limitTpmInput: document.getElementById("limit-tpm-input"),
+  limitRpdInput: document.getElementById("limit-rpd-input"),
+  limitSaveBtn: document.getElementById("limit-save-btn"),
   sdkSnippetCode: document.getElementById("sdk-snippet-code"),
   copySnippetBtn: document.getElementById("copy-snippet-btn"),
   sendToPlaygroundBtn: document.getElementById("send-to-playground-btn"),
@@ -117,8 +147,13 @@ const dom = {
   pgModelInput: document.getElementById("pg-model-input"),
   pgModelDatalist: document.getElementById("pg-model-datalist"),
   pgMaxTokens: document.getElementById("pg-max-tokens"),
+  pgTemperature: document.getElementById("pg-temperature"),
+  pgTopP: document.getElementById("pg-top-p"),
   pgStreamToggle: document.getElementById("pg-stream-toggle"),
   pgSystemInput: document.getElementById("pg-system-input"),
+  pgCustomTokenInput: document.getElementById("pg-custom-token-input"),
+  pgClearTokenBtn: document.getElementById("pg-clear-token-btn"),
+  pgStarterPills: document.getElementById("pg-starter-pills"),
   pgAddTurnBtn: document.getElementById("pg-add-turn-btn"),
   pgTurnsList: document.getElementById("pg-turns-list"),
   pgPromptInput: document.getElementById("pg-prompt-input"),
@@ -131,18 +166,24 @@ const dom = {
   pgPanelPreview: document.getElementById("pg-panel-preview"),
   pgPanelWire: document.getElementById("pg-panel-wire"),
   pgPanelRouting: document.getElementById("pg-panel-routing"),
+  pgPanelCode: document.getElementById("pg-panel-code"),
   pgWireRequestCode: document.getElementById("pg-wire-request-code"),
   pgWireResponseCode: document.getElementById("pg-wire-response-code"),
   pgCopyWireBtn: document.getElementById("pg-copy-wire-btn"),
   pgRoutingHeaders: document.getElementById("pg-routing-headers"),
   pgRoutingKv: document.getElementById("pg-routing-kv"),
+  pgViewCodeOutput: document.getElementById("pg-view-code-output"),
+  pgCopyCodeBtn: document.getElementById("pg-copy-code-btn"),
   eventsSseBadge: document.getElementById("events-sse-badge"),
   eventsPauseBtn: document.getElementById("events-pause-btn"),
   eventsExportBtn: document.getElementById("events-export-btn"),
   eventsClearBtn: document.getElementById("events-clear-btn"),
   eventsFilterPills: document.getElementById("events-filter-pills"),
+  eventsSearchInput: document.getElementById("events-search-input"),
+  eventsGroupToggle: document.getElementById("events-group-toggle"),
   eventsSplit: document.getElementById("events-split"),
   eventsTbody: document.getElementById("events-tbody"),
+  eventDetailBackdrop: document.getElementById("event-detail-backdrop"),
   eventDetailDrawer: document.getElementById("event-detail-drawer"),
   eventDetailCloseBtn: document.getElementById("event-detail-close-btn"),
   eventDetailPre: document.getElementById("event-detail-pre"),
@@ -155,14 +196,22 @@ const dom = {
   tokenShortPresets: document.getElementById("token-short-presets"),
   tokenLongPresets: document.getElementById("token-long-presets"),
   tokenRoleGroup: document.getElementById("token-role-group"),
+  tokenRpmLimitInput: document.getElementById("token-rpm-limit-input"),
+  tokenRpdLimitInput: document.getElementById("token-rpd-limit-input"),
+  tokenBudgetInput: document.getElementById("token-budget-input"),
+  tokenAllowedProvidersInput: document.getElementById("token-allowed-providers-input"),
+  tokenAllowedModelsInput: document.getElementById("token-allowed-models-input"),
   tokenCreateBtn: document.getElementById("token-create-btn"),
   tokenFormFeedback: document.getElementById("token-form-feedback"),
   tokenSecretReveal: document.getElementById("token-secret-reveal"),
   tokenRevealMeta: document.getElementById("token-reveal-meta"),
   tokenSecretValue: document.getElementById("token-secret-value"),
   tokenCopySecretBtn: document.getElementById("token-copy-secret-btn"),
+  tokenCopyCurlBtn: document.getElementById("token-copy-curl-btn"),
   tokenUseSessionBtn: document.getElementById("token-use-session-btn"),
   tokenDismissSecretBtn: document.getElementById("token-dismiss-secret-btn"),
+  tokenStatusFilters: document.getElementById("token-status-filters"),
+  tokenSearchInput: document.getElementById("token-search-input"),
   tokensCountLabel: document.getElementById("tokens-count-label"),
   tokensTbody: document.getElementById("tokens-tbody"),
   cmdkModal: document.getElementById("cmdk-modal"),
@@ -252,12 +301,74 @@ function getProviderInfo(slug) {
   };
 }
 
+function inferModelModality(modelId, metadata = {}) {
+  const explicit = String(metadata?.task || metadata?.modality || "").toLowerCase();
+  const idLower = String(modelId || "").toLowerCase();
+  if (explicit.includes("embed") || idLower.includes("embedding") || idLower.includes("bge-")) {
+    return "embed";
+  }
+  if (
+    explicit.includes("audio") ||
+    explicit.includes("speech") ||
+    explicit.includes("tts") ||
+    idLower.includes("whisper") ||
+    idLower.includes("melotts") ||
+    idLower.includes("aura-") ||
+    idLower.includes("-tts") ||
+    idLower.includes("native-audio")
+  ) {
+    return "audio";
+  }
+  if (
+    explicit.includes("vision") ||
+    explicit.includes("image") ||
+    idLower.includes("-vl-") ||
+    idLower.includes("imagen") ||
+    idLower.includes("flux") ||
+    idLower.includes("stable-diffusion")
+  ) {
+    return "vision";
+  }
+  return "chat";
+}
+
+function modalityLabel(kind) {
+  if (kind === "embed") return "Embed";
+  if (kind === "audio") return "Audio";
+  if (kind === "vision") return "Vision";
+  return "Chat";
+}
+
+function defaultChatModelFromCatalog() {
+  const ids = state.catalogModels.map((m) => String(m.id || ""));
+  if (ids.includes(DEFAULT_PLAYGROUND_MODEL)) {
+    return DEFAULT_PLAYGROUND_MODEL;
+  }
+  const preferred = state.catalogModels.find((m) => {
+    const id = String(m.id || "");
+    return (
+      inferModelModality(id, m) === "chat" &&
+      !id.includes("2.5-flash-lite") &&
+      !id.includes("veo")
+    );
+  });
+  return preferred?.id || ids[0] || DEFAULT_PLAYGROUND_MODEL;
+}
+
 function authHeaders(extra = {}) {
   const headers = { ...extra };
   if (state.apiKey) {
     headers.Authorization = `Bearer ${state.apiKey}`;
   }
   return headers;
+}
+
+function playgroundAuthHeaders(extra = {}) {
+  const custom = (dom.pgCustomTokenInput?.value || "").trim();
+  if (custom) {
+    return { ...extra, Authorization: `Bearer ${custom}` };
+  }
+  return authHeaders(extra);
 }
 
 async function apiJson(path, options = {}) {
@@ -466,6 +577,9 @@ function applyRoute(path, params, { focusHeading = false } = {}) {
   if (canonicalPath !== "/catalog" && state.mobileInspectorOpen) {
     closeMobileInspector(false);
   }
+  if (canonicalPath !== "/events" && state.mobileEventDrawerOpen) {
+    closeEventDetail(false);
+  }
 
   document.querySelectorAll(".route-view").forEach((section) => {
     const active = section.dataset.route === canonicalPath;
@@ -486,6 +600,10 @@ function applyRoute(path, params, { focusHeading = false } = {}) {
   document.title = ROUTES[canonicalPath].title;
   applyDeepLinkingParams(canonicalPath, params || new URLSearchParams());
   renderActiveView(canonicalPath);
+
+  if (canonicalPath === "/tokens" && state.connected && state.role === "admin" && !state.tokensLoaded) {
+    loadTokens({ silent: true });
+  }
 
   if (focusHeading) {
     const heading = document.querySelector(`.route-view[data-route="${canonicalPath}"] h1, .route-view[data-route="${canonicalPath}"] h2`);
@@ -610,7 +728,16 @@ function updateTokensAuthState() {
   }
 }
 
+function updateEventsAuthControls() {
+  const isAdmin = state.connected && state.role === "admin";
+  if (dom.eventsPauseBtn) dom.eventsPauseBtn.disabled = !isAdmin;
+  if (dom.eventsExportBtn) dom.eventsExportBtn.disabled = !isAdmin || !state.events.length;
+  if (dom.eventsClearBtn) dom.eventsClearBtn.disabled = !isAdmin;
+  if (dom.eventsGroupToggle) dom.eventsGroupToggle.disabled = !isAdmin;
+}
+
 function updateEventsSseBadge() {
+  updateEventsAuthControls();
   if (!dom.eventsSseBadge) {
     return;
   }
@@ -755,6 +882,17 @@ function renderDegradedBanner() {
   }
 }
 
+function purgeAdminTelemetry() {
+  state.quotas = null;
+  state.events = [];
+  state.lastEventId = null;
+  state.selectedEventKey = null;
+  state.tokens = [];
+  state.tokensLoaded = false;
+  state.tokenConfirmRevokeId = "";
+  closeEventDetail(false);
+}
+
 function createProviderLedgerRow(slug) {
   const tr = el("tr", "ledger-row");
   tr.dataset.provider = slug;
@@ -768,11 +906,50 @@ function createProviderLedgerRow(slug) {
   tr.appendChild(provTd);
   tr.appendChild(el("td", "mono-copy", "-"));
   tr.appendChild(el("td", "mono-copy", "-"));
-
-  const statusTd = el("td");
-  statusTd.appendChild(el("span", "badge-pill", "Ready"));
-  tr.appendChild(statusTd);
+  tr.appendChild(el("td", ""));
   return tr;
+}
+
+function getProviderSlotHealthSummary(slug) {
+  const accounts = (state.quotas?.accounts || []).filter((acc) => acc.provider === slug);
+  if (!accounts.length) {
+    return [];
+  }
+  return accounts.map((acc) => {
+    const modelEntries = Object.values(acc.models || {});
+    const hasOpen = modelEntries.some((m) => m.circuit_state === "OPEN" || Number(m.cooldown_seconds || 0) > 0);
+    const hasHalf = modelEntries.some((m) => m.circuit_state === "HALF_OPEN");
+    let health = "closed";
+    if (!acc.enabled || hasOpen) {
+      health = "open";
+    } else if (hasHalf) {
+      health = "half";
+    }
+    return {
+      id: acc.id,
+      enabled: Boolean(acc.enabled),
+      health,
+      priority: acc.priority ?? 1,
+    };
+  });
+}
+
+async function resetCircuitsForScope({ provider = null, model = null } = {}) {
+  if (!state.connected || state.role !== "admin") {
+    return null;
+  }
+  const body = {};
+  if (provider) body.provider = provider;
+  if (model) body.model = model;
+  const res = await apiJson("/v1/circuits/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (res.ok) {
+    await refreshDashboardData({ silent: true });
+  }
+  return res;
 }
 
 function updateProviderLedgerRow(tr, slug, keyCount, modelCount, degraded) {
@@ -787,19 +964,49 @@ function updateProviderLedgerRow(tr, slug, keyCount, modelCount, degraded) {
     }
   }
   const tds = tr.children;
-  const slotsText = state.connected ? `${keyCount} ${keyCount === 1 ? "slot" : "slots"}` : "-";
+  const slotHealth = state.role === "admin" ? getProviderSlotHealthSummary(slug) : [];
+  const openCount = slotHealth.filter((s) => s.enabled && s.health === "open").length;
+  const slotsSig = JSON.stringify([state.connected, keyCount, slotHealth]);
+
+  if (tds[1].dataset.sig !== slotsSig) {
+    tds[1].dataset.sig = slotsSig;
+    clearNode(tds[1]);
+    if (!state.connected) {
+      tds[1].textContent = "-";
+    } else {
+      const wrap = el("div", "overview-slot-cell");
+      const countText = `${keyCount} ${keyCount === 1 ? "slot" : "slots"}`;
+      wrap.appendChild(el("span", "mono-copy", countText));
+      if (slotHealth.length) {
+        const bar = el("div", "slot-micro-bar");
+        for (const s of slotHealth) {
+          const dot = el("span", `slot-micro-dot is-${s.health}`);
+          dot.title = `${s.id} (P${s.priority}): ${s.enabled ? s.health.toUpperCase() : "DISABLED"}`;
+          bar.appendChild(dot);
+        }
+        wrap.appendChild(bar);
+      }
+      tds[1].appendChild(wrap);
+    }
+  }
+
   const modelsText = state.connected ? String(modelCount) : "-";
-  if (tds[1].textContent !== slotsText) tds[1].textContent = slotsText;
   if (tds[2].textContent !== modelsText) tds[2].textContent = modelsText;
 
-  const badge = tds[3]?.querySelector(".badge-pill");
-  if (badge) {
+  const statusSig = `${state.connected}:${state.probe.ready}:${degraded?.reason || ""}:${keyCount}:${openCount}:${state.role}`;
+  if (tds[3].dataset.sig !== statusSig) {
+    tds[3].dataset.sig = statusSig;
+    clearNode(tds[3]);
+    const wrap = el("div", "overview-status-cell");
     let badgeClass = "badge-pill";
     let badgeText = state.probe.ready ? "Ready" : "Standby";
     if (state.connected) {
       if (degraded) {
         badgeClass = "badge-pill status-pill is-warn";
         badgeText = `[!] ${degraded.reason}`;
+      } else if (keyCount > 0 && openCount > 0) {
+        badgeClass = "badge-pill status-pill is-warn";
+        badgeText = `[!] ${openCount} Open`;
       } else if (keyCount > 0) {
         badgeClass = "badge-pill badge-ok";
         badgeText = "[OK] Serving";
@@ -808,8 +1015,15 @@ function updateProviderLedgerRow(tr, slug, keyCount, modelCount, degraded) {
         badgeText = "0 active keys";
       }
     }
-    if (badge.className !== badgeClass) badge.className = badgeClass;
-    if (badge.textContent !== badgeText) badge.textContent = badgeText;
+    wrap.appendChild(el("span", badgeClass, badgeText));
+    if (state.connected && state.role === "admin" && openCount > 0) {
+      const resetBtn = el("button", "btn btn-secondary btn-compact provider-reset-btn", "Reset");
+      resetBtn.type = "button";
+      resetBtn.dataset.resetProvider = slug;
+      resetBtn.title = `Reset circuit breakers for ${slug}`;
+      wrap.appendChild(resetBtn);
+    }
+    tds[3].appendChild(wrap);
   }
 }
 
@@ -867,6 +1081,16 @@ function renderProvidersAndFilterPills() {
         dom.providerLedgerTbody.appendChild(tr);
       }
     }
+  }
+
+  if (dom.overviewResetAllBtn) {
+    const anyOpen =
+      state.connected &&
+      state.role === "admin" &&
+      orderedSlugs.some((slug) =>
+        getProviderSlotHealthSummary(slug).some((s) => s.enabled && s.health !== "closed")
+      );
+    dom.overviewResetAllBtn.hidden = !anyOpen;
   }
 
   if (dom.providerFilterPills) {
@@ -930,14 +1154,28 @@ function renderOverviewRecentEvents() {
     return;
   }
 
-  const latestSix = [...state.events].slice(-6).reverse();
+  const highSignal = state.events.filter((ev) => {
+    const t = String(ev.event_type || "").toLowerCase();
+    return !t.startsWith("lease_");
+  });
+  const sourceList = highSignal.length ? highSignal : state.events;
+  const latestSix = [...sourceList].slice(-6).reverse();
   for (const ev of latestSix) {
     const li = el("li", "recent-event-item");
-    const left = el("span", "mono-copy", `${formatTime(ev.ts)} ${ev.event_type || "event"}`);
-    const modelLabel = ev.resolved_model || ev.requested_model || ev.provider || "-";
-    const right = el("span", "mono-copy muted-copy model-id-truncate", modelLabel);
-    li.appendChild(left);
-    li.appendChild(right);
+    const btn = el("button", "recent-event-btn");
+    btn.type = "button";
+    const statusPart = ev.status_code ? `[${ev.status_code}] ` : "";
+    const slotPart = ev.account_id ? `${ev.account_id} ` : "";
+    const leftText = `${formatTime(ev.ts)} ${statusPart}${ev.event_type || "event"}`;
+    const rightText = `${slotPart}${ev.resolved_model || ev.requested_model || ev.provider || "-"}`;
+    btn.appendChild(el("span", "mono-copy", leftText));
+    btn.appendChild(el("span", "mono-copy muted-copy model-id-truncate", rightText));
+    btn.addEventListener("click", () => {
+      state.selectedEventKey = ev._eventKey || null;
+      navigate("/events");
+      openEventDetail(ev, btn);
+    });
+    li.appendChild(btn);
     dom.overviewRecentEvents.appendChild(li);
   }
 }
@@ -948,6 +1186,7 @@ function buildMergedModelRows() {
   const latenciesMap = state.quotas?.model_latencies || {};
   const accounts = state.quotas?.accounts || [];
 
+  const hasCatalogEntries = state.catalogModels.length > 0;
   const aggByModel = new Map();
   for (const m of state.catalogModels) {
     const provs = Array.isArray(m.providers) && m.providers.length ? [...m.providers] : [m.owned_by || "unknown"];
@@ -956,9 +1195,11 @@ function buildMergedModelRows() {
       providers: provs,
       owned_by: m.owned_by || provs[0],
       metadata: m,
+      modality: inferModelModality(m.id, m),
       rpmUsed: null,
       rpmLimit: null,
       rpmRemaining: null,
+      tpmLimit: null,
       rpdUsed: null,
       rpdLimit: null,
       rpdRemaining: null,
@@ -976,14 +1217,19 @@ function buildMergedModelRows() {
     const modelsObj = acc.models || {};
     for (const [modelId, mdata] of Object.entries(modelsObj)) {
       if (!aggByModel.has(modelId)) {
+        if (hasCatalogEntries) {
+          continue;
+        }
         aggByModel.set(modelId, {
           id: modelId,
           providers: [acc.provider],
           owned_by: acc.provider,
           metadata: {},
+          modality: inferModelModality(modelId, {}),
           rpmUsed: null,
           rpmLimit: null,
           rpmRemaining: null,
+          tpmLimit: null,
           rpdUsed: null,
           rpdLimit: null,
           rpdRemaining: null,
@@ -1005,9 +1251,12 @@ function buildMergedModelRows() {
         provider: acc.provider,
         quotaGroup: acc.quota_group,
         maskedKey: acc.masked_key,
+        enabled: acc.enabled !== false,
+        priority: Number(acc.priority ?? 1),
         rpmUsed: mdata.rpm_used ?? 0,
         rpmLimit: mdata.rpm_limit ?? 0,
         rpmRemaining: mdata.rpm_remaining ?? 0,
+        tpmLimit: mdata.tpm_limit ?? 0,
         rpdUsed: mdata.rpd_used ?? 0,
         rpdLimit: mdata.rpd_limit ?? 0,
         rpdRemaining: mdata.rpd_remaining ?? 0,
@@ -1045,6 +1294,7 @@ function buildMergedModelRows() {
     if (pooled) {
       row.rpmLimit = pooled.rpm_limit;
       row.rpmRemaining = pooled.rpm_remaining;
+      row.tpmLimit = pooled.tpm_limit;
       if (row.rpmUsed === null) {
         row.rpmUsed = Math.max(0, pooled.rpm_limit - pooled.rpm_remaining);
       }
@@ -1157,11 +1407,39 @@ function createCatalogRowNode(row) {
   const tr = el("tr");
   tr.dataset.modelId = row.id;
 
-  const idCell = el("td", "model-id-cell model-id-truncate");
+  const idCell = el("td", "model-id-cell");
+  const cellWrap = el("div", "model-cell-wrap");
+  const topLine = el("div", "model-cell-top");
   const trigger = el("button", "model-row-btn", row.id);
   trigger.type = "button";
   trigger.title = row.id;
-  idCell.appendChild(trigger);
+
+  const copyBtn = el("button", "row-copy-btn", "Copy");
+  copyBtn.type = "button";
+  copyBtn.title = `Copy ${row.id}`;
+  copyBtn.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    try {
+      await navigator.clipboard.writeText(row.id);
+      copyBtn.textContent = "Copied";
+      setTimeout(() => {
+        copyBtn.textContent = "Copy";
+      }, 1200);
+    } catch (_err) {
+      copyBtn.textContent = "Err";
+    }
+  });
+
+  topLine.appendChild(trigger);
+  topLine.appendChild(copyBtn);
+  cellWrap.appendChild(topLine);
+
+  const subParts = [modalityLabel(row.modality)];
+  if (row.metadata?.context_window) {
+    subParts.push(`${compactNumber(row.metadata.context_window)} ctx`);
+  }
+  cellWrap.appendChild(el("div", "model-cell-sub mono-copy", subParts.join(" · ")));
+  idCell.appendChild(cellWrap);
 
   tr.appendChild(idCell);
   tr.appendChild(el("td", "nowrap-cell"));
@@ -1174,6 +1452,7 @@ function createCatalogRowNode(row) {
 
   const selectThisRow = () => {
     state.selectedModel = row.id;
+    state.selectedSlotId = "";
     renderCatalogTable();
     syncCatalogQueryUrl();
     openMobileInspectorIfSmall(trigger);
@@ -1240,15 +1519,44 @@ function getFilteredCatalogRows() {
     if (state.providerFilter !== "all" && !row.providers.includes(state.providerFilter)) {
       return false;
     }
+    if (state.modalityFilter !== "all" && row.modality !== state.modalityFilter) {
+      return false;
+    }
     if (state.activeOnly && !needle && !row.isActive) {
       return false;
     }
     if (!needle) {
       return true;
     }
-    const hay = `${row.id} ${row.providers.join(" ")} ${row.owned_by} ${row.circuit}`.toLowerCase();
+    const hay = `${row.id} ${row.providers.join(" ")} ${row.owned_by} ${row.circuit} ${row.modality}`.toLowerCase();
     return hay.includes(needle);
   });
+
+  if (state.sortCol) {
+    const dir = state.sortDir === "desc" ? -1 : 1;
+    const circuitRank = { OPEN: 2, HALF_OPEN: 1, CLOSED: 0 };
+    filtered.sort((a, b) => {
+      if (state.sortCol === "id") {
+        return a.id.localeCompare(b.id) * dir;
+      }
+      if (state.sortCol === "rpm") {
+        const av = a.rpmRemaining ?? -1;
+        const bv = b.rpmRemaining ?? -1;
+        return (av - bv) * dir;
+      }
+      if (state.sortCol === "ttft") {
+        const av = a.ttftP50 ?? Number.MAX_SAFE_INTEGER;
+        const bv = b.ttftP50 ?? Number.MAX_SAFE_INTEGER;
+        return (av - bv) * dir;
+      }
+      if (state.sortCol === "circuit") {
+        const av = circuitRank[a.circuit] ?? 0;
+        const bv = circuitRank[b.circuit] ?? 0;
+        return (av - bv) * dir;
+      }
+      return 0;
+    });
+  }
   return { rows, filtered, needle };
 }
 
@@ -1343,7 +1651,7 @@ function renderCatalogTable() {
 }
 
 function buildSnippet(modelId, lang) {
-  const model = modelId || "models/gemini-2.5-flash-lite";
+  const model = modelId || DEFAULT_PLAYGROUND_MODEL;
   const baseUrl = `${window.location.origin}/v1`;
   const keyPlaceholder = "YOUR_GATEWAY_API_KEY";
   if (lang === "openai") {
@@ -1392,8 +1700,10 @@ function renderInspector(row) {
     state.lastInspectorSig = "empty";
     dom.inspectorTitle.textContent = "Model Inspector";
     dom.inspectorMeta.textContent = "No model selected.";
+    if (dom.inspectorQuickActions) dom.inspectorQuickActions.hidden = true;
+    if (dom.inspectorLimitsForm) dom.inspectorLimitsForm.hidden = true;
     clearNode(dom.inspectorSlots);
-    dom.sdkSnippetCode.textContent = buildSnippet("models/gemini-2.5-flash-lite", state.snippetLang);
+    dom.sdkSnippetCode.textContent = buildSnippet(DEFAULT_PLAYGROUND_MODEL, state.snippetLang);
     return;
   }
 
@@ -1402,10 +1712,61 @@ function renderInspector(row) {
   const taskNote = row.metadata?.task ? ` | ${row.metadata.task}` : "";
   dom.inspectorMeta.textContent = `Providers: ${row.providers.join(", ")}${ctxWin}${taskNote}`;
 
+  const primaryProvider = row.providers[0] || "";
+  if (dom.inspectorQuickActions) {
+    dom.inspectorQuickActions.hidden = false;
+  }
+  if (dom.copyQualifiedIdBtn) {
+    dom.copyQualifiedIdBtn.textContent = primaryProvider ? `Copy ${primaryProvider}:model` : "Copy qualified";
+    dom.copyQualifiedIdBtn.dataset.qualifiedId = primaryProvider ? `${primaryProvider}:${row.id}` : row.id;
+  }
+  if (dom.inspectorResetCircuitBtn) {
+    const hasNonClosed = row.slots.some((s) => s.circuit !== "CLOSED" || s.cooldown > 0);
+    dom.inspectorResetCircuitBtn.hidden = !(state.role === "admin" && hasNonClosed);
+  }
+
+  if (dom.inspectorLimitsForm) {
+    const isAdmin = state.connected && state.role === "admin";
+    dom.inspectorLimitsForm.hidden = !isAdmin;
+    if (isAdmin) {
+      const refSlot = row.slots[0];
+      const limitOwnerModel = dom.inspectorLimitsForm.dataset.modelId;
+      if (limitOwnerModel !== row.id) {
+        dom.inspectorLimitsForm.dataset.modelId = row.id;
+        dom.inspectorLimitsForm.dataset.provider = primaryProvider;
+        if (dom.limitRpmInput) dom.limitRpmInput.value = refSlot?.rpmLimit ? String(refSlot.rpmLimit) : "";
+        if (dom.limitTpmInput) dom.limitTpmInput.value = refSlot?.tpmLimit ? String(refSlot.tpmLimit) : "";
+        if (dom.limitRpdInput) dom.limitRpdInput.value = refSlot?.rpdLimit ? String(refSlot.rpdLimit) : "";
+        if (dom.inspectorLimitsStatus) dom.inspectorLimitsStatus.textContent = "";
+      }
+    }
+  }
+
+  if (row.slots.length) {
+    if (!state.selectedSlotId || !row.slots.some((s) => s.id === state.selectedSlotId)) {
+      state.selectedSlotId = row.slots[0].id;
+    }
+  } else {
+    state.selectedSlotId = "";
+  }
+
   const slotsSig = JSON.stringify([
     row.id,
     state.role,
-    row.slots.map((s) => [s.id, s.circuit, Math.ceil(s.cooldown), s.rpmUsed, s.rpmLimit, s.rpdUsed, s.rpdLimit, s.dailyTokens, s.inFlight]),
+    state.selectedSlotId,
+    row.slots.map((s) => [
+      s.id,
+      s.enabled,
+      s.priority,
+      s.circuit,
+      Math.ceil(s.cooldown),
+      s.rpmUsed,
+      s.rpmLimit,
+      s.rpdUsed,
+      s.rpdLimit,
+      s.dailyTokens,
+      s.inFlight,
+    ]),
   ]);
 
   if (state.lastInspectorSig !== slotsSig) {
@@ -1422,24 +1783,110 @@ function renderInspector(row) {
         )
       );
     } else {
+      const pillBar = el("div", "inspector-slot-pills");
       for (const slot of row.slots) {
-        const slotRow = el("div", "slot-row");
-        const top = el("div", "slot-mini-top");
-        top.appendChild(el("strong", "mono-copy", `${slot.id} (${slot.maskedKey})`));
-        const cb = circuitBadgeInfo(slot.circuit, slot.cooldown);
-        top.appendChild(el("span", cb.cls, cb.text));
-        slotRow.appendChild(top);
-
-        const metrics = el("div", "slot-mini-metrics");
-        metrics.appendChild(el("span", "", `RPM: ${slot.rpmUsed}/${slot.rpmLimit}`));
-        metrics.appendChild(el("span", "", `RPD: ${slot.rpdUsed}/${slot.rpdLimit}`));
-        metrics.appendChild(el("span", "", `Tokens: ${compactNumber(slot.dailyTokens)}`));
-        if (slot.inFlight > 0) {
-          metrics.appendChild(el("span", "", `InFlight: ${slot.inFlight}`));
-        }
-        slotRow.appendChild(metrics);
-        dom.inspectorSlots.appendChild(slotRow);
+        const pillBtn = el(
+          "button",
+          `slot-pill-btn${slot.id === state.selectedSlotId ? " is-selected" : ""}${slot.enabled ? "" : " is-disabled"}`,
+          `${slot.id} P${slot.priority}${slot.enabled ? "" : " OFF"}`
+        );
+        pillBtn.type = "button";
+        pillBtn.dataset.slotId = slot.id;
+        pillBtn.addEventListener("click", () => {
+          state.selectedSlotId = slot.id;
+          renderInspector(row);
+        });
+        pillBar.appendChild(pillBtn);
       }
+      dom.inspectorSlots.appendChild(pillBar);
+
+      const activeSlot = row.slots.find((s) => s.id === state.selectedSlotId) || row.slots[0];
+      const detail = el("div", "inspector-slot-detail");
+      const top = el("div", "slot-mini-top");
+      top.appendChild(el("strong", "mono-copy", `${activeSlot.id} (${activeSlot.maskedKey})`));
+      const cb = activeSlot.enabled
+        ? circuitBadgeInfo(activeSlot.circuit, activeSlot.cooldown)
+        : { cls: "badge-pill badge-open", text: "DISABLED" };
+      top.appendChild(el("span", cb.cls, cb.text));
+      detail.appendChild(top);
+
+      const metrics = el("div", "slot-mini-metrics");
+      metrics.appendChild(el("span", "", `RPM: ${activeSlot.rpmUsed}/${activeSlot.rpmLimit}`));
+      metrics.appendChild(el("span", "", `RPD: ${activeSlot.rpdUsed}/${activeSlot.rpdLimit}`));
+      metrics.appendChild(el("span", "", `Tokens: ${compactNumber(activeSlot.dailyTokens)}`));
+      if (activeSlot.inFlight > 0) {
+        metrics.appendChild(el("span", "", `InFlight: ${activeSlot.inFlight}`));
+      }
+      detail.appendChild(metrics);
+
+      if (state.role === "admin") {
+        const ctrlRow = el("div", "inspector-slot-actions");
+        const toggleBtn = el(
+          "button",
+          "btn btn-secondary btn-compact",
+          activeSlot.enabled ? "Disable Slot" : "Enable Slot"
+        );
+        toggleBtn.type = "button";
+        toggleBtn.addEventListener("click", async () => {
+          toggleBtn.disabled = true;
+          const res = await apiJson(`/v1/slots/${encodeURIComponent(activeSlot.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: !activeSlot.enabled }),
+          });
+          if (res.ok) {
+            await refreshDashboardData({ silent: true });
+          } else {
+            toggleBtn.disabled = false;
+          }
+        });
+
+        const priSelect = el("select", "priority-select");
+        priSelect.title = "Slot priority (lower runs first)";
+        for (let p = 1; p <= 5; p += 1) {
+          const opt = el("option", "", `P${p}`);
+          opt.value = String(p);
+          if (activeSlot.priority === p) {
+            opt.selected = true;
+          }
+          priSelect.appendChild(opt);
+        }
+        priSelect.addEventListener("change", async () => {
+          const nextPri = Number(priSelect.value);
+          const res = await apiJson(`/v1/slots/${encodeURIComponent(activeSlot.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ priority: nextPri }),
+          });
+          if (res.ok) {
+            await refreshDashboardData({ silent: true });
+          }
+        });
+
+        ctrlRow.appendChild(toggleBtn);
+        ctrlRow.appendChild(priSelect);
+        if (activeSlot.circuit !== "CLOSED" || activeSlot.cooldown > 0) {
+          const slotResetBtn = el("button", "btn btn-secondary btn-compact", "Reset Circuit");
+          slotResetBtn.type = "button";
+          slotResetBtn.addEventListener("click", async () => {
+            slotResetBtn.disabled = true;
+            await apiJson("/v1/circuits/reset", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                provider: activeSlot.provider,
+                quota_group: activeSlot.quotaGroup,
+                model: row.id,
+              }),
+            });
+            await refreshDashboardData({ silent: true });
+          });
+          ctrlRow.appendChild(slotResetBtn);
+        }
+        detail.appendChild(ctrlRow);
+      }
+
+      dom.inspectorSlots.appendChild(detail);
     }
   }
 
@@ -1458,8 +1905,8 @@ function selectModelForPlayground(modelId) {
   }
 }
 
-/* Events Incremental Stream, Filter, NDJSON Export & Detail Drawer */
-function matchesEventFilter(ev) {
+/* Events Incremental Stream, Filter, Grouping, NDJSON Export & Detail Drawer */
+function eventMatchesCategory(ev) {
   if (state.eventFilter === "all") {
     return true;
   }
@@ -1482,16 +1929,134 @@ function matchesEventFilter(ev) {
   return true;
 }
 
-function openEventDetail(ev) {
+function eventMatchesSearch(ev, needle) {
+  if (!needle) {
+    return true;
+  }
+  const hay = [
+    ev.event_type,
+    ev.provider,
+    ev.account_id,
+    ev.resolved_model,
+    ev.requested_model,
+    ev.request_id,
+    ev.reason,
+    ev.status_code,
+  ]
+    .filter((v) => v !== null && v !== undefined)
+    .join(" ")
+    .toLowerCase();
+  return hay.includes(needle);
+}
+
+function getDisplayEventItems() {
+  const needle = state.eventsSearchQuery.trim().toLowerCase();
+  if (!state.eventsGrouped) {
+    return state.events.filter((ev) => eventMatchesCategory(ev) && eventMatchesSearch(ev, needle));
+  }
+
+  const byReqId = new Map();
+  const orderedItems = [];
+  for (const ev of state.events) {
+    const reqId = ev.request_id ? String(ev.request_id) : "";
+    if (!reqId) {
+      orderedItems.push(ev);
+      continue;
+    }
+    let group = byReqId.get(reqId);
+    if (!group) {
+      group = {
+        _isTraceGroup: true,
+        _eventKey: `trace:${reqId}`,
+        _steps: [],
+        request_id: reqId,
+        ts: ev.ts,
+        event_type: ev.event_type,
+        provider: ev.provider,
+        account_id: ev.account_id,
+        resolved_model: ev.resolved_model,
+        requested_model: ev.requested_model,
+        status_code: ev.status_code,
+        ttft_ms: ev.ttft_ms,
+        latency_ms: ev.latency_ms,
+        attempts: ev.attempts,
+        reason: ev.reason,
+      };
+      byReqId.set(reqId, group);
+      orderedItems.push(group);
+    }
+    group._steps.push(ev);
+    group.ts = ev.ts ?? group.ts;
+    group.event_type = ev.event_type || group.event_type;
+    group.provider = ev.provider || group.provider;
+    group.account_id = ev.account_id || group.account_id;
+    group.resolved_model = ev.resolved_model || ev.requested_model || group.resolved_model;
+    if (ev.status_code) group.status_code = ev.status_code;
+    if (ev.ttft_ms !== null && ev.ttft_ms !== undefined) group.ttft_ms = ev.ttft_ms;
+    if (ev.latency_ms !== null && ev.latency_ms !== undefined) group.latency_ms = ev.latency_ms;
+    if (ev.attempts) group.attempts = ev.attempts;
+    if (ev.reason) group.reason = ev.reason;
+  }
+
+  return orderedItems.filter((item) => {
+    const steps = item._isTraceGroup ? item._steps : [item];
+    const catOk = steps.some((s) => eventMatchesCategory(s));
+    const searchOk = !needle || steps.some((s) => eventMatchesSearch(s, needle));
+    return catOk && searchOk;
+  });
+}
+
+function eventStatusBadgeInfo(statusCode) {
+  const code = Number(statusCode || 0);
+  if (!code) {
+    return null;
+  }
+  if (code >= 200 && code < 300) {
+    return { cls: "badge-pill badge-ok", text: String(code) };
+  }
+  if (code >= 400 && code < 500) {
+    return { cls: "badge-pill badge-half", text: String(code) };
+  }
+  return { cls: "badge-pill badge-open", text: String(code) };
+}
+
+function openEventDetail(ev, triggerEl = null) {
   if (!dom.eventDetailDrawer || !dom.eventDetailPre || !dom.eventsSplit) {
     return;
   }
   state.selectedEventKey = ev._eventKey || null;
   dom.eventsSplit.classList.add("has-detail");
   dom.eventDetailDrawer.hidden = false;
-  const cleanPayload = { ...ev };
-  delete cleanPayload._eventKey;
-  dom.eventDetailPre.textContent = JSON.stringify(cleanPayload, null, 2);
+
+  if (window.matchMedia("(max-width: 1020px)").matches) {
+    state.lastEventTriggerEl = triggerEl || document.activeElement;
+    state.mobileEventDrawerOpen = true;
+    if (dom.eventDetailBackdrop) dom.eventDetailBackdrop.hidden = false;
+    dom.eventDetailDrawer.classList.add("is-mobile-open");
+    dom.eventDetailCloseBtn?.focus({ preventScroll: true });
+  }
+
+  if (ev._isTraceGroup && Array.isArray(ev._steps)) {
+    const cleanSteps = ev._steps.map((step) => {
+      const copy = { ...step };
+      delete copy._eventKey;
+      return copy;
+    });
+    dom.eventDetailPre.textContent = JSON.stringify(
+      {
+        request_id: ev.request_id,
+        event_type: ev.event_type,
+        step_count: cleanSteps.length,
+        steps: cleanSteps,
+      },
+      null,
+      2
+    );
+  } else {
+    const cleanPayload = { ...ev };
+    delete cleanPayload._eventKey;
+    dom.eventDetailPre.textContent = JSON.stringify(cleanPayload, null, 2);
+  }
 
   const model = ev.resolved_model || ev.requested_model || "";
   if (dom.eventInspectModelBtn) {
@@ -1503,17 +2068,26 @@ function openEventDetail(ev) {
   });
 }
 
-function closeEventDetail() {
+function closeEventDetail(restoreFocus = true) {
   state.selectedEventKey = null;
+  state.mobileEventDrawerOpen = false;
+  if (dom.eventDetailBackdrop) {
+    dom.eventDetailBackdrop.hidden = true;
+  }
   if (dom.eventsSplit) {
     dom.eventsSplit.classList.remove("has-detail");
   }
   if (dom.eventDetailDrawer) {
+    dom.eventDetailDrawer.classList.remove("is-mobile-open");
     dom.eventDetailDrawer.hidden = true;
   }
   dom.eventsTbody?.querySelectorAll("tr.is-row-selected").forEach((tr) => {
     tr.classList.remove("is-row-selected");
   });
+  if (restoreFocus && state.lastEventTriggerEl && document.contains(state.lastEventTriggerEl)) {
+    state.lastEventTriggerEl.focus();
+  }
+  state.lastEventTriggerEl = null;
 }
 
 function createEventRowNode(ev) {
@@ -1523,7 +2097,11 @@ function createEventRowNode(ev) {
     tr.classList.add("is-row-selected");
   }
   tr.appendChild(el("td", "mono-copy nowrap-cell", formatTime(ev.ts)));
-  tr.appendChild(el("td", "mono-copy nowrap-cell", ev.event_type || "event"));
+
+  const evTypeText = ev._isTraceGroup && ev._steps.length > 1
+    ? `${ev.event_type || "trace"} (${ev._steps.length})`
+    : ev.event_type || "event";
+  tr.appendChild(el("td", "mono-copy nowrap-cell", evTypeText));
   tr.appendChild(el("td", "nowrap-cell", ev.provider || "-"));
   tr.appendChild(el("td", "mono-copy nowrap-cell", ev.account_id || "-"));
 
@@ -1532,20 +2110,27 @@ function createEventRowNode(ev) {
   modelTd.title = modelLabel;
   tr.appendChild(modelTd);
 
-  tr.appendChild(el("td", "mono-copy nowrap-cell", ev.status_code ? String(ev.status_code) : "-"));
+  const statusTd = el("td", "mono-copy nowrap-cell");
+  const statusBadge = eventStatusBadgeInfo(ev.status_code);
+  if (statusBadge) {
+    statusTd.appendChild(el("span", statusBadge.cls, statusBadge.text));
+  } else {
+    statusTd.textContent = "-";
+  }
+  tr.appendChild(statusTd);
 
   let detail = ev.reason || ev.circuit_state || "-";
   if (ev.cooldown_seconds) {
     detail = `cd ${formatCooldown(ev.cooldown_seconds)}`;
   } else if (ev.latency_ms !== null && ev.latency_ms !== undefined) {
-    detail = formatMs(ev.latency_ms);
+    detail = ev.attempts > 1 ? `${formatMs(ev.latency_ms)} (${ev.attempts} tries)` : formatMs(ev.latency_ms);
   } else if (ev.ttft_ms !== null && ev.ttft_ms !== undefined) {
     detail = `ttft ${formatMs(ev.ttft_ms)}`;
   }
   tr.appendChild(el("td", "mono-copy", detail));
 
   tr.addEventListener("click", () => {
-    openEventDetail(ev);
+    openEventDetail(ev, tr);
   });
   return tr;
 }
@@ -1554,72 +2139,50 @@ function renderEventsTable() {
   if (!dom.eventsTbody) {
     return;
   }
-  const visibleEvents = state.events.filter(matchesEventFilter);
-  if (!visibleEvents.length) {
+  updateEventsAuthControls();
+  if (!state.connected || state.role !== "admin") {
     clearNode(dom.eventsTbody);
-    dom.eventsTbody.dataset.renderedFilter = state.eventFilter;
+    dom.eventsTbody.dataset.renderedFilter = "unauth";
     const tr = el("tr");
     tr.dataset.placeholder = "true";
     tr.appendChild(
-      Object.assign(
-        el("td", "empty-cell", "No events yet."),
-        { colSpan: 7 }
-      )
+      Object.assign(el("td", "empty-cell", TOKENS_ADMIN_NOTICE_TEXT.replace("create or revoke tokens.", "view telemetry stream.")), {
+        colSpan: 7,
+      })
+    );
+    dom.eventsTbody.appendChild(tr);
+    return;
+  }
+
+  const visibleEvents = getDisplayEventItems();
+  if (!visibleEvents.length) {
+    clearNode(dom.eventsTbody);
+    dom.eventsTbody.dataset.renderedFilter = `${state.eventFilter}:${state.eventsGrouped}:${state.eventsSearchQuery}`;
+    const tr = el("tr");
+    tr.dataset.placeholder = "true";
+    tr.appendChild(
+      Object.assign(el("td", "empty-cell", "No events yet."), { colSpan: 7 })
     );
     dom.eventsTbody.appendChild(tr);
     return;
   }
 
   const recentFirst = [...visibleEvents].reverse();
-  const existingMap = new Map();
-  for (const child of dom.eventsTbody.children) {
-    if (child.tagName === "TR" && child.dataset.eventKey) {
-      existingMap.set(child.dataset.eventKey, child);
-    }
-  }
-
   const placeholder = dom.eventsTbody.querySelector('tr[data-placeholder="true"]');
   if (placeholder) {
     placeholder.remove();
   }
 
-  const desiredKeys = recentFirst.map((ev) => ev._eventKey);
-  const prevFirstKey = dom.eventsTbody.children[0]?.dataset?.eventKey || "";
-  const firstExistingIdx = prevFirstKey ? desiredKeys.indexOf(prevFirstKey) : -1;
-  const sameFilterAsRendered = dom.eventsTbody.dataset.renderedFilter === state.eventFilter;
-  const renderedSuffixLen = recentFirst.length - firstExistingIdx;
-  const canPrependSameFilter =
-    sameFilterAsRendered &&
-    firstExistingIdx >= 0 &&
-    dom.eventsTbody.children.length >= renderedSuffixLen &&
-    desiredKeys
-      .slice(firstExistingIdx)
-      .every((k, idx) => dom.eventsTbody.children[idx]?.dataset?.eventKey === k);
-
-  if (canPrependSameFilter) {
-    if (firstExistingIdx === 0 && dom.eventsTbody.children.length === recentFirst.length) {
-      return;
-    }
-    const fragment = document.createDocumentFragment();
-    for (let i = 0; i < firstExistingIdx; i += 1) {
-      fragment.appendChild(createEventRowNode(recentFirst[i]));
-    }
-    dom.eventsTbody.prepend(fragment);
-    while (dom.eventsTbody.children.length > recentFirst.length) {
-      dom.eventsTbody.lastElementChild?.remove();
-    }
-    return;
-  }
-
   clearNode(dom.eventsTbody);
   for (const ev of recentFirst) {
-    dom.eventsTbody.appendChild(existingMap.get(ev._eventKey) || createEventRowNode(ev));
+    dom.eventsTbody.appendChild(createEventRowNode(ev));
   }
-  dom.eventsTbody.dataset.renderedFilter = state.eventFilter;
+  dom.eventsTbody.dataset.renderedFilter = `${state.eventFilter}:${state.eventsGrouped}:${state.eventsSearchQuery}`;
 }
 
 function exportFilteredEventsNdjson() {
-  const visibleEvents = state.events.filter(matchesEventFilter);
+  const needle = state.eventsSearchQuery.trim().toLowerCase();
+  const visibleEvents = state.events.filter((ev) => eventMatchesCategory(ev) && eventMatchesSearch(ev, needle));
   if (!visibleEvents.length) {
     return;
   }
@@ -1642,6 +2205,29 @@ function exportFilteredEventsNdjson() {
 }
 
 /* Keyed Token Row Reconciliation */
+function formatTokenLimitsAndUsage(row) {
+  const capParts = [];
+  if (row.rpm_limit) capParts.push(`${row.rpm_limit} rpm`);
+  if (row.rpd_limit) capParts.push(`${compactNumber(row.rpd_limit)} rpd`);
+  if (row.max_tokens_budget) capParts.push(`${compactNumber(row.max_tokens_budget)} tok`);
+  const usageText = `${compactNumber(row.requests_used_total || 0)} req · ${compactNumber(row.tokens_used_total || 0)} tok`;
+  if (!capParts.length) {
+    return usageText;
+  }
+  return `${capParts.join(" / ")} | ${usageText}`;
+}
+
+function formatTokenScopeSubline(row) {
+  const parts = [];
+  if (Array.isArray(row.allowed_providers) && row.allowed_providers.length) {
+    parts.push(`providers: ${row.allowed_providers.join(", ")}`);
+  }
+  if (Array.isArray(row.allowed_models) && row.allowed_models.length) {
+    parts.push(`models: ${row.allowed_models.join(", ")}`);
+  }
+  return parts.join(" · ");
+}
+
 function createTokenRowNode(tokenId) {
   const tr = el("tr");
   tr.dataset.tokenId = tokenId;
@@ -1656,13 +2242,8 @@ function createTokenRowNode(tokenId) {
 
   tr.appendChild(el("td", "mono-copy", "-"));
   tr.appendChild(el("td", "mono-copy", "-"));
-
-  const actionTd = el("td", "nowrap-cell");
-  const revokeBtn = el("button", "btn btn-secondary btn-compact token-revoke-btn", "Revoke");
-  revokeBtn.type = "button";
-  revokeBtn.dataset.tokenId = tokenId;
-  actionTd.appendChild(revokeBtn);
-  tr.appendChild(actionTd);
+  tr.appendChild(el("td", "mono-copy", "-"));
+  tr.appendChild(el("td", "nowrap-cell", "-"));
   return tr;
 }
 
@@ -1678,7 +2259,17 @@ function updateTokenRowNode(tr, row) {
     }
   };
 
-  setText(cells[0], row.name || "-");
+  const scopeSub = formatTokenScopeSubline(row);
+  const nameSig = `${row.name || "-"}::${scopeSub}`;
+  if (cells[0].dataset.sig !== nameSig) {
+    cells[0].dataset.sig = nameSig;
+    clearNode(cells[0]);
+    cells[0].appendChild(el("div", "", row.name || "-"));
+    if (scopeSub) {
+      cells[0].appendChild(el("span", "token-scope-meta mono-copy", scopeSub));
+    }
+  }
+
   setText(cells[1], row.token_prefix || "-");
   setText(cells[2], row.lifetime || row.lifetime_kind || "-");
   setText(cells[3], row.role || "-");
@@ -1697,72 +2288,122 @@ function updateTokenRowNode(tr, row) {
     if (badge.textContent !== badgeText) badge.textContent = badgeText;
   }
 
-  setText(cells[5], formatTokenExpiry(row));
-  setText(cells[6], formatTokenLastUsed(row.last_used_at));
+  setText(cells[5], formatTokenLimitsAndUsage(row));
+  setText(cells[6], formatTokenExpiry(row));
+  setText(cells[7], formatTokenLastUsed(row.last_used_at));
 
-  const revokeBtn = cells[7]?.querySelector("button.token-revoke-btn");
-  if (revokeBtn) {
-    revokeBtn.dataset.tokenId = tokenId;
-    revokeBtn.disabled = status === "revoked" || !tokenId;
+  const actionSig = `${status}:${tokenId}:${state.tokenConfirmRevokeId === tokenId ? "confirm" : "idle"}`;
+  if (cells[8].dataset.sig !== actionSig) {
+    cells[8].dataset.sig = actionSig;
+    clearNode(cells[8]);
+    if (status !== "active" || !tokenId) {
+      cells[8].appendChild(el("span", "muted-copy", "-"));
+    } else if (state.tokenConfirmRevokeId === tokenId) {
+      const grp = el("div", "token-confirm-row");
+      const confirmBtn = el("button", "btn btn-primary btn-compact token-confirm-revoke-btn", "Confirm");
+      confirmBtn.type = "button";
+      confirmBtn.dataset.tokenId = tokenId;
+      const cancelBtn = el("button", "btn btn-secondary btn-compact token-cancel-revoke-btn", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.dataset.tokenId = tokenId;
+      grp.appendChild(confirmBtn);
+      grp.appendChild(cancelBtn);
+      cells[8].appendChild(grp);
+    } else {
+      const revokeBtn = el("button", "btn btn-secondary btn-compact token-revoke-btn", "Revoke");
+      revokeBtn.type = "button";
+      revokeBtn.dataset.tokenId = tokenId;
+      cells[8].appendChild(revokeBtn);
+    }
   }
+}
+
+function updateTokenFilterCounts() {
+  if (!dom.tokenStatusFilters) {
+    return;
+  }
+  const activeCount = state.tokens.filter((r) => String(r.status || "active").toLowerCase() === "active").length;
+  const revokedCount = state.tokens.filter((r) => String(r.status || "").toLowerCase() !== "active").length;
+  const allCount = state.tokens.length;
+
+  dom.tokenStatusFilters.querySelectorAll("button[data-token-status]").forEach((btn) => {
+    const mode = btn.dataset.tokenStatus;
+    const isSel = state.tokenStatusFilter === mode;
+    btn.classList.toggle("is-selected", isSel);
+    btn.setAttribute("aria-pressed", String(isSel));
+    if (mode === "active") btn.textContent = `Active (${activeCount})`;
+    else if (mode === "revoked") btn.textContent = `Revoked (${revokedCount})`;
+    else btn.textContent = `All (${allCount})`;
+  });
 }
 
 function renderTokensTable() {
   if (!dom.tokensTbody) {
     return;
   }
-  if (dom.tokensCountLabel) {
-    dom.tokensCountLabel.textContent = `${state.tokens.length} issued tokens`;
-  }
+  updateTokenFilterCounts();
 
   if (!state.connected || state.role !== "admin") {
+    if (dom.tokensCountLabel) {
+      dom.tokensCountLabel.textContent = "0 issued tokens";
+    }
     clearNode(dom.tokensTbody);
     const tr = el("tr");
     tr.appendChild(
       Object.assign(el("td", "empty-cell", "No tokens to display."), {
-        colSpan: 8,
+        colSpan: 9,
       })
     );
     dom.tokensTbody.appendChild(tr);
     return;
   }
 
-  if (!state.tokens.length) {
+  const needle = state.tokenSearchQuery.trim().toLowerCase();
+  const visibleTokens = state.tokens.filter((row) => {
+    const st = String(row.status || "active").toLowerCase();
+    if (state.tokenStatusFilter === "active" && st !== "active") {
+      return false;
+    }
+    if (state.tokenStatusFilter === "revoked" && st === "active") {
+      return false;
+    }
+    if (!needle) {
+      return true;
+    }
+    const hay = [
+      row.name,
+      row.token_id,
+      row.token_prefix,
+      row.role,
+      ...(row.allowed_models || []),
+      ...(row.allowed_providers || []),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(needle);
+  });
+
+  if (dom.tokensCountLabel) {
+    dom.tokensCountLabel.textContent = `${visibleTokens.length} matching tokens (of ${state.tokens.length})`;
+  }
+
+  if (!visibleTokens.length) {
     clearNode(dom.tokensTbody);
     const tr = el("tr");
     tr.appendChild(
-      Object.assign(el("td", "empty-cell", "No tokens issued yet."), {
-        colSpan: 8,
-      })
+      Object.assign(
+        el("td", "empty-cell", state.tokens.length ? "No matching tokens in this filter." : "No tokens issued yet."),
+        { colSpan: 9 }
+      )
     );
     dom.tokensTbody.appendChild(tr);
-    return;
-  }
-
-  const desiredIds = state.tokens.map((row) => String(row.token_id || row.id || ""));
-  const existingRows = new Map();
-  for (const child of dom.tokensTbody.children) {
-    if (child.tagName === "TR" && child.dataset.tokenId) {
-      existingRows.set(child.dataset.tokenId, child);
-    }
-  }
-
-  const orderMatches =
-    dom.tokensTbody.children.length === desiredIds.length &&
-    desiredIds.every((id, idx) => dom.tokensTbody.children[idx]?.dataset?.tokenId === id);
-
-  if (orderMatches) {
-    for (let i = 0; i < state.tokens.length; i += 1) {
-      updateTokenRowNode(dom.tokensTbody.children[i], state.tokens[i]);
-    }
     return;
   }
 
   clearNode(dom.tokensTbody);
-  for (let i = 0; i < state.tokens.length; i += 1) {
-    const row = state.tokens[i];
-    const tokenId = desiredIds[i];
-    const tr = existingRows.get(tokenId) || createTokenRowNode(tokenId);
+  for (const row of visibleTokens) {
+    const tokenId = String(row.token_id || row.id || "");
+    const tr = createTokenRowNode(tokenId);
     updateTokenRowNode(tr, row);
     dom.tokensTbody.appendChild(tr);
   }
@@ -1939,26 +2580,64 @@ async function refreshDashboardData({ forceCatalog = false, silent = false } = {
     return false;
   }
   state.isRefreshing = true;
+  const wasConnected = state.connected;
 
   try {
-    const healthRes = await apiJson("/health");
-    if (!healthRes.ok || !healthRes.data || !healthRes.data.providers) {
-      setConnectedState(false, null);
-      setAuthFeedback("Invalid gateway API key or gateway unavailable.", "is-error");
+    let healthRes;
+    try {
+      healthRes = await apiJson("/health");
+    } catch (_netErr) {
+      if (!wasConnected) {
+        setConnectedState(false, null);
+      }
+      setAuthFeedback("Gateway unreachable.", "is-error");
       return false;
     }
 
-    const modelsRes = await apiJson(`/v1/models${forceCatalog ? "?refresh=true" : ""}`);
-    if (!modelsRes.ok) {
-      setConnectedState(false, null);
-      setAuthFeedback("Authentication failed while loading /v1/models.", "is-error");
+    if (!healthRes.ok || !healthRes.data || !healthRes.data.providers) {
+      if (wasConnected) {
+        disconnectKey("Session expired or revoked. Enter an active key.");
+      } else {
+        setConnectedState(false, null);
+        setAuthFeedback("Invalid or expired API key.", "is-error");
+      }
       return false;
+    }
+
+    const shouldSyncCatalog =
+      forceCatalog ||
+      !state.catalogModels.length ||
+      Date.now() - state.lastCatalogSyncMs >= CATALOG_POLL_INTERVAL_MS;
+
+    if (shouldSyncCatalog) {
+      let modelsRes;
+      try {
+        modelsRes = await apiJson(`/v1/models${forceCatalog ? "?refresh=true" : ""}`);
+      } catch (_netErr) {
+        setAuthFeedback("Gateway unreachable while loading models.", "is-error");
+        return false;
+      }
+      if (!modelsRes.ok) {
+        if (wasConnected && modelsRes.status === 401) {
+          disconnectKey("Session expired or revoked. Enter an active key.");
+        } else {
+          setConnectedState(false, null);
+          setAuthFeedback("Invalid or expired API key.", "is-error");
+        }
+        return false;
+      }
+      state.catalogModels = Array.isArray(modelsRes.data?.data) ? modelsRes.data.data : [];
+      state.lastCatalogSyncMs = Date.now();
     }
 
     const healthRole = healthRes.data.role;
     let quotasRes = { ok: false, data: null };
     if (healthRole === "admin" || !healthRole) {
-      quotasRes = await apiJson("/v1/quotas");
+      try {
+        quotasRes = await apiJson("/v1/quotas");
+      } catch (_netErr) {
+        quotasRes = { ok: false, data: null };
+      }
     }
     const isAdmin =
       healthRole === "admin"
@@ -1968,8 +2647,20 @@ async function refreshDashboardData({ forceCatalog = false, silent = false } = {
     const roleChanged = state.role !== nextRole || !state.connected;
 
     state.health = healthRes.data;
-    state.catalogModels = Array.isArray(modelsRes.data?.data) ? modelsRes.data.data : [];
-    state.quotas = isAdmin ? quotasRes.data : null;
+    if (isAdmin) {
+      state.quotas = quotasRes.data;
+    } else {
+      purgeAdminTelemetry();
+    }
+
+    if (
+      !state.pgModelUserEdited &&
+      dom.pgModelInput &&
+      state.catalogModels.length &&
+      (!dom.pgModelInput.value || dom.pgModelInput.value === DEFAULT_PLAYGROUND_MODEL)
+    ) {
+      dom.pgModelInput.value = defaultChatModelFromCatalog();
+    }
 
     setConnectedState(true, nextRole);
     if (roleChanged && !isAdmin) {
@@ -1993,7 +2684,7 @@ async function refreshDashboardData({ forceCatalog = false, silent = false } = {
     });
     renderActiveView(state.currentRoute);
 
-    if (isAdmin) {
+    if (isAdmin && (forceCatalog || !state.tokensLoaded || state.currentRoute === "/tokens")) {
       await loadTokens({ silent });
     }
     return true;
@@ -2010,10 +2701,13 @@ async function connectWithKey(key, { autoCollapse = true } = {}) {
   }
 
   stopBackgroundStreams();
+  purgeAdminTelemetry();
+  state.catalogModels = [];
+  state.lastCatalogSyncMs = 0;
   state.apiKey = cleaned;
   setAuthFeedback("Connecting to gateway...");
 
-  const ok = await refreshDashboardData();
+  const ok = await refreshDashboardData({ forceCatalog: false });
   if (!ok) {
     sessionStorage.removeItem(SESSION_KEY_STORAGE);
     state.apiKey = "";
@@ -2034,28 +2728,29 @@ async function connectWithKey(key, { autoCollapse = true } = {}) {
   return true;
 }
 
-function disconnectKey() {
+function disconnectKey(feedbackMessage = "Disconnected.") {
   stopBackgroundStreams();
   sessionStorage.removeItem(SESSION_KEY_STORAGE);
   state.apiKey = "";
   state.health = null;
   state.catalogModels = [];
-  state.quotas = null;
-  state.events = [];
-  state.lastEventId = null;
+  state.lastCatalogSyncMs = 0;
   state.providerFilter = "all";
+  state.modalityFilter = "all";
   state.searchQuery = "";
   state.selectedModel = "";
-  state.tokens = [];
-  state.tokensLoaded = false;
+  state.selectedSlotId = "";
+  purgeAdminTelemetry();
   clearTokenReveal();
-  closeEventDetail();
   setTokenFormFeedback("");
   if (dom.catalogSearch) dom.catalogSearch.value = "";
   if (dom.gatewayKeyInput) dom.gatewayKeyInput.value = "";
   setConnectedState(false, null);
   setAuthDrawerOpen(true);
-  setAuthFeedback("Disconnected.");
+  setAuthFeedback(feedbackMessage, feedbackMessage === "Disconnected." ? "" : "is-error");
+  if (feedbackMessage !== "Disconnected.") {
+    dom.gatewayKeyInput?.focus();
+  }
   Object.keys(state.dirtyViews).forEach((r) => {
     state.dirtyViews[r] = true;
   });
@@ -2064,8 +2759,10 @@ function disconnectKey() {
 
 /* Multi-Turn Playground Workbench */
 function buildPlaygroundPayload() {
-  const model = (dom.pgModelInput?.value || "models/gemini-2.5-flash-lite").trim();
+  const model = (dom.pgModelInput?.value || DEFAULT_PLAYGROUND_MODEL).trim();
   const maxTokens = Math.max(1, Math.min(16384, Number(dom.pgMaxTokens?.value || 256)));
+  const tempRaw = Number(dom.pgTemperature?.value ?? 0.7);
+  const topPRaw = Number(dom.pgTopP?.value ?? 1);
   const useStream = Boolean(dom.pgStreamToggle?.checked);
   const systemPrompt = (dom.pgSystemInput?.value || "").trim();
 
@@ -2079,14 +2776,136 @@ function buildPlaygroundPayload() {
       messages.push({ role: turn.role === "assistant" ? "assistant" : "user", content });
     }
   }
-  return { model, messages, max_tokens: maxTokens, stream: useStream };
+  const payload = { model, messages, max_tokens: maxTokens, stream: useStream };
+  if (Number.isFinite(tempRaw) && tempRaw !== 0.7) {
+    payload.temperature = Math.max(0, Math.min(2, tempRaw));
+  }
+  if (Number.isFinite(topPRaw) && topPRaw !== 1) {
+    payload.top_p = Math.max(0, Math.min(1, topPRaw));
+  }
+  return payload;
+}
+
+function updatePlaygroundCodePreview(payload = buildPlaygroundPayload()) {
+  if (!dom.pgViewCodeOutput) {
+    return;
+  }
+  const baseUrl = `${window.location.origin}/v1`;
+  const keyHint = (dom.pgCustomTokenInput?.value || "").trim() ? "YOUR_CUSTOM_TOKEN" : "YOUR_GATEWAY_API_KEY";
+  if (state.pgCodeLang === "curl") {
+    dom.pgViewCodeOutput.textContent = [
+      `curl -X POST ${baseUrl}/chat/completions \\`,
+      `  -H "Authorization: Bearer ${keyHint}" \\`,
+      '  -H "Content-Type: application/json" \\',
+      `  -d '${JSON.stringify(payload)}'`,
+    ].join("\n");
+    return;
+  }
+  dom.pgViewCodeOutput.textContent = [
+    "from openai import OpenAI",
+    "",
+    "client = OpenAI(",
+    `    base_url="${baseUrl}",`,
+    `    api_key="${keyHint}",`,
+    ")",
+    `resp = client.chat.completions.create(**${JSON.stringify(payload, null, 2).replace(/true/g, "True").replace(/false/g, "False")})`,
+    'print(resp.choices[0].message.content if hasattr(resp, "choices") else resp)',
+  ].join("\n");
 }
 
 function updateWireRequestPreview() {
-  if (!dom.pgWireRequestCode) {
+  const payload = buildPlaygroundPayload();
+  if (dom.pgWireRequestCode) {
+    dom.pgWireRequestCode.textContent = JSON.stringify(payload, null, 2);
+  }
+  updatePlaygroundCodePreview(payload);
+}
+
+function appendInlineFormattedText(parent, text) {
+  const parts = String(text || "").split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+      parent.appendChild(el("code", "pg-md-inline", part.slice(1, -1)));
+    } else if (part.startsWith("**") && part.endsWith("**") && part.length >= 4) {
+      parent.appendChild(el("strong", "", part.slice(2, -2)));
+    } else {
+      parent.appendChild(document.createTextNode(part));
+    }
+  }
+}
+
+function renderSafeMarkdown(container, markdownText) {
+  clearNode(container);
+  const raw = String(markdownText || "");
+  if (!raw.trim()) {
+    container.textContent = raw;
     return;
   }
-  dom.pgWireRequestCode.textContent = JSON.stringify(buildPlaygroundPayload(), null, 2);
+  const lines = raw.split(/\r?\n/);
+  let inFence = false;
+  let fenceLines = [];
+  let listNode = null;
+
+  const flushList = () => {
+    if (listNode) {
+      container.appendChild(listNode);
+      listNode = null;
+    }
+  };
+
+  for (const line of lines) {
+    if (line.trim().startsWith("```")) {
+      flushList();
+      if (!inFence) {
+        inFence = true;
+        fenceLines = [];
+      } else {
+        const pre = el("pre", "pg-md-code");
+        pre.appendChild(el("code", "", fenceLines.join("\n")));
+        container.appendChild(pre);
+        inFence = false;
+        fenceLines = [];
+      }
+      continue;
+    }
+    if (inFence) {
+      fenceLines.push(line);
+      continue;
+    }
+    if (!line.trim()) {
+      flushList();
+      continue;
+    }
+    const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+    if (headingMatch) {
+      flushList();
+      const h = el("h4", "pg-md-h");
+      appendInlineFormattedText(h, headingMatch[1]);
+      container.appendChild(h);
+      continue;
+    }
+    const listMatch = line.match(/^\s*(?:[-*]|\d+\.)\s+(.+)$/);
+    if (listMatch) {
+      if (!listNode) {
+        listNode = el("ul", "pg-md-list");
+      }
+      const li = el("li", "");
+      appendInlineFormattedText(li, listMatch[1]);
+      listNode.appendChild(li);
+      continue;
+    }
+    flushList();
+    const p = el("p", "pg-md-p");
+    appendInlineFormattedText(p, line);
+    container.appendChild(p);
+  }
+  if (inFence && fenceLines.length) {
+    const pre = el("pre", "pg-md-code");
+    pre.appendChild(el("code", "", fenceLines.join("\n")));
+    container.appendChild(pre);
+  }
+  flushList();
 }
 
 function setPlaygroundTab(tabName) {
@@ -2099,6 +2918,7 @@ function setPlaygroundTab(tabName) {
   if (dom.pgPanelPreview) dom.pgPanelPreview.hidden = tabName !== "preview";
   if (dom.pgPanelWire) dom.pgPanelWire.hidden = tabName !== "wire";
   if (dom.pgPanelRouting) dom.pgPanelRouting.hidden = tabName !== "routing";
+  if (dom.pgPanelCode) dom.pgPanelCode.hidden = tabName !== "code";
 }
 
 function renderPlaygroundTurns() {
@@ -2197,7 +3017,8 @@ function renderRoutingTelemetry(headers, modelUsed, { ttftMs = null, totalMs = n
 
 async function runPlaygroundRequest(ev) {
   ev.preventDefault();
-  if (!state.connected || !state.apiKey) {
+  const customToken = (dom.pgCustomTokenInput?.value || "").trim();
+  if ((!state.connected || !state.apiKey) && !customToken) {
     dom.pgResponseBox.className = "pg-response-surface is-error";
     dom.pgResponseBox.textContent = "Connect your GATEWAY_API_KEY first before sending a Playground request.";
     setAuthDrawerOpen(true);
@@ -2234,7 +3055,7 @@ async function runPlaygroundRequest(ev) {
   try {
     const resp = await fetch("/v1/chat/completions", {
       method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
+      headers: playgroundAuthHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -2263,7 +3084,11 @@ async function runPlaygroundRequest(ev) {
       const content = data?.choices?.[0]?.message?.content;
       const formattedJson = JSON.stringify(data, null, 2);
       state.pgLastResponseText = content || "";
-      dom.pgResponseBox.textContent = content || formattedJson;
+      if (content) {
+        renderSafeMarkdown(dom.pgResponseBox, content);
+      } else {
+        dom.pgResponseBox.textContent = formattedJson;
+      }
       if (dom.pgWireResponseCode) dom.pgWireResponseCode.textContent = formattedJson;
       dom.pgTimingLabel.textContent = `TTFT: ${formatMs(totalMs)} | Total: ${formatMs(totalMs)}`;
       if (dom.pgUseResponseBtn) dom.pgUseResponseBtn.disabled = !state.pgLastResponseText;
@@ -2338,16 +3163,24 @@ async function runPlaygroundRequest(ev) {
     state.pgLastResponseText = assembled;
     if (!assembled) {
       dom.pgResponseBox.textContent = "(Upstream completed with empty visible text chunk; try increasing Max Tokens.)";
+    } else {
+      renderSafeMarkdown(dom.pgResponseBox, assembled);
     }
     dom.pgTimingLabel.textContent = `TTFT: ${formatMs(ttftMs)} | Total: ${formatMs(totalMs)}`;
     if (dom.pgUseResponseBtn) dom.pgUseResponseBtn.disabled = !state.pgLastResponseText;
     renderRoutingTelemetry(resp.headers, payload.model, { ttftMs, totalMs, status: resp.status }, true);
   } catch (err) {
+    const totalMs = performance.now() - t0;
     if (err && err.name === "AbortError") {
-      dom.pgResponseBox.textContent = `${assembled}\n\n[Aborted by user]`.trim();
+      state.pgLastResponseText = assembled;
+      dom.pgResponseBox.className = "pg-response-surface";
+      dom.pgResponseBox.textContent = assembled ? `${assembled}\n\n[Aborted by user]` : "[Aborted by user]";
+      dom.pgTimingLabel.textContent = `TTFT: ${formatMs(ttftMs)} | Total: ${formatMs(totalMs)} (aborted)`;
+      if (dom.pgUseResponseBtn) dom.pgUseResponseBtn.disabled = !state.pgLastResponseText;
     } else {
       dom.pgResponseBox.className = "pg-response-surface is-error";
       dom.pgResponseBox.textContent = `Request failed: ${err?.message || String(err)}`;
+      dom.pgTimingLabel.textContent = `TTFT: - | Total: ${formatMs(totalMs)}`;
     }
   } finally {
     dom.pgRunBtn.disabled = false;
@@ -2357,8 +3190,15 @@ async function runPlaygroundRequest(ev) {
   }
 }
 
-function resetPlaygroundOutput() {
+function resetPlaygroundOutput(resetInputs = false) {
   state.pgLastResponseText = "";
+  if (resetInputs) {
+    state.pgTurns = [{ role: "user", content: DEFAULT_PLAYGROUND_PROMPT }];
+    if (dom.pgSystemInput) dom.pgSystemInput.value = "";
+    if (dom.pgTemperature) dom.pgTemperature.value = "0.7";
+    if (dom.pgTopP) dom.pgTopP.value = "1";
+    renderPlaygroundTurns();
+  }
   dom.pgResponseBox.className = "pg-response-surface";
   dom.pgResponseBox.textContent = READY_PROMPT_TEXT;
   dom.pgTimingLabel.textContent = "TTFT: - | Total: -";
@@ -2376,9 +3216,35 @@ function getCmdkMatches(queryText) {
     detail: path,
     target: path,
   }));
+
+  const actionItems = [
+    { kind: "action", actionId: "open-playground", label: "Action: Open Playground", detail: "Test prompt completion" },
+    { kind: "action", actionId: "create-token", label: "Action: Create API Token", detail: "Open token builder" },
+    { kind: "action", actionId: "toggle-auth", label: "Action: Toggle API Key Drawer", detail: "Connect or swap key" },
+  ];
+  if (state.connected && state.role === "admin") {
+    actionItems.push({
+      kind: "action",
+      actionId: "reset-circuits",
+      label: "Action: Reset Open Circuits",
+      detail: "Clear cooldowns across pools",
+    });
+  }
+  if (state.connected) {
+    actionItems.push({
+      kind: "action",
+      actionId: "disconnect",
+      label: "Action: Disconnect Session",
+      detail: "Clear active session key",
+    });
+  }
+
   const matchedRoutes = needle
     ? routeItems.filter((r) => `${r.label} ${r.detail}`.toLowerCase().includes(needle))
     : routeItems;
+  const matchedActions = needle
+    ? actionItems.filter((a) => `${a.label} ${a.detail}`.toLowerCase().includes(needle))
+    : actionItems.slice(0, 3);
 
   const modelMatches = [];
   if (state.connected && state.catalogModels.length) {
@@ -2399,7 +3265,7 @@ function getCmdkMatches(queryText) {
       }
     }
   }
-  return [...matchedRoutes, ...modelMatches];
+  return [...matchedRoutes, ...matchedActions, ...modelMatches];
 }
 
 function renderCmdkResults() {
@@ -2432,6 +3298,22 @@ function renderCmdkResults() {
 
 function executeCmdkItem(item) {
   closeCmdkModal();
+  if (item.kind === "action") {
+    if (item.actionId === "open-playground") {
+      navigate("/playground");
+    } else if (item.actionId === "create-token") {
+      navigate("/tokens", { focusHeading: false });
+      dom.tokenNameInput?.focus();
+    } else if (item.actionId === "toggle-auth") {
+      setAuthDrawerOpen(true);
+      dom.gatewayKeyInput?.focus();
+    } else if (item.actionId === "reset-circuits") {
+      resetCircuitsForScope();
+    } else if (item.actionId === "disconnect") {
+      disconnectKey();
+    }
+    return;
+  }
   if (item.kind === "model") {
     state.selectedModel = item.modelId;
   }
@@ -2518,8 +3400,21 @@ function bindEvents() {
     disconnectKey();
   });
 
-  /* Overview provider ledger row -> deep-link to /catalog?provider=... */
-  dom.providerLedgerTbody?.addEventListener("click", (ev) => {
+  /* Overview provider ledger row -> Reset circuit inline OR deep-link to /catalog?provider=... */
+  dom.overviewResetAllBtn?.addEventListener("click", async () => {
+    dom.overviewResetAllBtn.disabled = true;
+    await resetCircuitsForScope();
+    dom.overviewResetAllBtn.disabled = false;
+  });
+
+  dom.providerLedgerTbody?.addEventListener("click", async (ev) => {
+    const resetBtn = ev.target.closest("button.provider-reset-btn[data-reset-provider]");
+    if (resetBtn) {
+      ev.stopPropagation();
+      resetBtn.disabled = true;
+      await resetCircuitsForScope({ provider: resetBtn.dataset.resetProvider });
+      return;
+    }
     const trigger = ev.target.closest("[data-provider]");
     const slug = trigger?.dataset?.provider;
     if (slug) {
@@ -2539,6 +3434,45 @@ function bindEvents() {
       renderCatalogTable();
       syncCatalogQueryUrl();
     }
+  });
+
+  dom.modalityFilterPills?.addEventListener("click", (ev) => {
+    const pill = ev.target.closest("button.filter-chip[data-filter-modality]");
+    if (!pill || !dom.modalityFilterPills.contains(pill)) {
+      return;
+    }
+    state.modalityFilter = pill.dataset.filterModality || "all";
+    dom.modalityFilterPills.querySelectorAll("button.filter-chip[data-filter-modality]").forEach((other) => {
+      const active = other === pill;
+      other.classList.toggle("is-selected", active);
+      other.setAttribute("aria-pressed", String(active));
+    });
+    state.page = 1;
+    renderCatalogTable();
+  });
+
+  dom.catalogDataTable?.querySelector("thead")?.addEventListener("click", (ev) => {
+    const sortBtn = ev.target.closest("button.th-sort-btn[data-sort-col]");
+    if (!sortBtn) {
+      return;
+    }
+    const col = sortBtn.dataset.sortCol;
+    if (state.sortCol === col) {
+      if (state.sortDir === "asc") {
+        state.sortDir = "desc";
+      } else {
+        state.sortCol = "";
+        state.sortDir = "asc";
+      }
+    } else {
+      state.sortCol = col;
+      state.sortDir = col === "rpm" ? "desc" : "asc";
+    }
+    dom.catalogDataTable.querySelectorAll("button.th-sort-btn[data-sort-col]").forEach((b) => {
+      b.classList.toggle("is-sorted", b.dataset.sortCol === state.sortCol);
+    });
+    state.page = 1;
+    renderCatalogTable();
   });
 
   dom.catalogSearch?.addEventListener("input", () => {
@@ -2628,6 +3562,81 @@ function bindEvents() {
     }
   });
 
+  dom.copyModelIdBtn?.addEventListener("click", async () => {
+    if (!state.selectedModel) return;
+    try {
+      await navigator.clipboard.writeText(state.selectedModel);
+      dom.copyModelIdBtn.textContent = "Copied!";
+      setTimeout(() => {
+        dom.copyModelIdBtn.textContent = "Copy ID";
+      }, 1200);
+    } catch (_err) {
+      dom.copyModelIdBtn.textContent = "Err";
+    }
+  });
+
+  dom.copyQualifiedIdBtn?.addEventListener("click", async () => {
+    const qid = dom.copyQualifiedIdBtn?.dataset?.qualifiedId || state.selectedModel;
+    if (!qid) return;
+    const prevText = dom.copyQualifiedIdBtn.textContent;
+    try {
+      await navigator.clipboard.writeText(qid);
+      dom.copyQualifiedIdBtn.textContent = "Copied!";
+      setTimeout(() => {
+        dom.copyQualifiedIdBtn.textContent = prevText;
+      }, 1200);
+    } catch (_err) {
+      dom.copyQualifiedIdBtn.textContent = "Err";
+    }
+  });
+
+  dom.inspectorResetCircuitBtn?.addEventListener("click", async () => {
+    if (!state.selectedModel) return;
+    dom.inspectorResetCircuitBtn.disabled = true;
+    await resetCircuitsForScope({ model: state.selectedModel });
+    dom.inspectorResetCircuitBtn.disabled = false;
+  });
+
+  dom.inspectorLimitsForm?.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!state.connected || state.role !== "admin") return;
+    const model = dom.inspectorLimitsForm.dataset.modelId || state.selectedModel;
+    const provider = dom.inspectorLimitsForm.dataset.provider || "";
+    if (!provider || !model) return;
+
+    const payload = { provider, model };
+    const rpmVal = Number(dom.limitRpmInput?.value);
+    const tpmVal = Number(dom.limitTpmInput?.value);
+    const rpdVal = Number(dom.limitRpdInput?.value);
+    if (Number.isInteger(rpmVal) && rpmVal >= 1) payload.rpm = rpmVal;
+    if (Number.isInteger(tpmVal) && tpmVal >= 1) payload.tpm = tpmVal;
+    if (Number.isInteger(rpdVal) && rpdVal >= 1) payload.rpd = rpdVal;
+    if (!payload.rpm && !payload.tpm && !payload.rpd) {
+      if (dom.inspectorLimitsStatus) dom.inspectorLimitsStatus.textContent = "Enter >= 1 limit.";
+      return;
+    }
+
+    if (dom.limitSaveBtn) dom.limitSaveBtn.disabled = true;
+    if (dom.inspectorLimitsStatus) dom.inspectorLimitsStatus.textContent = "Saving...";
+    try {
+      const res = await apiJson("/v1/limits", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        if (dom.inspectorLimitsStatus) {
+          dom.inspectorLimitsStatus.textContent = res.data?.error?.message || `HTTP ${res.status}`;
+        }
+        return;
+      }
+      if (dom.inspectorLimitsStatus) dom.inspectorLimitsStatus.textContent = "Saved";
+      await refreshDashboardData({ silent: true });
+    } finally {
+      if (dom.limitSaveBtn) dom.limitSaveBtn.disabled = false;
+    }
+  });
+
   /* Playground workbench bindings */
   document.querySelectorAll(".pg-inspector-tab[data-pg-tab]").forEach((tab) => {
     tab.addEventListener("click", () => {
@@ -2635,10 +3644,59 @@ function bindEvents() {
     });
   });
 
-  dom.pgModelInput?.addEventListener("input", updateWireRequestPreview);
+  document.querySelectorAll(".pg-code-tab[data-pg-code-lang]").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      state.pgCodeLang = tab.dataset.pgCodeLang || "python";
+      document.querySelectorAll(".pg-code-tab[data-pg-code-lang]").forEach((other) => {
+        const active = other === tab;
+        other.classList.toggle("is-active", active);
+        other.setAttribute("aria-pressed", String(active));
+      });
+      updatePlaygroundCodePreview();
+    });
+  });
+
+  dom.pgCopyCodeBtn?.addEventListener("click", async () => {
+    const text = dom.pgViewCodeOutput?.textContent || "";
+    try {
+      await navigator.clipboard.writeText(text);
+      dom.pgCopyCodeBtn.textContent = "Copied!";
+      setTimeout(() => {
+        dom.pgCopyCodeBtn.textContent = "Copy Code";
+      }, 1400);
+    } catch (_err) {
+      dom.pgCopyCodeBtn.textContent = "Copy manually";
+    }
+  });
+
+  dom.pgModelInput?.addEventListener("input", () => {
+    state.pgModelUserEdited = true;
+    updateWireRequestPreview();
+  });
   dom.pgMaxTokens?.addEventListener("input", updateWireRequestPreview);
+  dom.pgTemperature?.addEventListener("input", updateWireRequestPreview);
+  dom.pgTopP?.addEventListener("input", updateWireRequestPreview);
   dom.pgStreamToggle?.addEventListener("change", updateWireRequestPreview);
   dom.pgSystemInput?.addEventListener("input", updateWireRequestPreview);
+  dom.pgCustomTokenInput?.addEventListener("input", () => {
+    if (dom.pgClearTokenBtn) {
+      dom.pgClearTokenBtn.hidden = !(dom.pgCustomTokenInput.value || "").trim();
+    }
+    updatePlaygroundCodePreview();
+  });
+  dom.pgClearTokenBtn?.addEventListener("click", () => {
+    if (dom.pgCustomTokenInput) dom.pgCustomTokenInput.value = "";
+    dom.pgClearTokenBtn.hidden = true;
+    updatePlaygroundCodePreview();
+  });
+
+  dom.pgStarterPills?.addEventListener("click", (ev) => {
+    const chip = ev.target.closest("button.pg-starter-chip[data-starter-prompt]");
+    if (!chip) return;
+    const promptText = chip.dataset.starterPrompt || DEFAULT_PLAYGROUND_PROMPT;
+    state.pgTurns = [{ role: "user", content: promptText }];
+    renderPlaygroundTurns();
+  });
 
   dom.pgAddTurnBtn?.addEventListener("click", () => {
     const lastRole = state.pgTurns[state.pgTurns.length - 1]?.role || "user";
@@ -2694,7 +3752,7 @@ function bindEvents() {
   dom.pgStopBtn?.addEventListener("click", () => {
     state.pgAbort?.abort();
   });
-  dom.pgClearBtn?.addEventListener("click", resetPlaygroundOutput);
+  dom.pgClearBtn?.addEventListener("click", () => resetPlaygroundOutput(true));
 
   /* Events controls */
   dom.eventsFilterPills?.addEventListener("click", (ev) => {
@@ -2727,7 +3785,20 @@ function bindEvents() {
     renderOverviewRecentEvents();
   });
 
-  dom.eventDetailCloseBtn?.addEventListener("click", closeEventDetail);
+  dom.eventDetailBackdrop?.addEventListener("click", () => closeEventDetail(true));
+  dom.eventDetailCloseBtn?.addEventListener("click", () => closeEventDetail(true));
+
+  dom.eventsSearchInput?.addEventListener("input", () => {
+    state.eventsSearchQuery = dom.eventsSearchInput.value;
+    renderEventsTable();
+  });
+
+  dom.eventsGroupToggle?.addEventListener("click", () => {
+    state.eventsGrouped = !state.eventsGrouped;
+    dom.eventsGroupToggle.setAttribute("aria-pressed", String(state.eventsGrouped));
+    dom.eventsGroupToggle.textContent = state.eventsGrouped ? "Grouped Traces" : "Raw Stream";
+    renderEventsTable();
+  });
 
   dom.eventInspectModelBtn?.addEventListener("click", () => {
     const model = dom.eventInspectModelBtn?.dataset?.modelId;
@@ -2805,18 +3876,55 @@ function bindEvents() {
       dom.tokenNameInput?.focus();
       return;
     }
+    const parseCsvInput = (inputEl) => {
+      const raw = (inputEl?.value || "").trim();
+      if (!raw) return undefined;
+      const items = raw
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+      return items.length ? items : undefined;
+    };
+    const parseIntInput = (inputEl, label) => {
+      const raw = (inputEl?.value || "").trim();
+      if (!raw) return undefined;
+      const num = Number(raw);
+      if (!Number.isInteger(num) || num < 1) {
+        throw new Error(`${label} must be a positive integer.`);
+      }
+      return num;
+    };
+
+    let requestBody;
+    try {
+      requestBody = {
+        name,
+        lifetime: state.tokenLifetime,
+        ttl_seconds: state.tokenTtlSeconds,
+        role: state.tokenRole,
+      };
+      const rpmCap = parseIntInput(dom.tokenRpmLimitInput, "RPM Cap");
+      const rpdCap = parseIntInput(dom.tokenRpdLimitInput, "RPD Cap");
+      const budgetCap = parseIntInput(dom.tokenBudgetInput, "Token Budget");
+      const allowedProviders = parseCsvInput(dom.tokenAllowedProvidersInput);
+      const allowedModels = parseCsvInput(dom.tokenAllowedModelsInput);
+      if (rpmCap !== undefined) requestBody.rpm_limit = rpmCap;
+      if (rpdCap !== undefined) requestBody.rpd_limit = rpdCap;
+      if (budgetCap !== undefined) requestBody.max_tokens_budget = budgetCap;
+      if (allowedProviders !== undefined) requestBody.allowed_providers = allowedProviders;
+      if (allowedModels !== undefined) requestBody.allowed_models = allowedModels;
+    } catch (validationErr) {
+      setTokenFormFeedback(validationErr?.message || "Invalid token limits or scope.", "is-error");
+      return;
+    }
+
     if (dom.tokenCreateBtn) dom.tokenCreateBtn.disabled = true;
     setTokenFormFeedback("Minting API token...");
     try {
       const res = await apiJson("/v1/tokens", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name,
-          lifetime: state.tokenLifetime,
-          ttl_seconds: state.tokenTtlSeconds,
-          role: state.tokenRole,
-        }),
+        body: JSON.stringify(requestBody),
       });
       if (!res.ok || !res.data || !res.data.token) {
         setTokenFormFeedback(res.data?.error?.message || `Failed to create token (HTTP ${res.status}).`, "is-error");
@@ -2827,9 +3935,15 @@ function bindEvents() {
       if (dom.tokenSecretValue) dom.tokenSecretValue.textContent = res.data.token;
       if (dom.tokenRevealMeta) {
         const expLabel = formatTokenExpiry(res.data);
-        dom.tokenRevealMeta.textContent = `${res.data.name || name} (${res.data.role || state.tokenRole} | ${res.data.lifetime || state.tokenLifetime} | ${expLabel}). Copy this secret before dismissing; only its SHA-256 digest is stored in SQLite.`;
+        const scopeLabel = formatTokenScopeSubline(res.data);
+        dom.tokenRevealMeta.textContent = `${res.data.name || name} (${res.data.role || state.tokenRole} | ${res.data.lifetime || state.tokenLifetime} | ${expLabel}${scopeLabel ? ` | ${scopeLabel}` : ""}). Copy before dismissing; only SHA-256 digest is stored.`;
       }
       if (dom.tokenNameInput) dom.tokenNameInput.value = "";
+      if (dom.tokenRpmLimitInput) dom.tokenRpmLimitInput.value = "";
+      if (dom.tokenRpdLimitInput) dom.tokenRpdLimitInput.value = "";
+      if (dom.tokenBudgetInput) dom.tokenBudgetInput.value = "";
+      if (dom.tokenAllowedProvidersInput) dom.tokenAllowedProvidersInput.value = "";
+      if (dom.tokenAllowedModelsInput) dom.tokenAllowedModelsInput.value = "";
       setTokenFormFeedback(`Issued token ${res.data.token_prefix || res.data.token_id || name}.`, "is-ok");
       await loadTokens();
     } catch (err) {
@@ -2841,28 +3955,80 @@ function bindEvents() {
     }
   });
 
+  dom.tokenStatusFilters?.addEventListener("click", (ev) => {
+    const pill = ev.target.closest("button.filter-chip[data-token-status]");
+    if (!pill || !dom.tokenStatusFilters.contains(pill)) return;
+    state.tokenStatusFilter = pill.dataset.tokenStatus || "active";
+    renderTokensTable();
+  });
+
+  dom.tokenSearchInput?.addEventListener("input", () => {
+    state.tokenSearchQuery = dom.tokenSearchInput.value;
+    renderTokensTable();
+  });
+
   dom.tokensTbody?.addEventListener("click", async (ev) => {
-    const btn = ev.target.closest("button.token-revoke-btn[data-token-id]");
-    if (!btn || !dom.tokensTbody.contains(btn) || btn.disabled) return;
+    const startBtn = ev.target.closest("button.token-revoke-btn[data-token-id]");
+    if (startBtn && dom.tokensTbody.contains(startBtn)) {
+      if (!state.connected || state.role !== "admin") {
+        setTokenFormFeedback(TOKENS_ADMIN_NOTICE_TEXT, "is-error");
+        return;
+      }
+      state.tokenConfirmRevokeId = startBtn.dataset.tokenId || "";
+      renderTokensTable();
+      return;
+    }
+
+    const cancelBtn = ev.target.closest("button.token-cancel-revoke-btn[data-token-id]");
+    if (cancelBtn && dom.tokensTbody.contains(cancelBtn)) {
+      state.tokenConfirmRevokeId = "";
+      renderTokensTable();
+      return;
+    }
+
+    const confirmBtn = ev.target.closest("button.token-confirm-revoke-btn[data-token-id]");
+    if (!confirmBtn || !dom.tokensTbody.contains(confirmBtn) || confirmBtn.disabled) return;
     if (!state.connected || state.role !== "admin") {
       setTokenFormFeedback(TOKENS_ADMIN_NOTICE_TEXT, "is-error");
       return;
     }
-    const tokenId = btn.dataset.tokenId;
+    const tokenId = confirmBtn.dataset.tokenId;
     if (!tokenId) return;
-    btn.disabled = true;
+    confirmBtn.disabled = true;
     try {
       const res = await apiJson(`/v1/tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" });
       if (!res.ok) {
         setTokenFormFeedback(res.data?.error?.message || `Failed to revoke token (HTTP ${res.status}).`, "is-error");
-        btn.disabled = false;
+        confirmBtn.disabled = false;
         return;
       }
+      state.tokenConfirmRevokeId = "";
       setTokenFormFeedback(`Revoked token ${tokenId}.`, "is-ok");
       await loadTokens();
     } catch (err) {
       setTokenFormFeedback(`Failed to revoke token: ${err?.message || String(err)}`, "is-error");
-      btn.disabled = false;
+      confirmBtn.disabled = false;
+    }
+  });
+
+  dom.tokenCopyCurlBtn?.addEventListener("click", async () => {
+    const secret = state.lastCreatedSecret || dom.tokenSecretValue?.textContent || "";
+    if (!secret) return;
+    const testModel = state.selectedModel || defaultChatModelFromCatalog();
+    const curlText = [
+      `curl -X POST ${window.location.origin}/v1/chat/completions \\`,
+      `  -H "Authorization: Bearer ${secret}" \\`,
+      '  -H "Content-Type: application/json" \\',
+      `  -d '{"model":"${testModel}","messages":[{"role":"user","content":"Hello!"}]}'`,
+    ].join("\n");
+    try {
+      await navigator.clipboard.writeText(curlText);
+      dom.tokenCopyCurlBtn.textContent = "Copied!";
+      setTimeout(() => {
+        dom.tokenCopyCurlBtn.textContent = "Copy cURL";
+      }, 1400);
+    } catch (_err) {
+      dom.tokenCopyCurlBtn.textContent = "Copy manually";
     }
   });
 
@@ -2945,6 +4111,10 @@ function bindEvents() {
       }
       if (state.mobileInspectorOpen) {
         closeMobileInspector(true);
+        return;
+      }
+      if (state.mobileEventDrawerOpen) {
+        closeEventDetail(true);
         return;
       }
     }

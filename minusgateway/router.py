@@ -21,12 +21,12 @@ from starlette.background import BackgroundTask
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
 
-from minusgateway.catalog import ModelCatalog
+from minusgateway.catalog import ModelCatalog, filter_targets_for_acl
 from minusgateway.events import GatewayEventBus, GatewayMetrics
 from minusgateway.models import GatewayConfig, ProviderSpec
 from minusgateway.providers.registry import ProviderRegistry
 from minusgateway.quota_ledger import CandidateLease, QuotaLedger, estimate_request_tokens, parse_retry_after
-from minusgateway.security import scrub_secrets
+from minusgateway.security import ClientPrincipal, scrub_secrets
 from minusgateway.telemetry import TelemetryRecorder
 
 RETRYABLE_STATUS_CODES = {401, 403, 408, 429, 500, 502, 503, 504}
@@ -611,6 +611,8 @@ class GatewayRouter:
         targets: list[tuple[str, str]],
         last_status: int | None,
         last_error: str,
+        last_lease: CandidateLease | None = None,
+        attempts_made: int = 0,
     ) -> None:
         safe_model = self._scrub(requested_model)
         if not targets:
@@ -626,6 +628,7 @@ class GatewayRouter:
             )
         status = last_status if last_status in (400, 404, 429, 502) else 503
         safe_error = self._scrub(last_error[:300]) or "all matching keys cooling down or exhausted"
+        headers = self._response_headers(last_lease, attempts_made) if last_lease is not None else None
         raise HTTPException(
             status_code=status,
             detail={
@@ -635,12 +638,92 @@ class GatewayRouter:
                     "code": "keys_exhausted",
                 }
             },
+            headers=headers,
+        )
+
+    async def _enforce_principal_access_and_limits(
+        self,
+        *,
+        principal: ClientPrincipal | None,
+        targets: list[tuple[str, str]],
+        requested_model: str,
+        estimated_tokens: int,
+    ) -> tuple[list[tuple[str, str]], str | None]:
+        if principal is None:
+            return targets, None
+
+        filtered_targets, denial_reason = filter_targets_for_acl(
+            targets,
+            allowed_models=principal.allowed_models,
+            allowed_providers=principal.allowed_providers,
+            registry=self._registry,
+            known_specs=self._config.providers.keys(),
+        )
+        if denial_reason is not None:
+            safe_model = self._scrub(requested_model)
+            message = (
+                f"API token is not allowed to use any matching provider for model '{safe_model}'."
+                if denial_reason == "provider_not_allowed"
+                else f"API token is not allowed to access model '{safe_model}'."
+            )
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": {
+                        "message": message,
+                        "type": "permission_error",
+                        "code": denial_reason,
+                    }
+                },
+            )
+
+        ok, limit_info = await self._ledger.check_and_reserve_client_token(
+            principal=principal,
+            estimated_tokens=estimated_tokens,
+        )
+        if not ok:
+            info = limit_info or {}
+            status = int(info.get("status") or 429)
+            code = str(info.get("code") or "token_rate_limited")
+            err_type = "authentication_error" if status == 401 else "rate_limit_error"
+            headers = (
+                {"Retry-After": str(info["retry_after"])}
+                if info.get("retry_after") is not None
+                else None
+            )
+            raise HTTPException(
+                status_code=status,
+                detail={
+                    "error": {
+                        "message": str(info.get("message") or "API token rate limit or budget exceeded."),
+                        "type": err_type,
+                        "code": code,
+                    }
+                },
+                headers=headers,
+            )
+
+        pt_date = limit_info.get("pt_date") if isinstance(limit_info, dict) else None
+        return filtered_targets, pt_date
+
+    async def _record_principal_tokens(
+        self,
+        principal: ClientPrincipal | None,
+        total_tokens: int,
+    ) -> None:
+        if principal is None or total_tokens <= 0:
+            return
+        await self._ledger.record_client_token_usage(
+            token_id=principal.key_id,
+            total_tokens=total_tokens,
         )
 
     async def handle_chat_completions(
         self,
         payload: dict[str, Any],
         request: Request | None = None,
+        *,
+        principal: ClientPrincipal | None = None,
     ) -> JSONResponse | SafeStreamingResponse:
         """Route a chat completion request across eligible keys of the resolved provider."""
         requested_model = str(payload.get("model", "")).strip()
@@ -660,13 +743,21 @@ class GatewayRouter:
                 last_error="No provider configured",
             )
 
-        request_id = _request_id_from(request)
         est_tokens = estimate_request_tokens(payload)
+        targets, reserved_pt_date = await self._enforce_principal_access_and_limits(
+            principal=principal,
+            targets=targets,
+            requested_model=requested_model,
+            estimated_tokens=est_tokens,
+        )
+
+        request_id = _request_id_from(request)
         is_stream = bool(payload.get("stream", False))
         max_attempts = max(1, self._config.server.max_failover_attempts)
         excluded: set[tuple[str, str]] = set()
         last_status: int | None = None
         last_error = ""
+        last_lease: CandidateLease | None = None
         attempts_made = 0
         t_start = time.perf_counter()
         start_ns = time.time_ns()
@@ -682,6 +773,7 @@ class GatewayRouter:
                 break
 
             attempts_made = attempt
+            last_lease = lease
             excluded.add((lease.account.id, lease.model))
             if not is_stream:
                 result, last_status, last_error = await self._execute_non_streaming_chat(
@@ -692,6 +784,7 @@ class GatewayRouter:
                     attempt=attempt,
                     t_start=t_start,
                     start_ns=start_ns,
+                    principal=principal,
                 )
                 if result is not None:
                     return result
@@ -706,16 +799,23 @@ class GatewayRouter:
                 attempt=attempt,
                 t_start=t_start,
                 start_ns=start_ns,
+                principal=principal,
             )
             if stream_result is not None:
                 return stream_result
+
+        if reserved_pt_date is not None and principal is not None and attempts_made == 0:
+            await self._ledger.rollback_client_token_reservation(
+                token_id=principal.key_id,
+                pt_date=reserved_pt_date,
+            )
 
         dt_ms = (time.perf_counter() - t_start) * 1000.0
         self._record_outcome(
             endpoint="chat.completions",
             telemetry_name="chat.completions",
             request_id=request_id,
-            lease=None,
+            lease=last_lease,
             requested_model=requested_model,
             input_payload=payload.get("messages"),
             output_payload=None,
@@ -738,6 +838,8 @@ class GatewayRouter:
             targets=targets,
             last_status=last_status,
             last_error=last_error,
+            last_lease=last_lease,
+            attempts_made=attempts_made,
         )
         raise AssertionError("unreachable")
 
@@ -756,6 +858,7 @@ class GatewayRouter:
         input_payload: Any,
         output_extractor: Callable[[dict[str, Any]], Any],
         track_completion_tokens: bool,
+        principal: ClientPrincipal | None = None,
     ) -> tuple[JSONResponse | None, int | None, str]:
         lease_settled = False
         try:
@@ -807,6 +910,7 @@ class GatewayRouter:
                     comp_tok = 0
                 with anyio.CancelScope(shield=True):
                     await self._ledger.commit_success(lease, actual_tokens=total_tok or None)
+                    await self._record_principal_tokens(principal, total_tok)
                     lease_settled = True
 
                 dt_ms = (time.perf_counter() - t_start) * 1000.0
@@ -907,7 +1011,15 @@ class GatewayRouter:
                 outcome="error",
                 error=safe_err,
             )
-            return JSONResponse(content=self._safe_error_json(resp), status_code=resp.status_code), resp.status_code, safe_err
+            return (
+                JSONResponse(
+                    content=self._safe_error_json(resp),
+                    status_code=resp.status_code,
+                    headers=self._response_headers(lease, attempt),
+                ),
+                resp.status_code,
+                safe_err,
+            )
         except BaseException:
             if not lease_settled:
                 with anyio.CancelScope(shield=True):
@@ -925,6 +1037,7 @@ class GatewayRouter:
         attempt: int,
         t_start: float,
         start_ns: int,
+        principal: ClientPrincipal | None = None,
     ) -> tuple[JSONResponse | None, int | None, str]:
         adapter = self._registry.get_adapter(lease.account.protocol)
         spec = self._spec_for_lease(lease)
@@ -948,6 +1061,7 @@ class GatewayRouter:
             input_payload=payload.get("messages"),
             output_extractor=lambda data: data.get("choices"),
             track_completion_tokens=True,
+            principal=principal,
         )
 
     async def _execute_streaming_chat_handshake(
@@ -961,6 +1075,7 @@ class GatewayRouter:
         attempt: int,
         t_start: float,
         start_ns: int,
+        principal: ClientPrincipal | None = None,
     ) -> tuple[SafeStreamingResponse | JSONResponse | None, int | None, str]:
         adapter = self._registry.get_adapter(lease.account.protocol)
         spec = self._spec_for_lease(lease)
@@ -1033,6 +1148,7 @@ class GatewayRouter:
                         start_ns=start_ns,
                         attempts=attempt,
                         request=request,
+                        principal=principal,
                     )
                     lease_handed_off = True
                     return response, 200, ""
@@ -1117,7 +1233,15 @@ class GatewayRouter:
                     outcome="error",
                     error=safe_err,
                 )
-                return JSONResponse(content=self._parse_error_bytes(err_bytes, safe_err), status_code=err_status), err_status, safe_err
+                return (
+                    JSONResponse(
+                        content=self._parse_error_bytes(err_bytes, safe_err),
+                        status_code=err_status,
+                        headers=self._response_headers(lease, attempt),
+                    ),
+                    err_status,
+                    safe_err,
+                )
         except BaseException:
             if not lease_handed_off and not lease_settled:
                 with anyio.CancelScope(shield=True):
@@ -1142,6 +1266,7 @@ class GatewayRouter:
         start_ns: int,
         attempts: int,
         request: Request | None,
+        principal: ClientPrincipal | None = None,
     ) -> SafeStreamingResponse:
         state = _SSEState(t_start=t_start)
         cleanup_state: dict[str, Any] = {
@@ -1197,6 +1322,9 @@ class GatewayRouter:
                     status_code = 499 if is_disconnected else 502
                     if err_msg is None and is_disconnected:
                         err_msg = "client_disconnected"
+
+                billed_tokens = state.total_tokens or (state.prompt_tokens + state.completion_tokens)
+                await self._record_principal_tokens(principal, billed_tokens)
 
                 dt_ms = (time.perf_counter() - t_start) * 1000.0
                 self._record_outcome(
@@ -1304,6 +1432,8 @@ class GatewayRouter:
         self,
         payload: dict[str, Any],
         request: Request | None = None,
+        *,
+        principal: ClientPrincipal | None = None,
     ) -> JSONResponse:
         """Route an embeddings request across eligible keys of the resolved provider."""
         requested_model = str(payload.get("model", "")).strip()
@@ -1323,12 +1453,20 @@ class GatewayRouter:
                 last_error="No provider configured",
             )
 
-        request_id = _request_id_from(request)
         est_tokens = estimate_request_tokens(payload, include_output=False)
+        targets, reserved_pt_date = await self._enforce_principal_access_and_limits(
+            principal=principal,
+            targets=targets,
+            requested_model=requested_model,
+            estimated_tokens=est_tokens,
+        )
+
+        request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
         excluded: set[tuple[str, str]] = set()
         last_status: int | None = None
         last_error = ""
+        last_lease: CandidateLease | None = None
         attempts_made = 0
         t_start = time.perf_counter()
         start_ns = time.time_ns()
@@ -1344,6 +1482,7 @@ class GatewayRouter:
                 break
 
             attempts_made = attempt
+            last_lease = lease
             excluded.add((lease.account.id, lease.model))
             adapter = self._registry.get_adapter(lease.account.protocol)
             spec = self._spec_for_lease(lease)
@@ -1363,16 +1502,23 @@ class GatewayRouter:
                     "embedding_count": len(data["data"]) if isinstance(data.get("data"), list) else 0
                 },
                 track_completion_tokens=False,
+                principal=principal,
             )
             if result is not None:
                 return result
+
+        if reserved_pt_date is not None and principal is not None and attempts_made == 0:
+            await self._ledger.rollback_client_token_reservation(
+                token_id=principal.key_id,
+                pt_date=reserved_pt_date,
+            )
 
         dt_ms = (time.perf_counter() - t_start) * 1000.0
         self._record_outcome(
             endpoint="embeddings",
             telemetry_name="embeddings",
             request_id=request_id,
-            lease=None,
+            lease=last_lease,
             requested_model=requested_model,
             input_payload=payload.get("input"),
             output_payload=None,
@@ -1395,6 +1541,8 @@ class GatewayRouter:
             targets=targets,
             last_status=last_status,
             last_error=last_error,
+            last_lease=last_lease,
+            attempts_made=attempts_made,
         )
         raise AssertionError("unreachable")
 
@@ -1403,6 +1551,7 @@ class GatewayRouter:
         *,
         refresh: bool = False,
         allowed_models: Iterable[str] | None = None,
+        allowed_providers: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Return the live model catalog across all configured providers."""
         await self._catalog.ensure_fresh(self._config.accounts, self._client, force=refresh)
@@ -1410,9 +1559,22 @@ class GatewayRouter:
             self._config.accounts,
             fallback_models=list(self._config.model_limits.keys()),
             allowed_models=allowed_models,
+            allowed_providers=allowed_providers,
         )
 
-    async def get_model_payload(self, model_id: str, *, refresh: bool = False) -> dict[str, Any] | None:
+    async def get_model_payload(
+        self,
+        model_id: str,
+        *,
+        refresh: bool = False,
+        allowed_models: Iterable[str] | None = None,
+        allowed_providers: Iterable[str] | None = None,
+    ) -> dict[str, Any] | None:
         """Return a single model entry by exact id or models/{id} shorthand."""
         await self._catalog.ensure_fresh(self._config.accounts, self._client, force=refresh)
-        return self._catalog.get_model(model_id, self._config.accounts)
+        return self._catalog.get_model(
+            model_id,
+            self._config.accounts,
+            allowed_models=allowed_models,
+            allowed_providers=allowed_providers,
+        )

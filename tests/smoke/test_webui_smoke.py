@@ -339,6 +339,12 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
 
                 page.locator(f'#catalog-tbody tr[data-model-id="{SMOKE_MODEL_ID}"] button.model-row-btn').click()
                 expect(page.locator("#inspector-title")).to_have_text(SMOKE_MODEL_ID, timeout=10000)
+
+                page.locator('#modality-filter-pills [data-filter-modality="embed"]').click()
+                expect(page.locator("#catalog-tbody")).to_contain_text("No matching models.", timeout=10000)
+                page.locator('#modality-filter-pills [data-filter-modality="all"]').click()
+                expect(page.locator("#catalog-tbody")).to_contain_text(SMOKE_MODEL_ID, timeout=10000)
+
                 send_btn = page.locator("#send-to-playground-btn")
                 expect(send_btn).to_have_text("Open in Playground", timeout=10000)
                 send_btn.click()
@@ -377,6 +383,9 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
                 expect(page.locator("#pg-panel-routing")).to_be_visible(timeout=10000)
                 expect(page.locator("#pg-routing-kv")).to_be_visible(timeout=10000)
                 expect(page.locator("#pg-routing-kv")).to_contain_text(SMOKE_MODEL_ID, timeout=10000)
+                page.locator("#pg-tab-code").click()
+                expect(page.locator("#pg-panel-code")).to_be_visible(timeout=10000)
+                expect(page.locator("#pg-view-code-output")).to_contain_text("OpenAI(", timeout=10000)
                 page.locator("#pg-tab-preview").click()
 
                 page.go_back()
@@ -430,7 +439,7 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
 
                 short_row = page.locator("#tokens-tbody tr", has_text="smoke-short-key")
                 expect(short_row).to_be_visible(timeout=10000)
-                expect(short_row.locator("td").nth(6)).not_to_have_text("Never", timeout=10000)
+                expect(short_row.locator("td").nth(7)).not_to_have_text("Never", timeout=10000)
 
                 page.locator("#token-name-input").fill("smoke-long-key")
                 page.locator('[data-token-lifetime="long"]').click()
@@ -439,6 +448,7 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
                 never_expires_chip.click()
                 expect(never_expires_chip).to_have_attribute("aria-pressed", "true", timeout=10000)
                 page.locator('[data-token-role="inference"]').click()
+                page.locator("#token-rpm-limit-input").fill("25")
                 page.locator("#token-create-btn").click()
 
                 expect(reveal_box).to_be_visible(timeout=10000)
@@ -447,7 +457,10 @@ def test_token_lifecycle_role_split_catalog_and_playground_e2e(tmp_path: Path) -
                 assert long_token_secret.startswith("mgw_live_")
 
                 short_row.locator(".token-revoke-btn").click()
+                short_row.locator(".token-confirm-revoke-btn").click()
+                page.locator('#token-status-filters [data-token-status="revoked"]').click()
                 expect(short_row).to_contain_text("[X] REVOKED", timeout=10000)
+                page.locator('#token-status-filters [data-token-status="active"]').click()
 
                 with httpx.Client(timeout=5.0) as api_client:
                     revoked_resp = api_client.get(
@@ -527,9 +540,25 @@ def test_perk_mobile_390x844_responsive_no_overflow(tmp_path: Path) -> None:
                 expect(page.locator("#model-inspector.is-mobile-open")).to_have_count(0, timeout=10000)
                 expect(page.locator("#inspector-backdrop")).to_be_hidden(timeout=10000)
 
+                api_resp = page.request.post(
+                    f"{base_url}/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {SMOKE_ADMIN_KEY}"},
+                    data={"model": SMOKE_MODEL_ID, "messages": [{"role": "user", "content": "mobile event"}]},
+                )
+                assert api_resp.status == 200
+
                 page.locator('a.mobile-tab-item[data-route="/events"]').click()
                 expect(page.locator("#view-events")).to_be_visible(timeout=10000)
                 _assert_no_horizontal_overflow(page)
+
+                mobile_event_rows = page.locator("#events-tbody tr[data-event-key]")
+                expect(mobile_event_rows.first).to_be_visible(timeout=10000)
+                mobile_event_rows.first.click()
+                expect(page.locator("#event-detail-drawer.is-mobile-open")).to_be_visible(timeout=10000)
+                expect(page.locator("#event-detail-backdrop")).to_be_visible(timeout=10000)
+                page.keyboard.press("Escape")
+                expect(page.locator("#event-detail-drawer.is-mobile-open")).to_have_count(0, timeout=10000)
+                expect(page.locator("#event-detail-backdrop")).to_be_hidden(timeout=10000)
 
                 assert console_errors == []
                 assert page_errors == []

@@ -34,10 +34,14 @@ from minusgateway.providers.registry import ProviderRegistry
 from minusgateway.quota_ledger import QuotaLedger
 from minusgateway.router import GatewayRouter, SafeStreamingResponse
 from minusgateway.security import (
+    LONG_TOKEN_MAX_TTL_SECONDS,
+    SHORT_TOKEN_MAX_TTL_SECONDS,
+    SHORT_TOKEN_MIN_TTL_SECONDS,
     ClientKeyStore,
     ClientPrincipal,
     MaxBodySizeMiddleware,
     build_hardened_async_client,
+    normalize_token_constraints,
     scrub_secrets,
 )
 from minusgateway.telemetry import TelemetryRecorder
@@ -74,8 +78,6 @@ _WEB_SECURITY_HEADERS: dict[str, str] = {
     "Cache-Control": "no-store",
 }
 _SHORT_TOKEN_DEFAULT_TTL_SECONDS = 3600
-_SHORT_TOKEN_MAX_TTL_SECONDS = 7 * 86400
-_LONG_TOKEN_MAX_TTL_SECONDS = 10 * 365 * 86400
 
 
 def _read_safe_static_file(base_dir: Path, filename: str) -> bytes | None:
@@ -109,13 +111,13 @@ def _validation_error(message: str) -> HTTPException:
     )
 
 
-def _parse_create_token_payload(payload: dict[str, Any]) -> tuple[str, str, str, int | None]:
+def _parse_create_token_payload(payload: dict[str, Any]) -> dict[str, Any]:
     raw_name = payload.get("name")
     if not isinstance(raw_name, str):
         raise _validation_error("Token name must be a non-empty string.")
     name = raw_name.strip()
-    if not name or len(name) > 128 or any(ord(ch) < 32 for ch in name):
-        raise _validation_error("Token name must be 1 to 128 printable characters.")
+    if not name or len(name) > 80 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        raise _validation_error("Token name must be 1 to 80 printable characters.")
 
     raw_lifetime = payload.get("lifetime", "short")
     if not isinstance(raw_lifetime, str):
@@ -132,28 +134,61 @@ def _parse_create_token_payload(payload: dict[str, Any]) -> tuple[str, str, str,
         raise _validation_error("role must be 'inference' or 'admin'.")
 
     if "ttl_seconds" not in payload:
-        ttl_seconds = _SHORT_TOKEN_DEFAULT_TTL_SECONDS if lifetime == "short" else None
-        return name, lifetime, role, ttl_seconds
+        ttl_seconds: int | None = _SHORT_TOKEN_DEFAULT_TTL_SECONDS if lifetime == "short" else None
+    else:
+        raw_ttl = payload["ttl_seconds"]
+        if raw_ttl is None:
+            if lifetime == "short":
+                raise _validation_error("Short-lived tokens require an integer ttl_seconds.")
+            ttl_seconds = None
+        else:
+            if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+                raise _validation_error("ttl_seconds must be an integer or null for long-lived tokens.")
+            if raw_ttl < SHORT_TOKEN_MIN_TTL_SECONDS:
+                raise _validation_error(
+                    f"ttl_seconds must be at least {SHORT_TOKEN_MIN_TTL_SECONDS} seconds."
+                )
+            if lifetime == "short" and raw_ttl > SHORT_TOKEN_MAX_TTL_SECONDS:
+                raise _validation_error(
+                    f"Short-lived token ttl_seconds cannot exceed {SHORT_TOKEN_MAX_TTL_SECONDS} seconds."
+                )
+            if lifetime == "long" and raw_ttl > LONG_TOKEN_MAX_TTL_SECONDS:
+                raise _validation_error(
+                    f"Long-lived token ttl_seconds cannot exceed {LONG_TOKEN_MAX_TTL_SECONDS} seconds."
+                )
+            ttl_seconds = raw_ttl
 
-    raw_ttl = payload["ttl_seconds"]
-    if raw_ttl is None:
-        if lifetime == "short":
-            raise _validation_error("Short-lived tokens require a positive integer ttl_seconds.")
-        return name, lifetime, role, None
+    try:
+        constraints = normalize_token_constraints(
+            allowed_models=payload.get("allowed_models"),
+            allowed_providers=payload.get("allowed_providers"),
+            rpm_limit=payload.get("rpm_limit"),
+            rpd_limit=payload.get("rpd_limit"),
+            max_tokens_budget=payload.get("max_tokens_budget"),
+        )
+    except ValueError as exc:
+        raise _validation_error(str(exc)) from exc
 
-    if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
-        raise _validation_error("ttl_seconds must be an integer or null for long-lived tokens.")
-    if raw_ttl <= 0:
-        raise _validation_error("ttl_seconds must be a positive integer.")
-    if lifetime == "short" and raw_ttl > _SHORT_TOKEN_MAX_TTL_SECONDS:
-        raise _validation_error(
-            f"Short-lived token ttl_seconds cannot exceed {_SHORT_TOKEN_MAX_TTL_SECONDS} seconds."
-        )
-    if lifetime == "long" and raw_ttl > _LONG_TOKEN_MAX_TTL_SECONDS:
-        raise _validation_error(
-            f"Long-lived token ttl_seconds cannot exceed {_LONG_TOKEN_MAX_TTL_SECONDS} seconds."
-        )
-    return name, lifetime, role, raw_ttl
+    raw_metadata = payload.get("metadata")
+    if raw_metadata is not None and not isinstance(raw_metadata, dict):
+        raise _validation_error("metadata must be a JSON object or null.")
+
+    return {
+        "name": name,
+        "lifetime": lifetime,
+        "role": role,
+        "ttl_seconds": ttl_seconds,
+        "allowed_models": (
+            list(constraints["allowed_models"]) if constraints["allowed_models"] is not None else None
+        ),
+        "allowed_providers": (
+            list(constraints["allowed_providers"]) if constraints["allowed_providers"] is not None else None
+        ),
+        "rpm_limit": constraints["rpm_limit"],
+        "rpd_limit": constraints["rpd_limit"],
+        "max_tokens_budget": constraints["max_tokens_budget"],
+        "metadata": dict(raw_metadata) if raw_metadata is not None else None,
+    }
 
 
 def _serve_web_static(
@@ -467,8 +502,14 @@ def create_app(
             sqlite_path=resolved_config.server.sqlite_path,
             event_bus=event_bus,
         )
+        ledger.apply_runtime_overrides_sync(resolved_config)
         http_client = build_hardened_async_client(
-            timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
+            timeout=httpx.Timeout(
+                connect=10.0,
+                read=resolved_config.server.request_timeout_seconds,
+                write=30.0,
+                pool=10.0,
+            ),
             allow_local=resolved_config.server.allow_local_providers,
             allowed_cidrs=resolved_config.server.allowed_local_cidrs,
             gateway_port=resolved_config.server.port,
@@ -674,9 +715,14 @@ def create_app(
         for acc in cfg.accounts:
             if acc.enabled:
                 providers[acc.provider] = providers.get(acc.provider, 0) + 1
-        catalog_payload = runtime.catalog.list_openai_payload(cfg.accounts, [])
+        catalog_payload = runtime.catalog.list_openai_payload(
+            cfg.accounts,
+            [],
+            allowed_models=principal.allowed_models,
+            allowed_providers=principal.allowed_providers,
+        )
         known_secrets = _collect_known_secrets(cfg)
-        return {
+        health_payload: dict[str, Any] = {
             "status": "ok",
             "version": __version__,
             "role": principal.role,
@@ -692,6 +738,23 @@ def create_app(
             "active_requests": runtime.active_requests,
             "langfuse_enabled": runtime.telemetry.enabled,
         }
+        if (
+            principal.allowed_models is not None
+            or principal.allowed_providers is not None
+            or principal.rpm_limit is not None
+            or principal.rpd_limit is not None
+            or principal.max_tokens_budget is not None
+        ):
+            health_payload["token_constraints"] = {
+                "allowed_models": list(principal.allowed_models) if principal.allowed_models is not None else None,
+                "allowed_providers": (
+                    list(principal.allowed_providers) if principal.allowed_providers is not None else None
+                ),
+                "rpm_limit": principal.rpm_limit,
+                "rpd_limit": principal.rpd_limit,
+                "max_tokens_budget": principal.max_tokens_budget,
+            }
+        return health_payload
 
     @app.get("/metrics", dependencies=[Depends(verify_gateway_key)])
     async def prometheus_metrics(request: Request) -> Response:
@@ -718,7 +781,11 @@ def create_app(
     ) -> dict[str, Any]:
         runtime: GatewayRuntime = request.app.state.runtime
         force_refresh = refresh and (principal.role == "admin")
-        return await runtime.router.list_models_payload(refresh=force_refresh)
+        return await runtime.router.list_models_payload(
+            refresh=force_refresh,
+            allowed_models=principal.allowed_models,
+            allowed_providers=principal.allowed_providers,
+        )
 
     @app.get("/v1/models/{model_id:path}")
     async def get_model(
@@ -736,8 +803,26 @@ def create_app(
                 runtime.http_client,
                 force=True,
             )
-        entry = runtime.catalog.get_model(model_id, runtime.config.accounts)
+        entry = runtime.catalog.get_model(
+            model_id,
+            runtime.config.accounts,
+            allowed_models=principal.allowed_models,
+            allowed_providers=principal.allowed_providers,
+        )
         if entry is None:
+            if (
+                principal.allowed_models is not None or principal.allowed_providers is not None
+            ) and runtime.catalog.get_model(model_id, runtime.config.accounts) is not None:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": {
+                            "message": "API token is not allowed to access this model.",
+                            "type": "permission_error",
+                            "code": "model_not_allowed",
+                        }
+                    },
+                )
             safe_model = scrub_secrets(
                 model_id.strip()[:200],
                 known_secrets=_collect_known_secrets(runtime.config),
@@ -783,17 +868,24 @@ def create_app(
         request: Request,
         principal: ClientPrincipal = Depends(verify_admin_key),
     ) -> dict[str, Any]:
-        name, lifetime, role, ttl_seconds = _parse_create_token_payload(
-            await _parse_json_object(request)
-        )
+        parsed = _parse_create_token_payload(await _parse_json_object(request))
         runtime: GatewayRuntime = request.app.state.runtime
-        created = await runtime.ledger.create_api_token(
-            name=name,
-            role=role,
-            lifetime_kind=lifetime,
-            ttl_seconds=ttl_seconds,
-            created_by=principal.key_id,
-        )
+        try:
+            created = await runtime.ledger.create_api_token(
+                name=parsed["name"],
+                role=parsed["role"],
+                lifetime_kind=parsed["lifetime"],
+                ttl_seconds=parsed["ttl_seconds"],
+                created_by=principal.key_id,
+                allowed_models=parsed["allowed_models"],
+                allowed_providers=parsed["allowed_providers"],
+                rpm_limit=parsed["rpm_limit"],
+                rpd_limit=parsed["rpd_limit"],
+                max_tokens_budget=parsed["max_tokens_budget"],
+                metadata=parsed["metadata"],
+            )
+        except ValueError as exc:
+            raise _validation_error(str(exc)) from exc
         auth_record = created.pop("_auth_record", None)
         if isinstance(auth_record, dict):
             runtime.key_store.register_dynamic_token(**auth_record)
@@ -891,24 +983,98 @@ def create_app(
         finally:
             runtime.event_bus.unsubscribe(sub)
 
-    @app.post("/v1/chat/completions", dependencies=[Depends(verify_gateway_key)])
-    async def chat_completions(request: Request) -> Response:
-        _reject_forwarding_loop(request)
+    @app.patch("/v1/slots/{account_id}", dependencies=[Depends(verify_admin_key)])
+    async def patch_slot(account_id: str, request: Request) -> dict[str, Any]:
         payload = await _parse_json_object(request)
         runtime: GatewayRuntime = request.app.state.runtime
-        return await _execute_tracked_inference(
-            runtime,
-            lambda: runtime.router.handle_chat_completions(payload, request=request),
+        raw_enabled = payload.get("enabled") if "enabled" in payload else None
+        raw_priority = payload.get("priority") if "priority" in payload else None
+        try:
+            updated = await runtime.ledger.set_slot_override(
+                config=runtime.config,
+                account_id=account_id,
+                enabled=raw_enabled,
+                priority=raw_priority,
+            )
+        except ValueError as exc:
+            raise _validation_error(str(exc)) from exc
+        if updated is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": f"Account slot '{account_id}' not found.",
+                        "type": "not_found_error",
+                        "code": "slot_not_found",
+                    }
+                },
+            )
+        return updated
+
+    @app.put("/v1/limits", dependencies=[Depends(verify_admin_key)])
+    async def put_limits(request: Request) -> dict[str, Any]:
+        payload = await _parse_json_object(request)
+        runtime: GatewayRuntime = request.app.state.runtime
+        try:
+            return await runtime.ledger.set_limit_override(
+                config=runtime.config,
+                provider=payload.get("provider"),
+                model=payload.get("model"),
+                rpm=payload.get("rpm"),
+                tpm=payload.get("tpm"),
+                rpd=payload.get("rpd"),
+            )
+        except ValueError as exc:
+            raise _validation_error(str(exc)) from exc
+
+    @app.post("/v1/circuits/reset", dependencies=[Depends(verify_admin_key)])
+    async def reset_circuits(request: Request) -> dict[str, int]:
+        raw_body = await request.body()
+        payload: dict[str, Any] = {}
+        if raw_body.strip():
+            payload = await _parse_json_object(request)
+        for field_name in ("provider", "quota_group", "model"):
+            if field_name in payload and payload[field_name] is not None and not isinstance(payload[field_name], str):
+                raise _validation_error(f"{field_name} must be a string or null.")
+        runtime: GatewayRuntime = request.app.state.runtime
+        return await runtime.ledger.reset_circuit_breakers(
+            provider=payload.get("provider"),
+            quota_group=payload.get("quota_group"),
+            model=payload.get("model"),
         )
 
-    @app.post("/v1/embeddings", dependencies=[Depends(verify_gateway_key)])
-    async def embeddings(request: Request) -> Response:
+    @app.post("/v1/chat/completions")
+    async def chat_completions(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
         _reject_forwarding_loop(request)
         payload = await _parse_json_object(request)
         runtime: GatewayRuntime = request.app.state.runtime
         return await _execute_tracked_inference(
             runtime,
-            lambda: runtime.router.handle_embeddings(payload, request=request),
+            lambda: runtime.router.handle_chat_completions(
+                payload,
+                request=request,
+                principal=principal,
+            ),
+        )
+
+    @app.post("/v1/embeddings")
+    async def embeddings(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
+        _reject_forwarding_loop(request)
+        payload = await _parse_json_object(request)
+        runtime: GatewayRuntime = request.app.state.runtime
+        return await _execute_tracked_inference(
+            runtime,
+            lambda: runtime.router.handle_embeddings(
+                payload,
+                request=request,
+                principal=principal,
+            ),
         )
 
     return app

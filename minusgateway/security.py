@@ -13,7 +13,7 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -590,8 +590,101 @@ class MaxBodySizeMiddleware:
 SHORT_TOKEN_MIN_TTL_SECONDS = 60
 SHORT_TOKEN_MAX_TTL_SECONDS = 7 * 86400
 LONG_TOKEN_MAX_TTL_SECONDS = 10 * 365 * 86400
+TOKEN_ALLOWED_MODEL_MAX_LEN = 128
+TOKEN_RPM_LIMIT_MAX = 1_000_000
+TOKEN_RPD_LIMIT_MAX = 10_000_000
+TOKEN_BUDGET_LIMIT_MAX = 10_000_000_000
 
 _DYNAMIC_TOKEN_RE = re.compile(r"^mgw_(?:short|live)_([0-9a-f]{8,16})_[A-Za-z0-9_-]{16,128}$")
+_PROVIDER_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+
+
+def _normalize_constraint_strings(
+    raw: Any,
+    *,
+    field_name: str,
+    lowercase: bool = False,
+    max_len: int = TOKEN_ALLOWED_MODEL_MAX_LEN,
+    pattern: re.Pattern[str] | None = None,
+) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (str, bytes, bytearray, Mapping)) or not isinstance(raw, Iterable):
+        raise ValueError(f"{field_name} must be an iterable of strings or None.")
+
+    seen: dict[str, None] = {}
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError(f"{field_name} entries must be strings.")
+        cleaned = item.strip()
+        if lowercase:
+            cleaned = cleaned.lower()
+        if not cleaned:
+            raise ValueError(f"{field_name} entries must not be blank.")
+        if len(cleaned) > max_len:
+            raise ValueError(f"{field_name} entries must be at most {max_len} characters.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError(f"{field_name} entries must not contain control characters.")
+        if pattern is not None and pattern.fullmatch(cleaned) is None:
+            raise ValueError(f"Invalid {field_name} entry: {item!r}")
+        seen[cleaned] = None
+
+    if not seen:
+        return None
+    return tuple(seen.keys())
+
+
+def _validate_optional_int_limit(
+    value: Any,
+    *,
+    field_name: str,
+    max_value: int,
+) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= max_value):
+        raise ValueError(f"{field_name} must be an integer between 1 and {max_value}, or None.")
+    return value
+
+
+def normalize_token_constraints(
+    allowed_models: Iterable[str] | None = None,
+    allowed_providers: Iterable[str] | None = None,
+    rpm_limit: int | None = None,
+    rpd_limit: int | None = None,
+    max_tokens_budget: int | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize per-token model, provider, rate-limit, and budget constraints."""
+    return {
+        "allowed_models": _normalize_constraint_strings(
+            allowed_models,
+            field_name="allowed_models",
+            lowercase=False,
+            max_len=TOKEN_ALLOWED_MODEL_MAX_LEN,
+        ),
+        "allowed_providers": _normalize_constraint_strings(
+            allowed_providers,
+            field_name="allowed_providers",
+            lowercase=True,
+            max_len=64,
+            pattern=_PROVIDER_SLUG_RE,
+        ),
+        "rpm_limit": _validate_optional_int_limit(
+            rpm_limit,
+            field_name="rpm_limit",
+            max_value=TOKEN_RPM_LIMIT_MAX,
+        ),
+        "rpd_limit": _validate_optional_int_limit(
+            rpd_limit,
+            field_name="rpd_limit",
+            max_value=TOKEN_RPD_LIMIT_MAX,
+        ),
+        "max_tokens_budget": _validate_optional_int_limit(
+            max_tokens_budget,
+            field_name="max_tokens_budget",
+            max_value=TOKEN_BUDGET_LIMIT_MAX,
+        ),
+    }
 
 
 def generate_gateway_token_secret(lifetime_kind: str, token_id: str) -> tuple[str, str, str]:
@@ -630,6 +723,11 @@ class ClientPrincipal:
     key_id: str
     role: str = "admin"
     expires_at: float | None = None
+    allowed_models: tuple[str, ...] | None = None
+    allowed_providers: tuple[str, ...] | None = None
+    rpm_limit: int | None = None
+    rpd_limit: int | None = None
+    max_tokens_budget: int | None = None
 
 
 class ClientKeyStore:
@@ -682,7 +780,19 @@ class ClientKeyStore:
         token_hash: str,
         expires_at: Any,
         revoked_at: Any = None,
+        allowed_models: Iterable[str] | None = None,
+        allowed_providers: Iterable[str] | None = None,
+        rpm_limit: int | None = None,
+        rpd_limit: int | None = None,
+        max_tokens_budget: int | None = None,
     ) -> dict[str, Any]:
+        constraints = normalize_token_constraints(
+            allowed_models=allowed_models,
+            allowed_providers=allowed_providers,
+            rpm_limit=rpm_limit,
+            rpd_limit=rpd_limit,
+            max_tokens_budget=max_tokens_budget,
+        )
         return {
             "token_id": str(token_id),
             "role": str(role),
@@ -690,6 +800,7 @@ class ClientKeyStore:
             "token_hash": str(token_hash),
             "expires_at": float(expires_at) if expires_at is not None else None,
             "revoked_at": float(revoked_at) if revoked_at is not None else None,
+            **constraints,
         }
 
     def register_dynamic_token(
@@ -701,6 +812,11 @@ class ClientKeyStore:
         token_hash: str,
         expires_at: float | None,
         revoked_at: float | None = None,
+        allowed_models: Iterable[str] | None = None,
+        allowed_providers: Iterable[str] | None = None,
+        rpm_limit: int | None = None,
+        rpd_limit: int | None = None,
+        max_tokens_budget: int | None = None,
     ) -> None:
         """Register or update a dynamic API token verification record in memory."""
         record = self._normalize_dynamic_record(
@@ -710,6 +826,11 @@ class ClientKeyStore:
             token_hash=token_hash,
             expires_at=expires_at,
             revoked_at=revoked_at,
+            allowed_models=allowed_models,
+            allowed_providers=allowed_providers,
+            rpm_limit=rpm_limit,
+            rpd_limit=rpd_limit,
+            max_tokens_budget=max_tokens_budget,
         )
         with self._lock:
             self._dynamic_tokens[record["token_id"]] = record
@@ -733,6 +854,11 @@ class ClientKeyStore:
                 token_hash=rec["token_hash"],
                 expires_at=rec.get("expires_at"),
                 revoked_at=rec.get("revoked_at"),
+                allowed_models=rec.get("allowed_models"),
+                allowed_providers=rec.get("allowed_providers"),
+                rpm_limit=rec.get("rpm_limit"),
+                rpd_limit=rec.get("rpd_limit"),
+                max_tokens_budget=rec.get("max_tokens_budget"),
             )
             loaded[record["token_id"]] = record
         with self._lock:
@@ -778,6 +904,11 @@ class ClientKeyStore:
                 key_id=token_id,
                 role=rec["role"],
                 expires_at=expires_at,
+                allowed_models=rec.get("allowed_models"),
+                allowed_providers=rec.get("allowed_providers"),
+                rpm_limit=rec.get("rpm_limit"),
+                rpd_limit=rec.get("rpd_limit"),
+                max_tokens_budget=rec.get("max_tokens_budget"),
             )
 
         if lookup is not None:

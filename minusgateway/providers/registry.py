@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any, Literal
 
@@ -18,6 +19,19 @@ BUILTIN_ADAPTERS: dict[str, ProviderAdapter] = {
     "openai-compat": OpenAICompatAdapter(),
     "cloudflare-ai": CloudflareAIAdapter(),
 }
+
+PROVIDER_ALIASES: dict[str, str] = {
+    "nim": "nvidia",
+}
+
+
+def resolve_provider_alias(slug: str, known_specs: Iterable[str] = ()) -> str:
+    """Resolve user-friendly provider aliases (such as 'nim' -> 'nvidia') unless overridden."""
+    cleaned = slug.strip().lower()
+    known = {item.strip().lower() for item in known_specs}
+    if cleaned in known:
+        return cleaned
+    return PROVIDER_ALIASES.get(cleaned, cleaned)
 
 NVIDIA_MODEL_PREFIXES: tuple[str, ...] = (
     "nvidia/",
@@ -77,7 +91,7 @@ BUILTIN_PROVIDER_SPECS: dict[str, ProviderSpec] = {
         protocol="openai-compat",
         base_url="https://integrate.api.nvidia.com/v1",
         url_env_var="NVIDIA_BASE_URL",
-        env_vars=("NVIDIA_API_KEYS", "NVIDIA_API_KEY"),
+        env_vars=("NVIDIA_API_KEYS", "NVIDIA_API_KEY", "NIM_API_KEYS", "NIM_API_KEY"),
         infer_prefixes=NVIDIA_MODEL_PREFIXES,
         infer_priority=20,
         defaults=ModelQuotaSpec(rpm=40, tpm=250000, rpd=10000, context_window=131072),
@@ -453,11 +467,17 @@ class ProviderRegistry:
 
     def normalize_model(self, provider: str, model: str) -> str:
         """Normalize a model identifier using the provider's spec and adapter."""
-        spec = self.get_spec(provider)
+        canonical_provider = resolve_provider_alias(provider, self._specs.keys())
+        cleaned = model.strip()
+        if ":" in cleaned:
+            prefix, rest = cleaned.split(":", 1)
+            if rest and resolve_provider_alias(prefix, self._specs.keys()) == canonical_provider:
+                cleaned = rest.strip()
+        spec = self.get_spec(canonical_provider)
         if spec is None:
-            fallback = ProviderSpec(slug=provider.lower())
-            return self.get_adapter("openai-compat").normalize_model_id(model, fallback)
-        return self.get_adapter(spec.protocol).normalize_model_id(model, spec)
+            fallback = ProviderSpec(slug=canonical_provider)
+            return self.get_adapter("openai-compat").normalize_model_id(cleaned, fallback)
+        return self.get_adapter(spec.protocol).normalize_model_id(cleaned, spec)
 
     def infer_provider(self, model: str, available_providers: set[str]) -> str | None:
         """Infer upstream provider from model ID using registry prefix/suffix rules."""
@@ -467,8 +487,9 @@ class ProviderRegistry:
         normalized_available = {p.lower() for p in available_providers}
         if ":" in model:
             prefix = model.split(":", 1)[0].lower()
-            if prefix in normalized_available:
-                return prefix
+            resolved_prefix = resolve_provider_alias(prefix, self._specs.keys())
+            if resolved_prefix in normalized_available:
+                return resolved_prefix
 
         ordered_specs = sorted(
             (spec for spec in self._specs.values() if spec.slug in normalized_available),

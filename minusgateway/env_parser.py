@@ -15,6 +15,8 @@ DEFAULT_PROVIDER_URLS: dict[str, str] = ProviderRegistry.builtin().provider_urls
 GATEWAY_RUNTIME_VARS: tuple[str, ...] = (
     "GATEWAY_API_KEY",
     "GATEWAY_API_KEYS",
+    "GATEWAY_ADMIN_KEY",
+    "GATEWAY_ADMIN_KEYS",
     "GATEWAY_HOST",
     "GATEWAY_PORT",
     "GATEWAY_SQLITE_PATH",
@@ -25,6 +27,45 @@ GATEWAY_RUNTIME_VARS: tuple[str, ...] = (
     "LANGFUSE_BASE_URL",
     "LANGFUSE_CAPTURE_CONTENT",
 )
+
+_MULTI_VALUE_ENV_EXACT = frozenset(
+    {
+        "EXTRA_OPENAI_PROVIDERS",
+        "GATEWAY_API_KEY",
+        "GATEWAY_API_KEYS",
+        "GATEWAY_ADMIN_KEY",
+        "GATEWAY_ADMIN_KEYS",
+    }
+)
+_NON_KEY_ENV_SUFFIXES = (
+    "URL",
+    "BASE_URL",
+    "HOST",
+    "PORT",
+    "MODEL",
+    "MODELS",
+    "TIMEOUT",
+    "ENABLED",
+    "LIMIT",
+    "LIMITS",
+    "ID",
+    "ACCOUNT_ID",
+    "GROUP",
+    "GROUPS",
+)
+
+
+def _is_multi_value_key_var(name: str) -> bool:
+    upper = name.upper()
+    if upper in _MULTI_VALUE_ENV_EXACT:
+        return True
+    if upper.endswith(("_API_KEY", "_API_KEYS", "_TOKEN", "_TOKENS")):
+        return True
+    for base_suffix in ("_API_KEY_", "_API_KEYS_", "_TOKEN_", "_TOKENS_"):
+        if base_suffix in upper:
+            tail = upper.rsplit(base_suffix, 1)[-1]
+            return bool(tail) and tail not in _NON_KEY_ENV_SUFFIXES
+    return False
 
 
 def read_dotenv_map(env_path: Path | None) -> dict[str, str]:
@@ -42,7 +83,10 @@ def read_dotenv_map(env_path: Path | None) -> dict[str, str]:
         val = val.strip()
         if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
             val = val[1:-1]
-        values[key] = val
+        if key in values and values[key] and val and _is_multi_value_key_var(key):
+            values[key] = f"{values[key]},{val}"
+        else:
+            values[key] = val
     return values
 
 
@@ -113,6 +157,15 @@ def extract_client_keys(env_map: dict[str, str]) -> set[str]:
     return keys
 
 
+def extract_admin_keys(env_map: dict[str, str]) -> set[str]:
+    """Collect explicit admin keys when configured via GATEWAY_ADMIN_KEY(S)."""
+    keys: set[str] = set()
+    for var_name in ("GATEWAY_ADMIN_KEY", "GATEWAY_ADMIN_KEYS"):
+        for item in split_csv_items(env_map.get(var_name)):
+            keys.add(item)
+    return keys
+
+
 def parse_extra_openai_providers(
     env_map: dict[str, str],
     *,
@@ -158,12 +211,40 @@ def parse_extra_openai_providers(
     return slots
 
 
+def _suffixed_var_sort_key(base_var: str, candidate: str) -> tuple[int, int, str]:
+    suffix = candidate[len(base_var) + 1 :]
+    if suffix.isdigit():
+        return (0, int(suffix), candidate)
+    return (1, 0, suffix)
+
+
 def _collect_key_tokens(env_map: dict[str, str], var_names: tuple[str, ...]) -> list[tuple[str, str]]:
-    """Collect (var_name, raw_entry) tuples in order across provider env vars."""
+    """Collect (var_name, raw_entry) tuples across exact and indexed provider key env vars."""
     entries: list[tuple[str, str]] = []
+    seen_vars: set[str] = set()
+
     for var_name in var_names:
-        for raw_entry in split_csv_items(env_map.get(var_name)):
-            entries.append((var_name, raw_entry))
+        matching_vars: list[str] = []
+        if var_name in env_map:
+            matching_vars.append(var_name)
+
+        prefix = f"{var_name}_"
+        suffixed = [
+            key
+            for key in env_map
+            if key.startswith(prefix)
+            and len(key) > len(prefix)
+            and key[len(prefix) :].upper() not in _NON_KEY_ENV_SUFFIXES
+        ]
+        suffixed.sort(key=lambda key: _suffixed_var_sort_key(var_name, key))
+        matching_vars.extend(suffixed)
+
+        for matched_var in matching_vars:
+            if matched_var in seen_vars:
+                continue
+            seen_vars.add(matched_var)
+            for raw_entry in split_csv_items(env_map.get(matched_var)):
+                entries.append((matched_var, raw_entry))
     return entries
 
 

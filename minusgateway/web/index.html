@@ -154,13 +154,21 @@
             <section class="ledger-panel" aria-labelledby="provider-ledger-heading">
               <div class="panel-hairline-head">
                 <h2 class="heading-md" id="provider-ledger-heading">Provider Pools</h2>
+                <button
+                  type="button"
+                  class="btn btn-secondary btn-compact"
+                  id="overview-reset-all-btn"
+                  hidden
+                >
+                  Reset Open Circuits
+                </button>
               </div>
               <div class="table-scroll">
                 <table class="data-table" id="provider-ledger-table" aria-label="Configured upstream provider pools">
                   <thead>
                     <tr>
                       <th scope="col">Provider</th>
-                      <th scope="col">Slots</th>
+                      <th scope="col">Slots &amp; Health</th>
                       <th scope="col">Models</th>
                       <th scope="col">Status</th>
                     </tr>
@@ -217,7 +225,7 @@
             <h2 class="display-md section-heading">Model Catalog</h2>
             <div class="catalog-top-actions">
               <button type="button" class="btn btn-secondary btn-compact" id="toggle-active-only" aria-pressed="false">
-                Active Only
+                With Activity
               </button>
               <button type="button" class="btn btn-secondary btn-compact" id="admin-refresh-btn">
                 Refresh Catalog
@@ -249,24 +257,33 @@
                 </button>
               </span>
             </div>
-            <div class="provider-filter-row" id="provider-filter-pills" role="group" aria-label="Filter by provider">
-              <button type="button" class="filter-chip is-selected" data-filter-provider="all" aria-pressed="true">
-                All Providers (0)
-              </button>
+            <div class="catalog-facets-row">
+              <div class="provider-filter-row" id="provider-filter-pills" role="group" aria-label="Filter by provider">
+                <button type="button" class="filter-chip is-selected" data-filter-provider="all" aria-pressed="true">
+                  All Providers (0)
+                </button>
+              </div>
+              <div class="provider-filter-row modality-filter-row" id="modality-filter-pills" role="group" aria-label="Filter by modality">
+                <button type="button" class="filter-chip is-selected" data-filter-modality="all" aria-pressed="true">All Modalities</button>
+                <button type="button" class="filter-chip" data-filter-modality="chat" aria-pressed="false">Chat</button>
+                <button type="button" class="filter-chip" data-filter-modality="vision" aria-pressed="false">Vision</button>
+                <button type="button" class="filter-chip" data-filter-modality="embed" aria-pressed="false">Embeddings</button>
+                <button type="button" class="filter-chip" data-filter-modality="audio" aria-pressed="false">Audio</button>
+              </div>
             </div>
           </div>
 
           <div class="catalog-workspace-grid">
             <div class="catalog-table-card">
               <div class="table-scroll catalog-table-scroll">
-                <table class="data-table catalog-data-table" aria-label="Models and pooled quota headroom">
+                <table class="data-table catalog-data-table" id="catalog-data-table" aria-label="Models and pooled quota headroom">
                   <thead>
                     <tr>
-                      <th scope="col" class="col-model-id">Model ID</th>
+                      <th scope="col" class="col-model-id"><button type="button" class="th-sort-btn" data-sort-col="id">Model ID</button></th>
                       <th scope="col" class="col-provider">Provider</th>
-                      <th scope="col" class="col-quota">RPM &amp; RPD</th>
-                      <th scope="col" class="col-ttft">TTFT</th>
-                      <th scope="col" class="col-circuit">Circuit</th>
+                      <th scope="col" class="col-quota"><button type="button" class="th-sort-btn" data-sort-col="rpm">RPM &amp; RPD</button></th>
+                      <th scope="col" class="col-ttft"><button type="button" class="th-sort-btn" data-sort-col="ttft">TTFT</button></th>
+                      <th scope="col" class="col-circuit"><button type="button" class="th-sort-btn" data-sort-col="circuit">Circuit</button></th>
                     </tr>
                   </thead>
                   <tbody id="catalog-tbody">
@@ -301,9 +318,36 @@
                 <p class="body-sm muted-copy" id="inspector-meta">
                   No model selected.
                 </p>
+                <div class="inspector-quick-actions" id="inspector-quick-actions" hidden>
+                  <button type="button" class="btn btn-secondary btn-compact" id="copy-model-id-btn">Copy ID</button>
+                  <button type="button" class="btn btn-secondary btn-compact" id="copy-qualified-id-btn">Copy provider:model</button>
+                  <button type="button" class="btn btn-secondary btn-compact" id="inspector-reset-circuit-btn" hidden>Reset Circuit</button>
+                </div>
               </div>
 
               <div class="inspector-slots" id="inspector-slots"></div>
+
+              <form class="inspector-limits-box" id="inspector-limits-form" hidden>
+                <div class="inspector-limits-head">
+                  <span class="field-label">Rate Limit Override</span>
+                  <span class="body-sm muted-copy" id="inspector-limits-status"></span>
+                </div>
+                <div class="inspector-limits-grid">
+                  <label class="limit-field">
+                    <span class="kpi-label">RPM</span>
+                    <input id="limit-rpm-input" class="text-input pg-compact-input tabular-num" type="number" min="1" placeholder="RPM" />
+                  </label>
+                  <label class="limit-field">
+                    <span class="kpi-label">TPM</span>
+                    <input id="limit-tpm-input" class="text-input pg-compact-input tabular-num" type="number" min="1" placeholder="TPM" />
+                  </label>
+                  <label class="limit-field">
+                    <span class="kpi-label">RPD</span>
+                    <input id="limit-rpd-input" class="text-input pg-compact-input tabular-num" type="number" min="1" placeholder="RPD" />
+                  </label>
+                  <button type="submit" class="btn btn-secondary btn-compact" id="limit-save-btn">Apply</button>
+                </div>
+              </form>
 
               <div class="code-box-wrap">
                 <div class="code-tabs" role="tablist" aria-label="SDK integration snippet">
@@ -341,7 +385,7 @@
                     class="text-input mono-input pg-compact-input"
                     type="text"
                     list="pg-model-datalist"
-                    value="models/gemini-2.5-flash-lite"
+                    value="models/gemini-3.5-flash-lite"
                     placeholder="Select or type model ID..."
                     required
                   />
@@ -356,6 +400,30 @@
                     min="1"
                     max="16384"
                     value="256"
+                  />
+                </div>
+                <div class="pg-toolbar-field pg-param-field">
+                  <label class="field-label pg-inline-label" for="pg-temperature">Temp</label>
+                  <input
+                    id="pg-temperature"
+                    class="text-input tabular-num pg-compact-input pg-small-num-input"
+                    type="number"
+                    min="0"
+                    max="2"
+                    step="0.1"
+                    value="0.7"
+                  />
+                </div>
+                <div class="pg-toolbar-field pg-param-field">
+                  <label class="field-label pg-inline-label" for="pg-top-p">Top-P</label>
+                  <input
+                    id="pg-top-p"
+                    class="text-input tabular-num pg-compact-input pg-small-num-input"
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    value="1"
                   />
                 </div>
                 <label class="toggle-label pg-compact-toggle" for="pg-stream-toggle">
@@ -383,11 +451,30 @@
                   ></textarea>
                 </div>
 
+                <div class="pg-auth-override-block">
+                  <div class="pg-turns-head">
+                    <label class="field-label" for="pg-custom-token-input">Bearer Key Override (Optional)</label>
+                    <button type="button" class="btn btn-tertiary btn-compact" id="pg-clear-token-btn" hidden>Use Session</button>
+                  </div>
+                  <input
+                    id="pg-custom-token-input"
+                    class="text-input mono-input pg-compact-input"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="Blank uses active session key (paste mgw_short_... to test limits)"
+                  />
+                </div>
+
                 <div class="pg-turns-head">
                   <span class="field-label">Messages</span>
-                  <button type="button" class="btn btn-secondary btn-compact" id="pg-add-turn-btn">
-                    + Message
-                  </button>
+                  <div class="pg-starter-pills" id="pg-starter-pills">
+                    <button type="button" class="filter-chip pg-starter-chip" data-starter-prompt="Explain GCRA rate limiting in two concise sentences.">GCRA Summary</button>
+                    <button type="button" class="filter-chip pg-starter-chip" data-starter-prompt="Compare NIM and Gemini latency tradeoffs in 3 bullet points.">NIM vs Gemini</button>
+                    <button type="button" class="btn btn-secondary btn-compact" id="pg-add-turn-btn">
+                      + Message
+                    </button>
+                  </div>
                 </div>
 
                 <div class="pg-turns-list" id="pg-turns-list">
@@ -456,6 +543,16 @@
                     >
                       Routing &amp; Timing
                     </button>
+                    <button
+                      type="button"
+                      class="code-tab pg-inspector-tab"
+                      id="pg-tab-code"
+                      role="tab"
+                      aria-selected="false"
+                      data-pg-tab="code"
+                    >
+                      View Code
+                    </button>
                   </div>
                   <span class="body-sm mono-copy tabular-num muted-copy" id="pg-timing-label">TTFT: - | Total: -</span>
                 </div>
@@ -519,6 +616,17 @@
                     </a>
                   </div>
                 </div>
+
+                <div class="pg-inspector-panel" id="pg-panel-code" role="tabpanel" aria-labelledby="pg-tab-code" hidden>
+                  <div class="code-tabs" role="tablist" aria-label="Playground code language">
+                    <button type="button" class="code-tab pg-code-tab is-active" data-pg-code-lang="python" aria-pressed="true">Python</button>
+                    <button type="button" class="code-tab pg-code-tab" data-pg-code-lang="curl" aria-pressed="false">cURL</button>
+                  </div>
+                  <pre class="code-pre pg-code-pre"><code id="pg-view-code-output"></code></pre>
+                  <div class="pg-panel-footer">
+                    <button type="button" class="btn btn-secondary btn-compact" id="pg-copy-code-btn">Copy Code</button>
+                  </div>
+                </div>
               </div>
             </div>
           </form>
@@ -549,6 +657,7 @@
                 </div>
                 <div class="token-reveal-actions">
                   <button type="button" class="btn btn-primary btn-compact" id="token-copy-secret-btn">Copy Secret</button>
+                  <button type="button" class="btn btn-dark-secondary btn-compact" id="token-copy-curl-btn">Copy cURL</button>
                   <button type="button" class="btn btn-dark-secondary btn-compact" id="token-use-session-btn">Use in Session</button>
                   <button type="button" class="btn btn-dark-ghost btn-compact" id="token-dismiss-secret-btn">Dismiss</button>
                 </div>
@@ -620,6 +729,32 @@
                     </div>
                   </div>
 
+                  <div class="tokens-limits-row">
+                    <div class="field-block">
+                      <label class="field-label" for="token-rpm-limit-input">RPM Cap</label>
+                      <input id="token-rpm-limit-input" class="text-input tabular-num" type="number" min="1" placeholder="Optional" />
+                    </div>
+                    <div class="field-block">
+                      <label class="field-label" for="token-rpd-limit-input">RPD Cap</label>
+                      <input id="token-rpd-limit-input" class="text-input tabular-num" type="number" min="1" placeholder="Optional" />
+                    </div>
+                    <div class="field-block">
+                      <label class="field-label" for="token-budget-input">Token Budget</label>
+                      <input id="token-budget-input" class="text-input tabular-num" type="number" min="1" placeholder="Optional" />
+                    </div>
+                  </div>
+
+                  <div class="tokens-scope-row">
+                    <div class="field-block">
+                      <label class="field-label" for="token-allowed-providers-input">Allowed Providers (CSV)</label>
+                      <input id="token-allowed-providers-input" class="text-input mono-input" type="text" placeholder="e.g. gemini, nvidia" />
+                    </div>
+                    <div class="field-block">
+                      <label class="field-label" for="token-allowed-models-input">Allowed Models (CSV)</label>
+                      <input id="token-allowed-models-input" class="text-input mono-input" type="text" placeholder="e.g. models/gemini-3.5-flash-lite" />
+                    </div>
+                  </div>
+
                   <div class="tokens-submit-bar">
                     <button type="submit" class="btn btn-primary" id="token-create-btn">Create API Token</button>
                     <p class="auth-feedback body-sm" id="token-form-feedback" role="status" aria-live="polite"></p>
@@ -629,15 +764,27 @@
             </form>
 
             <div class="tokens-table-card">
+              <div class="tokens-table-toolbar">
+                <div class="provider-filter-row" id="token-status-filters" role="group" aria-label="Filter tokens by status">
+                  <button type="button" class="filter-chip is-selected" data-token-status="active" aria-pressed="true">Active (0)</button>
+                  <button type="button" class="filter-chip" data-token-status="revoked" aria-pressed="false">Revoked (0)</button>
+                  <button type="button" class="filter-chip" data-token-status="all" aria-pressed="false">All (0)</button>
+                </div>
+                <div class="search-field-wrap tokens-search-wrap">
+                  <label class="sr-only" for="token-search-input">Search tokens</label>
+                  <input id="token-search-input" class="text-input pg-compact-input" type="search" placeholder="Filter tokens by name, ID, model..." />
+                </div>
+              </div>
               <div class="table-scroll">
-                <table class="data-table" aria-label="Issued gateway API tokens">
+                <table class="data-table tokens-data-table" aria-label="Issued gateway API tokens">
                   <thead>
                     <tr>
-                      <th scope="col">Name</th>
+                      <th scope="col">Name &amp; Scope</th>
                       <th scope="col">Prefix</th>
                       <th scope="col">Type</th>
                       <th scope="col">Role</th>
                       <th scope="col">Status</th>
+                      <th scope="col">Limits &amp; Usage</th>
                       <th scope="col">Expires / TTL</th>
                       <th scope="col">Last Used</th>
                       <th scope="col">Action</th>
@@ -645,7 +792,7 @@
                   </thead>
                   <tbody id="tokens-tbody">
                     <tr>
-                      <td colspan="8" class="empty-cell">
+                      <td colspan="9" class="empty-cell">
                         No tokens to display.
                       </td>
                     </tr>
@@ -678,11 +825,19 @@
             </div>
           </div>
 
-          <div class="provider-filter-row events-filter-bar" id="events-filter-pills" role="group" aria-label="Filter events by category">
-            <button type="button" class="filter-chip is-selected" data-event-filter="all" aria-pressed="true">All</button>
-            <button type="button" class="filter-chip" data-event-filter="completion" aria-pressed="false">Requests</button>
-            <button type="button" class="filter-chip" data-event-filter="failover" aria-pressed="false">Failovers</button>
-            <button type="button" class="filter-chip" data-event-filter="token" aria-pressed="false">Tokens</button>
+          <div class="events-controls-row">
+            <div class="provider-filter-row events-filter-bar" id="events-filter-pills" role="group" aria-label="Filter events by category">
+              <button type="button" class="filter-chip is-selected" data-event-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="filter-chip" data-event-filter="completion" aria-pressed="false">Requests</button>
+              <button type="button" class="filter-chip" data-event-filter="failover" aria-pressed="false">Failovers</button>
+              <button type="button" class="filter-chip" data-event-filter="token" aria-pressed="false">Tokens</button>
+            </div>
+            <div class="events-tools-right">
+              <input id="events-search-input" class="text-input pg-compact-input events-search-input" type="search" placeholder="Search model, slot, request ID..." />
+              <button type="button" class="btn btn-secondary btn-compact" id="events-group-toggle" aria-pressed="true">
+                Grouped Traces
+              </button>
+            </div>
           </div>
 
           <div class="events-split" id="events-split">
@@ -691,7 +846,7 @@
                 <thead>
                   <tr>
                     <th scope="col">Time</th>
-                    <th scope="col">Event</th>
+                    <th scope="col">Event / Trace</th>
                     <th scope="col">Provider</th>
                     <th scope="col">Account Slot</th>
                     <th scope="col">Model</th>
@@ -702,12 +857,14 @@
                 <tbody id="events-tbody">
                   <tr>
                     <td colspan="7" class="empty-cell">
-                      No events yet.
+                      Admin key required.
                     </td>
                   </tr>
                 </tbody>
               </table>
             </div>
+
+            <div class="inspector-backdrop" id="event-detail-backdrop" hidden></div>
 
             <aside class="event-detail-drawer" id="event-detail-drawer" hidden aria-labelledby="event-detail-title">
               <div class="inspector-title-row">

@@ -9,7 +9,7 @@ from typing import Any
 
 import yaml
 
-from minusgateway.env_parser import extract_client_keys, merge_env, resolve_accounts
+from minusgateway.env_parser import extract_admin_keys, extract_client_keys, merge_env, resolve_accounts
 from minusgateway.models import (
     GatewayConfig,
     LangfuseSettings,
@@ -161,6 +161,7 @@ def load_config(
 
     server = _build_server_settings(yaml_schema.server, env_map)
     client_keys = _resolve_client_keys(env_map, server.host)
+    admin_keys = extract_admin_keys(env_map)
 
     lf_enabled_raw = env_map.get("LANGFUSE_ENABLED", "true").strip().lower()
     lf_capture_raw = env_map.get("LANGFUSE_CAPTURE_CONTENT", "false").strip().lower()
@@ -182,6 +183,7 @@ def load_config(
     return GatewayConfig(
         server=server,
         client_keys=client_keys,
+        admin_keys=admin_keys,
         accounts=accounts,
         provider_defaults=provider_defaults,
         model_limits=model_limits,

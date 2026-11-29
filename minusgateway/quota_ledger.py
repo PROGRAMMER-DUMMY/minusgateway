@@ -8,6 +8,7 @@ import binascii
 import datetime
 import email.utils
 import hmac
+import json
 import math
 import os
 import random
@@ -28,7 +29,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from minusgateway.events import GatewayEventBus
 from minusgateway.models import AccountSlot, GatewayConfig, ModelQuotaSpec
-from minusgateway.providers.registry import BUILTIN_PROVIDER_SPECS
+from minusgateway.providers.registry import BUILTIN_PROVIDER_SPECS, resolve_provider_alias
 from minusgateway.security import (
     LONG_TOKEN_MAX_TTL_SECONDS,
     SHORT_TOKEN_MAX_TTL_SECONDS,
@@ -37,11 +38,12 @@ from minusgateway.security import (
     extract_dynamic_token_id,
     generate_gateway_token_secret,
     hash_dynamic_token,
+    normalize_token_constraints,
 )
 
 _T = TypeVar("_T")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 GCRA_PERIOD_SECONDS = 60.0
 GCRA_BURST_TOLERANCE_SECONDS = 60.0
 GCRA_EPSILON_SECONDS = 1e-6
@@ -581,8 +583,46 @@ def _infer_provider_from_config(
 
 _API_TOKEN_PUBLIC_COLUMNS = (
     "token_id, name, role, lifetime_kind, token_prefix, "
-    "ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by"
+    "ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by, "
+    "allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit, "
+    "max_tokens_budget, tokens_used_total, requests_used_total, metadata_json"
 )
+
+
+def _decode_json_str_list(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        return [str(item) for item in raw]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(loaded, list):
+            return [str(item) for item in loaded]
+    return None
+
+
+def _decode_json_dict(raw: Any) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(loaded, dict):
+            return loaded
+    return None
+
+
+def _row_value(row: sqlite3.Row | dict[str, Any], key: str, default: Any = None) -> Any:
+    if isinstance(row, dict):
+        return row.get(key, default)
+    return row[key] if key in row.keys() else default
 
 
 def serialize_token_row(
@@ -607,6 +647,15 @@ def serialize_token_row(
         status = "active"
         remaining_seconds = max(0, round(expires_at - current)) if expires_at is not None else None
 
+    allowed_models = _decode_json_str_list(_row_value(row, "allowed_models_json"))
+    allowed_providers = _decode_json_str_list(_row_value(row, "allowed_providers_json"))
+    rpm_raw = _row_value(row, "rpm_limit")
+    rpd_raw = _row_value(row, "rpd_limit")
+    budget_raw = _row_value(row, "max_tokens_budget")
+    tokens_used_raw = _row_value(row, "tokens_used_total", 0)
+    reqs_used_raw = _row_value(row, "requests_used_total", 0)
+    metadata = _decode_json_dict(_row_value(row, "metadata_json"))
+
     return {
         "token_id": str(row["token_id"]),
         "name": str(row["name"]),
@@ -621,6 +670,14 @@ def serialize_token_row(
         "created_by": str(row["created_by"]),
         "status": status,
         "remaining_seconds": remaining_seconds,
+        "allowed_models": allowed_models,
+        "allowed_providers": allowed_providers,
+        "rpm_limit": int(rpm_raw) if rpm_raw is not None else None,
+        "rpd_limit": int(rpd_raw) if rpd_raw is not None else None,
+        "max_tokens_budget": int(budget_raw) if budget_raw is not None else None,
+        "tokens_used_total": int(tokens_used_raw or 0),
+        "requests_used_total": int(reqs_used_raw or 0),
+        "metadata": metadata,
     }
 
 
@@ -819,7 +876,15 @@ class QuotaLedger:
                 expires_at REAL,
                 revoked_at REAL,
                 last_used_at REAL,
-                created_by TEXT NOT NULL
+                created_by TEXT NOT NULL,
+                allowed_models_json TEXT,
+                allowed_providers_json TEXT,
+                rpm_limit INTEGER,
+                rpd_limit INTEGER,
+                max_tokens_budget INTEGER,
+                tokens_used_total INTEGER NOT NULL DEFAULT 0,
+                requests_used_total INTEGER NOT NULL DEFAULT 0,
+                metadata_json TEXT
             ) STRICT
             """
         )
@@ -827,6 +892,66 @@ class QuotaLedger:
             """
             CREATE INDEX IF NOT EXISTS idx_api_tokens_created
             ON api_tokens (created_at DESC)
+            """
+        )
+
+    def _create_v3_tables_and_columns_sync(self, conn: sqlite3.Connection) -> None:
+        token_cols = self._table_columns(conn, "api_tokens")
+        alter_defs = (
+            ("allowed_models_json", "TEXT"),
+            ("allowed_providers_json", "TEXT"),
+            ("rpm_limit", "INTEGER"),
+            ("rpd_limit", "INTEGER"),
+            ("max_tokens_budget", "INTEGER"),
+            ("tokens_used_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("requests_used_total", "INTEGER NOT NULL DEFAULT 0"),
+            ("metadata_json", "TEXT"),
+        )
+        for col_name, col_def in alter_defs:
+            if col_name not in token_cols:
+                conn.execute(f"ALTER TABLE api_tokens ADD COLUMN {col_name} {col_def}")
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS client_token_usage (
+                token_id TEXT NOT NULL,
+                pt_date TEXT NOT NULL,
+                requests INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (token_id, pt_date)
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS client_token_gcra (
+                token_id TEXT PRIMARY KEY,
+                rpm_tat REAL NOT NULL DEFAULT 0.0,
+                updated_at REAL NOT NULL DEFAULT 0.0
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS slot_overrides (
+                account_id TEXT PRIMARY KEY,
+                enabled INTEGER,
+                priority INTEGER,
+                updated_at REAL NOT NULL DEFAULT 0.0
+            ) STRICT
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS limit_overrides (
+                scope_key TEXT PRIMARY KEY,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL DEFAULT '',
+                rpm INTEGER,
+                tpm INTEGER,
+                rpd INTEGER,
+                updated_at REAL NOT NULL DEFAULT 0.0
+            ) STRICT
             """
         )
 
@@ -845,47 +970,50 @@ class QuotaLedger:
         user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if user_version >= SCHEMA_VERSION:
             self._create_v2_tables_sync(conn)
+            self._create_v3_tables_and_columns_sync(conn)
             return
 
         now_ts = time.time()
         conn.execute("BEGIN IMMEDIATE")
         try:
             legacy_daily_rows: list[tuple[str, str, str, str, int, int]] = []
-            if self._table_exists(conn, "daily_usage"):
-                cols = self._table_columns(conn, "daily_usage")
-                has_provider = "provider" in cols
-                rows = conn.execute("SELECT * FROM daily_usage").fetchall()
-                for row in rows:
-                    qgroup = str(row["quota_group"])
-                    model = str(row["model"])
-                    prov = str(row["provider"]) if has_provider else _infer_legacy_provider(qgroup, model)
-                    legacy_daily_rows.append(
-                        (
-                            prov,
-                            qgroup,
-                            model,
-                            str(row["pt_date"]),
-                            int(row["requests"] or 0),
-                            int(row["tokens"] or 0),
-                        )
-                    )
-                conn.execute("DROP TABLE daily_usage")
-
             legacy_cooldowns: list[tuple[str, str, str, float, str]] = []
-            if self._table_exists(conn, "cooldowns"):
-                cols = self._table_columns(conn, "cooldowns")
-                has_provider = "provider" in cols
-                rows = conn.execute("SELECT * FROM cooldowns").fetchall()
-                for row in rows:
-                    qgroup = str(row["quota_group"])
-                    model = str(row["model"])
-                    prov = str(row["provider"]) if has_provider else _infer_legacy_provider(qgroup, model)
-                    until = float(row["cooldown_until"])
-                    if until > now_ts:
-                        legacy_cooldowns.append((prov, qgroup, model, until, str(row["reason"])))
-                conn.execute("DROP TABLE cooldowns")
+            if user_version < 2:
+                if self._table_exists(conn, "daily_usage"):
+                    cols = self._table_columns(conn, "daily_usage")
+                    has_provider = "provider" in cols
+                    rows = conn.execute("SELECT * FROM daily_usage").fetchall()
+                    for row in rows:
+                        qgroup = str(row["quota_group"])
+                        model = str(row["model"])
+                        prov = str(row["provider"]) if has_provider else _infer_legacy_provider(qgroup, model)
+                        legacy_daily_rows.append(
+                            (
+                                prov,
+                                qgroup,
+                                model,
+                                str(row["pt_date"]),
+                                int(row["requests"] or 0),
+                                int(row["tokens"] or 0),
+                            )
+                        )
+                    conn.execute("DROP TABLE daily_usage")
+
+                if self._table_exists(conn, "cooldowns"):
+                    cols = self._table_columns(conn, "cooldowns")
+                    has_provider = "provider" in cols
+                    rows = conn.execute("SELECT * FROM cooldowns").fetchall()
+                    for row in rows:
+                        qgroup = str(row["quota_group"])
+                        model = str(row["model"])
+                        prov = str(row["provider"]) if has_provider else _infer_legacy_provider(qgroup, model)
+                        until = float(row["cooldown_until"])
+                        if until > now_ts:
+                            legacy_cooldowns.append((prov, qgroup, model, until, str(row["reason"])))
+                    conn.execute("DROP TABLE cooldowns")
 
             self._create_v2_tables_sync(conn)
+            self._create_v3_tables_and_columns_sync(conn)
 
             for prov, qgroup, model, pt_date, reqs, toks in legacy_daily_rows:
                 conn.execute(
@@ -2001,6 +2129,7 @@ class QuotaLedger:
                         "masked_key": acc.masked_key,
                         "key_fingerprint": acc.key_fingerprint,
                         "enabled": acc.enabled,
+                        "priority": acc.priority,
                         "models": model_views,
                     }
                 )
@@ -2025,6 +2154,12 @@ class QuotaLedger:
         lifetime_kind: str = "short",
         ttl_seconds: int | None = 3600,
         created_by: str = "admin",
+        allowed_models: list[str] | tuple[str, ...] | None = None,
+        allowed_providers: list[str] | tuple[str, ...] | None = None,
+        rpm_limit: int | None = None,
+        rpd_limit: int | None = None,
+        max_tokens_budget: int | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist a salted SHA-256 dynamic API token and return public metadata, plaintext, and auth record."""
         valid_name, valid_role, valid_lifetime, valid_ttl = _validate_token_request(
@@ -2033,9 +2168,34 @@ class QuotaLedger:
             lifetime_kind=lifetime_kind,
             ttl_seconds=ttl_seconds,
         )
+        constraints = normalize_token_constraints(
+            allowed_models=allowed_models,
+            allowed_providers=allowed_providers,
+            rpm_limit=rpm_limit,
+            rpd_limit=rpd_limit,
+            max_tokens_budget=max_tokens_budget,
+        )
+        clean_metadata: dict[str, Any] | None = None
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise ValueError("Token metadata must be a JSON object or None.")
+            clean_metadata = dict(metadata)
+
         clean_created_by = (created_by or "admin").strip() if isinstance(created_by, str) else "admin"
         if not clean_created_by:
             clean_created_by = "admin"
+
+        allowed_models_json = (
+            json.dumps(list(constraints["allowed_models"]))
+            if constraints["allowed_models"] is not None
+            else None
+        )
+        allowed_providers_json = (
+            json.dumps(list(constraints["allowed_providers"]))
+            if constraints["allowed_providers"] is not None
+            else None
+        )
+        metadata_json = json.dumps(clean_metadata) if clean_metadata is not None else None
 
         token_id = f"tok_{secrets.token_hex(6)}"
         plaintext, token_prefix, salt = generate_gateway_token_secret(valid_lifetime, token_id)
@@ -2048,9 +2208,11 @@ class QuotaLedger:
                 """
                 INSERT INTO api_tokens (
                     token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
-                    ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by
+                    ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by,
+                    allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit,
+                    max_tokens_budget, tokens_used_total, requests_used_total, metadata_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 0, 0, ?)
                 """,
                 (
                     token_id,
@@ -2064,6 +2226,12 @@ class QuotaLedger:
                     now_ts,
                     expires_at,
                     clean_created_by,
+                    allowed_models_json,
+                    allowed_providers_json,
+                    constraints["rpm_limit"],
+                    constraints["rpd_limit"],
+                    constraints["max_tokens_budget"],
+                    metadata_json,
                 ),
             )
             row_data = {
@@ -2078,6 +2246,14 @@ class QuotaLedger:
                 "revoked_at": None,
                 "last_used_at": None,
                 "created_by": clean_created_by,
+                "allowed_models_json": allowed_models_json,
+                "allowed_providers_json": allowed_providers_json,
+                "rpm_limit": constraints["rpm_limit"],
+                "rpd_limit": constraints["rpd_limit"],
+                "max_tokens_budget": constraints["max_tokens_budget"],
+                "tokens_used_total": 0,
+                "requests_used_total": 0,
+                "metadata_json": metadata_json,
             }
             result = serialize_token_row(row_data, now_ts=now_ts)
             result["token"] = plaintext
@@ -2088,6 +2264,7 @@ class QuotaLedger:
                 "token_hash": token_hash,
                 "expires_at": expires_at,
                 "revoked_at": None,
+                **constraints,
             }
             events = [
                 (
@@ -2176,23 +2353,35 @@ class QuotaLedger:
         def _op() -> list[dict[str, Any]]:
             rows = self._conn.execute(
                 """
-                SELECT token_id, role, salt, token_hash, expires_at, revoked_at
+                SELECT token_id, role, salt, token_hash, expires_at, revoked_at,
+                       allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit, max_tokens_budget
                 FROM api_tokens
                 WHERE revoked_at IS NULL
                 ORDER BY created_at DESC, rowid DESC
                 """
             ).fetchall()
-            return [
-                {
-                    "token_id": str(row["token_id"]),
-                    "role": str(row["role"]),
-                    "salt": str(row["salt"]),
-                    "token_hash": str(row["token_hash"]),
-                    "expires_at": float(row["expires_at"]) if row["expires_at"] is not None else None,
-                    "revoked_at": float(row["revoked_at"]) if row["revoked_at"] is not None else None,
-                }
-                for row in rows
-            ]
+            records: list[dict[str, Any]] = []
+            for row in rows:
+                allowed_models = _decode_json_str_list(row["allowed_models_json"])
+                allowed_providers = _decode_json_str_list(row["allowed_providers_json"])
+                records.append(
+                    {
+                        "token_id": str(row["token_id"]),
+                        "role": str(row["role"]),
+                        "salt": str(row["salt"]),
+                        "token_hash": str(row["token_hash"]),
+                        "expires_at": float(row["expires_at"]) if row["expires_at"] is not None else None,
+                        "revoked_at": float(row["revoked_at"]) if row["revoked_at"] is not None else None,
+                        "allowed_models": tuple(allowed_models) if allowed_models is not None else None,
+                        "allowed_providers": tuple(allowed_providers) if allowed_providers is not None else None,
+                        "rpm_limit": int(row["rpm_limit"]) if row["rpm_limit"] is not None else None,
+                        "rpd_limit": int(row["rpd_limit"]) if row["rpd_limit"] is not None else None,
+                        "max_tokens_budget": (
+                            int(row["max_tokens_budget"]) if row["max_tokens_budget"] is not None else None
+                        ),
+                    }
+                )
+            return records
 
         try:
             return self._executor.submit(_op).result()
@@ -2211,7 +2400,8 @@ class QuotaLedger:
             now_ts = time.time()
             row = self._conn.execute(
                 """
-                SELECT token_id, role, salt, token_hash, expires_at, revoked_at
+                SELECT token_id, role, salt, token_hash, expires_at, revoked_at,
+                       allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit, max_tokens_budget
                 FROM api_tokens
                 WHERE token_id = ?
                 """,
@@ -2231,16 +2421,472 @@ class QuotaLedger:
                 "UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?",
                 (now_ts, token_id),
             )
+            allowed_models = _decode_json_str_list(row["allowed_models_json"])
+            allowed_providers = _decode_json_str_list(row["allowed_providers_json"])
             return ClientPrincipal(
                 key_id=token_id,
                 role=str(row["role"]),
                 expires_at=expires_at,
+                allowed_models=tuple(allowed_models) if allowed_models is not None else None,
+                allowed_providers=tuple(allowed_providers) if allowed_providers is not None else None,
+                rpm_limit=int(row["rpm_limit"]) if row["rpm_limit"] is not None else None,
+                rpd_limit=int(row["rpd_limit"]) if row["rpd_limit"] is not None else None,
+                max_tokens_budget=(
+                    int(row["max_tokens_budget"]) if row["max_tokens_budget"] is not None else None
+                ),
             )
 
         try:
             return self._executor.submit(_op).result()
         except RuntimeError:
             return None
+
+    async def check_and_reserve_client_token(
+        self,
+        *,
+        principal: ClientPrincipal,
+        estimated_tokens: int = 0,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically enforce per-token RPM, RPD, and cumulative token budget limits."""
+        del estimated_tokens
+        if not principal.key_id.startswith("tok_"):
+            return True, None
+        if principal.rpm_limit is None and principal.rpd_limit is None and principal.max_tokens_budget is None:
+            return True, None
+
+        def _op() -> tuple[tuple[bool, dict[str, Any] | None], list[tuple[str, dict[str, Any]]]]:
+            now_ts = time.time()
+            pt_date = _pacific_date_str(now_ts)
+            tok_row = self._conn.execute(
+                """
+                SELECT rpm_limit, rpd_limit, max_tokens_budget, tokens_used_total, revoked_at, expires_at
+                FROM api_tokens
+                WHERE token_id = ?
+                """,
+                (principal.key_id,),
+            ).fetchone()
+            if tok_row is None or tok_row["revoked_at"] is not None:
+                res: tuple[bool, dict[str, Any] | None] = (
+                    False,
+                    {"code": "invalid_api_key", "message": "Token has been revoked.", "status": 401},
+                )
+                return res, []
+            exp = float(tok_row["expires_at"]) if tok_row["expires_at"] is not None else None
+            if exp is not None and exp <= now_ts:
+                res = (
+                    False,
+                    {"code": "invalid_api_key", "message": "Token has expired.", "status": 401},
+                )
+                return res, []
+
+            rpm_limit = int(tok_row["rpm_limit"]) if tok_row["rpm_limit"] is not None else principal.rpm_limit
+            rpd_limit = int(tok_row["rpd_limit"]) if tok_row["rpd_limit"] is not None else principal.rpd_limit
+            budget_limit = (
+                int(tok_row["max_tokens_budget"])
+                if tok_row["max_tokens_budget"] is not None
+                else principal.max_tokens_budget
+            )
+            tokens_used_total = int(tok_row["tokens_used_total"] or 0)
+
+            if budget_limit is not None and tokens_used_total >= budget_limit:
+                err_info: dict[str, Any] = {
+                    "code": "token_budget_exceeded",
+                    "message": f"API token budget exhausted ({tokens_used_total}/{budget_limit} tokens used).",
+                    "status": 429,
+                }
+                return (False, err_info), [
+                    ("token.rate_limited", {"reason": f"id={principal.key_id} code=token_budget_exceeded"})
+                ]
+
+            usage_row = self._conn.execute(
+                "SELECT requests FROM client_token_usage WHERE token_id = ? AND pt_date = ?",
+                (principal.key_id, pt_date),
+            ).fetchone()
+            daily_reqs = int(usage_row["requests"]) if usage_row is not None else 0
+            if rpd_limit is not None and daily_reqs >= rpd_limit:
+                err_info = {
+                    "code": "token_rpd_exceeded",
+                    "message": f"API token daily request limit exceeded ({daily_reqs}/{rpd_limit} RPD).",
+                    "status": 429,
+                }
+                return (False, err_info), [
+                    ("token.rate_limited", {"reason": f"id={principal.key_id} code=token_rpd_exceeded"})
+                ]
+
+            new_rpm_tat: float | None = None
+            if rpm_limit is not None:
+                gcra_row = self._conn.execute(
+                    "SELECT rpm_tat FROM client_token_gcra WHERE token_id = ?",
+                    (principal.key_id,),
+                ).fetchone()
+                cur_tat = float(gcra_row["rpm_tat"]) if gcra_row is not None else 0.0
+                emission = GCRA_PERIOD_SECONDS / max(1, rpm_limit)
+                new_rpm_tat = max(cur_tat, now_ts) + emission
+                if (new_rpm_tat - now_ts) > (GCRA_BURST_TOLERANCE_SECONDS + GCRA_EPSILON_SECONDS):
+                    retry_after = max(1, math.ceil((new_rpm_tat - now_ts) - GCRA_BURST_TOLERANCE_SECONDS))
+                    err_info = {
+                        "code": "token_rpm_exceeded",
+                        "message": f"API token rate limit exceeded ({rpm_limit} RPM).",
+                        "retry_after": retry_after,
+                        "status": 429,
+                    }
+                    return (False, err_info), [
+                        ("token.rate_limited", {"reason": f"id={principal.key_id} code=token_rpm_exceeded"})
+                    ]
+
+            if new_rpm_tat is not None:
+                self._conn.execute(
+                    """
+                    INSERT INTO client_token_gcra (token_id, rpm_tat, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(token_id) DO UPDATE SET
+                        rpm_tat = excluded.rpm_tat,
+                        updated_at = excluded.updated_at
+                    """,
+                    (principal.key_id, new_rpm_tat, now_ts),
+                )
+            self._conn.execute(
+                """
+                INSERT INTO client_token_usage (token_id, pt_date, requests, tokens)
+                VALUES (?, ?, 1, 0)
+                ON CONFLICT(token_id, pt_date) DO UPDATE SET
+                    requests = requests + 1
+                """,
+                (principal.key_id, pt_date),
+            )
+            self._conn.execute(
+                "UPDATE api_tokens SET requests_used_total = requests_used_total + 1 WHERE token_id = ?",
+                (principal.key_id,),
+            )
+            return (True, {"pt_date": pt_date}), []
+
+        return await self._run_db(_op)
+
+    async def rollback_client_token_reservation(self, *, token_id: str, pt_date: str | None = None) -> None:
+        """Roll back a reserved request count when no upstream handled the call."""
+        if not token_id.startswith("tok_"):
+            return
+        resolved_date = pt_date or _pacific_date_str(time.time())
+
+        def _op() -> tuple[None, list[tuple[str, dict[str, Any]]]]:
+            self._conn.execute(
+                """
+                UPDATE client_token_usage
+                SET requests = MAX(0, requests - 1)
+                WHERE token_id = ? AND pt_date = ?
+                """,
+                (token_id, resolved_date),
+            )
+            self._conn.execute(
+                """
+                UPDATE api_tokens
+                SET requests_used_total = MAX(0, requests_used_total - 1)
+                WHERE token_id = ?
+                """,
+                (token_id,),
+            )
+            return None, []
+
+        await self._run_db(_op)
+
+    async def record_client_token_usage(self, *, token_id: str, total_tokens: int) -> None:
+        """Record actual billed/observed tokens against a dynamic API token."""
+        if not token_id.startswith("tok_"):
+            return
+        safe_tokens = max(0, int(total_tokens))
+        if safe_tokens == 0:
+            return
+
+        def _op() -> tuple[None, list[tuple[str, dict[str, Any]]]]:
+            pt_date = _pacific_date_str(time.time())
+            self._conn.execute(
+                """
+                INSERT INTO client_token_usage (token_id, pt_date, requests, tokens)
+                VALUES (?, ?, 0, ?)
+                ON CONFLICT(token_id, pt_date) DO UPDATE SET
+                    tokens = tokens + excluded.tokens
+                """,
+                (token_id, pt_date, safe_tokens),
+            )
+            self._conn.execute(
+                "UPDATE api_tokens SET tokens_used_total = tokens_used_total + ? WHERE token_id = ?",
+                (safe_tokens, token_id),
+            )
+            return None, []
+
+        await self._run_db(_op)
+
+    def apply_runtime_overrides_sync(self, config: GatewayConfig) -> None:
+        """Apply persisted SQLite slot and limit overrides onto live GatewayConfig."""
+        if self._closed:
+            return
+
+        def _op() -> None:
+            slot_rows = self._conn.execute(
+                "SELECT account_id, enabled, priority FROM slot_overrides"
+            ).fetchall()
+            slot_map = {str(r["account_id"]): r for r in slot_rows}
+            for acc in config.accounts:
+                override = slot_map.get(acc.id)
+                if override is None:
+                    continue
+                if override["enabled"] is not None:
+                    acc.enabled = bool(int(override["enabled"]))
+                if override["priority"] is not None:
+                    acc.priority = int(override["priority"])
+
+            limit_rows = self._conn.execute(
+                "SELECT provider, model, rpm, tpm, rpd FROM limit_overrides"
+            ).fetchall()
+            for r in limit_rows:
+                prov = str(r["provider"]).strip().lower()
+                model = str(r["model"] or "").strip()
+                base = (
+                    config.spec_for(prov, model)
+                    if model
+                    else (
+                        config.providers[prov].defaults
+                        if prov in config.providers
+                        else config.provider_defaults.get(prov, ModelQuotaSpec())
+                    )
+                )
+                updated = ModelQuotaSpec(
+                    rpm=int(r["rpm"]) if r["rpm"] is not None else base.rpm,
+                    tpm=int(r["tpm"]) if r["tpm"] is not None else base.tpm,
+                    rpd=int(r["rpd"]) if r["rpd"] is not None else base.rpd,
+                    context_window=base.context_window,
+                )
+                if model:
+                    config.model_limits[model] = updated
+                else:
+                    config.provider_defaults[prov] = updated
+                    if prov in config.providers:
+                        config.providers[prov].defaults = updated
+
+        try:
+            self._executor.submit(_op).result()
+        except RuntimeError:
+            pass
+
+    async def set_slot_override(
+        self,
+        *,
+        config: GatewayConfig,
+        account_id: str,
+        enabled: bool | None = None,
+        priority: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Persist and apply a live enable/disable or priority override for an account slot."""
+        clean_id = account_id.strip()
+        target_acc = next((acc for acc in config.accounts if acc.id == clean_id), None)
+        if target_acc is None:
+            return None
+        if enabled is None and priority is None:
+            raise ValueError("Provide at least one of enabled or priority.")
+        if priority is not None:
+            if isinstance(priority, bool) or not isinstance(priority, int) or not (1 <= priority <= 100):
+                raise ValueError("priority must be an integer between 1 and 100.")
+        if enabled is not None and not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean.")
+
+        new_enabled = enabled if enabled is not None else target_acc.enabled
+        new_priority = priority if priority is not None else target_acc.priority
+
+        def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+            now_ts = time.time()
+            self._conn.execute(
+                """
+                INSERT INTO slot_overrides (account_id, enabled, priority, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(account_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    priority = excluded.priority,
+                    updated_at = excluded.updated_at
+                """,
+                (target_acc.id, 1 if new_enabled else 0, new_priority, now_ts),
+            )
+            target_acc.enabled = new_enabled
+            target_acc.priority = new_priority
+            payload = {
+                "id": target_acc.id,
+                "provider": target_acc.provider,
+                "quota_group": target_acc.quota_group,
+                "masked_key": target_acc.masked_key,
+                "enabled": target_acc.enabled,
+                "priority": target_acc.priority,
+            }
+            events = [
+                (
+                    "slot.updated",
+                    {"provider": target_acc.provider, "account_id": target_acc.id, "reason": f"enabled={new_enabled} priority={new_priority}"},
+                )
+            ]
+            return payload, events
+
+        return await self._run_db(_op)
+
+    async def set_limit_override(
+        self,
+        *,
+        config: GatewayConfig,
+        provider: str,
+        model: str | None = None,
+        rpm: int | None = None,
+        tpm: int | None = None,
+        rpd: int | None = None,
+    ) -> dict[str, Any]:
+        """Persist and apply a runtime RPM/TPM/RPD override for a provider or model."""
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("provider is required.")
+        prov = resolve_provider_alias(provider, config.providers.keys())
+        known_providers = set(config.providers.keys()) | set(config.provider_defaults.keys()) | {
+            acc.provider for acc in config.accounts
+        }
+        if prov not in known_providers:
+            raise ValueError(f"Unknown provider '{provider}'.")
+
+        clean_model = model.strip() if isinstance(model, str) and model.strip() else ""
+        if rpm is None and tpm is None and rpd is None:
+            raise ValueError("Provide at least one positive limit among rpm, tpm, or rpd.")
+        for field_name, val in (("rpm", rpm), ("tpm", tpm), ("rpd", rpd)):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > 100_000_000):
+                raise ValueError(f"{field_name} must be an integer between 1 and 100000000.")
+
+        base = (
+            config.spec_for(prov, clean_model)
+            if clean_model
+            else (
+                config.providers[prov].defaults
+                if prov in config.providers
+                else config.provider_defaults.get(prov, ModelQuotaSpec())
+            )
+        )
+        new_rpm = rpm if rpm is not None else base.rpm
+        new_tpm = tpm if tpm is not None else base.tpm
+        new_rpd = rpd if rpd is not None else base.rpd
+        updated_spec = ModelQuotaSpec(
+            rpm=new_rpm,
+            tpm=new_tpm,
+            rpd=new_rpd,
+            context_window=base.context_window,
+        )
+        scope_key = f"{prov}:{clean_model}"
+
+        def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+            now_ts = time.time()
+            self._conn.execute(
+                """
+                INSERT INTO limit_overrides (scope_key, provider, model, rpm, tpm, rpd, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope_key) DO UPDATE SET
+                    rpm = excluded.rpm,
+                    tpm = excluded.tpm,
+                    rpd = excluded.rpd,
+                    updated_at = excluded.updated_at
+                """,
+                (scope_key, prov, clean_model, new_rpm, new_tpm, new_rpd, now_ts),
+            )
+            if clean_model:
+                config.model_limits[clean_model] = updated_spec
+            else:
+                config.provider_defaults[prov] = updated_spec
+                if prov in config.providers:
+                    config.providers[prov].defaults = updated_spec
+            payload = {
+                "provider": prov,
+                "model": clean_model or None,
+                "rpm": new_rpm,
+                "tpm": new_tpm,
+                "rpd": new_rpd,
+                "context_window": updated_spec.context_window,
+            }
+            events = [
+                (
+                    "limits.updated",
+                    {"provider": prov, "resolved_model": clean_model or None, "reason": f"rpm={new_rpm} tpm={new_tpm} rpd={new_rpd}"},
+                )
+            ]
+            return payload, events
+
+        return await self._run_db(_op)
+
+    async def reset_circuit_breakers(
+        self,
+        *,
+        provider: str | None = None,
+        quota_group: str | None = None,
+        model: str | None = None,
+    ) -> dict[str, int]:
+        """Manually reset open/half-open circuit breakers and optional account cooldowns."""
+        clean_prov = resolve_provider_alias(provider, BUILTIN_PROVIDER_SPECS.keys()) if provider and provider.strip() else None
+        clean_group = quota_group.strip() if isinstance(quota_group, str) and quota_group.strip() else None
+        clean_model = model.strip() if isinstance(model, str) and model.strip() else None
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if clean_prov is not None:
+            clauses.append("provider = ?")
+            params.append(clean_prov)
+        if clean_group is not None:
+            clauses.append("quota_group = ?")
+            params.append(clean_group)
+        if clean_model is not None:
+            clauses.append("model = ?")
+            params.append(clean_model)
+
+        where_cb = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        acct_clauses: list[str] = []
+        acct_params: list[Any] = []
+        if clean_prov is not None:
+            acct_clauses.append("provider = ?")
+            acct_params.append(clean_prov)
+        if clean_group is not None:
+            acct_clauses.append("quota_group = ?")
+            acct_params.append(clean_group)
+        where_acct = f"WHERE {' AND '.join(acct_clauses)}" if acct_clauses else ""
+
+        def _op() -> tuple[dict[str, int], list[tuple[str, dict[str, Any]]]]:
+            cb_cursor = self._conn.execute(
+                f"""
+                UPDATE circuit_breakers
+                SET state = 'CLOSED',
+                    consecutive_failures = 0,
+                    open_until = 0.0,
+                    opened_at = 0.0,
+                    last_failure_at = 0.0,
+                    last_status_code = 0,
+                    reason = '',
+                    probe_lease_id = NULL,
+                    probe_expires_at = NULL,
+                    half_open_successes = 0
+                {where_cb}
+                """,
+                tuple(params),
+            )
+            cleared_cooldowns = 0
+            if clean_model is None:
+                acct_cursor = self._conn.execute(
+                    f"DELETE FROM account_cooldowns {where_acct}",
+                    tuple(acct_params),
+                )
+                cleared_cooldowns = int(acct_cursor.rowcount or 0)
+            reset_count = int(cb_cursor.rowcount or 0)
+            events = [
+                (
+                    "circuit_closed",
+                    {
+                        "provider": clean_prov,
+                        "quota_group": clean_group,
+                        "resolved_model": clean_model,
+                        "circuit_state": "CLOSED",
+                        "reason": f"manual_reset circuits={reset_count} cooldowns={cleared_cooldowns}",
+                    },
+                )
+            ]
+            return {"reset_circuits": reset_count, "cleared_account_cooldowns": cleared_cooldowns}, events
+
+        return await self._run_db(_op)
 
     def touch_api_token_last_used(self, token_id: str, used_at: float | None = None) -> None:
         """Best-effort non-blocking update of last_used_at after cached token verification."""
