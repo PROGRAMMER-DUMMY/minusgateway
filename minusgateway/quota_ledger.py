@@ -1355,19 +1355,6 @@ class QuotaLedger:
             or now_ts >= self._next_tombstone_gc_ts
         )
 
-    def _get_gcra_sync(self, provider: str, quota_group: str, model: str) -> tuple[float, float, float]:
-        row = self._conn.execute(
-            """
-            SELECT rpm_tat, tpm_tat, last_used_at
-            FROM gcra_state
-            WHERE provider = ? AND quota_group = ? AND model = ?
-            """,
-            (provider, quota_group, model),
-        ).fetchone()
-        if row is None:
-            return 0.0, 0.0, 0.0
-        return float(row["rpm_tat"]), float(row["tpm_tat"]), float(row["last_used_at"])
-
     def _refund_gcra_sync(
         self,
         *,
@@ -1601,89 +1588,6 @@ class QuotaLedger:
             )
         self._refresh_res_watermark_sync(self._conn)
 
-    def _get_daily_usage_sync(
-        self,
-        provider: str,
-        quota_group: str,
-        model: str,
-        pt_date: str,
-    ) -> tuple[int, int]:
-        row = self._conn.execute(
-            """
-            SELECT requests, tokens
-            FROM daily_usage
-            WHERE provider = ? AND quota_group = ? AND model = ? AND pt_date = ?
-            """,
-            (provider, quota_group, model, pt_date),
-        ).fetchone()
-        if row is None:
-            return 0, 0
-        return int(row["requests"]), int(row["tokens"])
-
-    def _get_inflight_count_sync(self, provider: str, quota_group: str, model: str) -> int:
-        row = self._conn.execute(
-            """
-            SELECT COUNT(*) AS cnt
-            FROM inflight_leases
-            WHERE provider = ? AND quota_group = ? AND model = ?
-            """,
-            (provider, quota_group, model),
-        ).fetchone()
-        return int(row["cnt"]) if row is not None else 0
-
-    def _get_account_cooldown_sync(
-        self,
-        provider: str,
-        quota_group: str,
-        now_ts: float,
-    ) -> tuple[float, str] | None:
-        row = self._conn.execute(
-            """
-            SELECT open_until, reason
-            FROM account_cooldowns
-            WHERE provider = ? AND quota_group = ?
-            """,
-            (provider, quota_group),
-        ).fetchone()
-        if row is None:
-            return None
-        until = float(row["open_until"])
-        if until <= now_ts:
-            return None
-        return until, str(row["reason"])
-
-    def _get_circuit_breaker_sync(
-        self,
-        provider: str,
-        quota_group: str,
-        model: str,
-    ) -> dict[str, Any]:
-        row = self._conn.execute(
-            """
-            SELECT state, consecutive_failures, open_until, reason, probe_lease_id, probe_expires_at
-            FROM circuit_breakers
-            WHERE provider = ? AND quota_group = ? AND model = ?
-            """,
-            (provider, quota_group, model),
-        ).fetchone()
-        if row is None:
-            return {
-                "state": "CLOSED",
-                "consecutive_failures": 0,
-                "open_until": 0.0,
-                "reason": "",
-                "probe_lease_id": None,
-                "probe_expires_at": None,
-            }
-        return {
-            "state": str(row["state"]),
-            "consecutive_failures": int(row["consecutive_failures"]),
-            "open_until": float(row["open_until"]),
-            "reason": str(row["reason"]),
-            "probe_lease_id": row["probe_lease_id"],
-            "probe_expires_at": float(row["probe_expires_at"]) if row["probe_expires_at"] is not None else None,
-        }
-
     def _check_gcra_allowance(
         self,
         *,
@@ -1888,53 +1792,6 @@ class QuotaLedger:
                 )
 
         return cb_map, daily_map, inflight_map, gcra_map
-
-    def _score_candidate_sync(
-        self,
-        *,
-        account: AccountSlot,
-        model: str,
-        spec: ModelQuotaSpec,
-        estimated_tokens: int,
-        now_ts: float,
-        pt_date: str,
-    ) -> tuple[bool, bool, tuple[float, ...], float, float]:
-        if not account.enabled or spec.rpm <= 0 or spec.tpm <= 0 or spec.rpd <= 0:
-            return False, False, (), 0.0, 0.0
-
-        acct_cd = self._get_account_cooldown_sync(account.provider, account.quota_group, now_ts)
-        cb = self._get_circuit_breaker_sync(account.provider, account.quota_group, model)
-        daily_reqs, _ = self._get_daily_usage_sync(account.provider, account.quota_group, model, pt_date)
-        in_flight = self._get_inflight_count_sync(account.provider, account.quota_group, model)
-        gcra = self._get_gcra_sync(account.provider, account.quota_group, model)
-
-        ok, is_probe, inflight_val, rpm_r, rpd_r, ttft_p, last_used, new_rpm_tat, new_tpm_tat = (
-            self._score_bucket_from_state(
-                provider=account.provider,
-                quota_group=account.quota_group,
-                model=model,
-                spec=spec,
-                estimated_tokens=estimated_tokens,
-                now_ts=now_ts,
-                acct_cooldown=acct_cd,
-                cb=cb,
-                daily_reqs=daily_reqs,
-                in_flight=in_flight,
-                gcra=gcra,
-            )
-        )
-        if not ok:
-            return False, False, (), 0.0, 0.0
-        score = (
-            1.0 if is_probe else 0.0,
-            float(inflight_val),
-            rpm_r,
-            rpd_r,
-            float(account.priority),
-            ttft_p,
-            last_used,
-        )
-        return True, is_probe, score, new_rpm_tat, new_tpm_tat
 
     async def acquire_next_lease(
         self,

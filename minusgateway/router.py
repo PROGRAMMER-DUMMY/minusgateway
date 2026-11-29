@@ -453,9 +453,6 @@ class _SSEState:
         except json.JSONDecodeError:
             return False, raw_data, _UNSET
 
-    def _buffered_data_is_complete_json(self) -> bool:
-        return self._try_parse_buffered_data()[0]
-
     def _flush_pending_event(
         self,
         *,
