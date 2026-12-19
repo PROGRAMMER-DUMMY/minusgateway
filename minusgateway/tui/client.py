@@ -36,6 +36,7 @@ class GatewayTuiClient:
         self.config = config
         self.force_offline = force_offline
         self.last_event_id: int | None = None
+        self._boot_id: str | None = None
         self._known_secrets: tuple[str, ...] = (api_key,) if api_key else ()
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -181,6 +182,11 @@ class GatewayTuiClient:
             headers=headers,
         ) as response:
             response.raise_for_status()
+            resp_boot_id = response.headers.get("x-minusgateway-boot-id")
+            if resp_boot_id:
+                if self._boot_id is not None and resp_boot_id != self._boot_id:
+                    self.last_event_id = None
+                self._boot_id = resp_boot_id
             event_id: str | None = None
             event_name: str | None = None
             data_lines: list[str] = []

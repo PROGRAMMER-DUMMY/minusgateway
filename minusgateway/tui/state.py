@@ -10,12 +10,12 @@ import re
 import sqlite3
 import time
 from typing import Any
-from urllib.parse import quote
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from rich.cells import cell_len, split_graphemes
 
 from minusgateway.models import GatewayConfig, ModelQuotaSpec
+from minusgateway.providers.registry import ProviderRegistry
+from minusgateway.quota_ledger import pacific_date_str, sqlite_ro_uri
 from minusgateway.security import scrub_secrets
 
 GCRA_PERIOD_SECONDS = 60.0
@@ -147,20 +147,6 @@ class TuiSnapshot:
     captured_at: float = field(default_factory=time.time)
 
 
-def _pacific_tz() -> datetime.tzinfo:
-    try:
-        return ZoneInfo("America/Los_Angeles")
-    except ZoneInfoNotFoundError:
-        return datetime.timezone(datetime.timedelta(hours=-8))
-
-
-def pacific_date_str(now_ts: float | None = None) -> str:
-    """Return current YYYY-MM-DD in America/Los_Angeles."""
-    current = time.time() if now_ts is None else now_ts
-    dt = datetime.datetime.fromtimestamp(current, tz=datetime.timezone.utc)
-    return dt.astimezone(_pacific_tz()).strftime("%Y-%m-%d")
-
-
 def truncate_cell_width(text: str, max_width: int, ellipsis: str = "...") -> str:
     """Truncate text to fit within max_width terminal display cells."""
     if max_width <= 0:
@@ -196,6 +182,8 @@ def format_circuit_badge(circuit_state: str) -> str:
     upper = (circuit_state or "CLOSED").upper()
     if upper == "CLOSED":
         return "[OK] CLOSED"
+    if upper == "DEGRADED":
+        return "[!] DEGRADED"
     if upper == "HALF_OPEN":
         return "[~] HALF"
     if upper == "OPEN":
@@ -349,7 +337,9 @@ def _pool_circuit_summary(states: list[str], cooldowns: list[float]) -> tuple[st
     positive_cds = [cd for cd in cooldowns if cd > 0.0]
     if all(s == "OPEN" for s in upper_states):
         return "OPEN", min(positive_cds) if positive_cds else 0.0
-    if any(s in ("OPEN", "HALF_OPEN") for s in upper_states):
+    if any(s == "OPEN" for s in upper_states):
+        return "DEGRADED", min(positive_cds) if positive_cds and len(positive_cds) == len(states) else 0.0
+    if any(s == "HALF_OPEN" for s in upper_states):
         return "HALF_OPEN", min(positive_cds) if positive_cds and len(positive_cds) == len(states) else 0.0
     return "CLOSED", 0.0
 
@@ -626,44 +616,15 @@ def snapshot_from_api(
     )
 
 
-def _sqlite_ro_uri(sqlite_path: str) -> str:
-    if sqlite_path.startswith("file:"):
-        if "mode=" in sqlite_path:
-            return sqlite_path
-        sep = "&" if "?" in sqlite_path else "?"
-        return f"{sqlite_path}{sep}mode=ro"
-    resolved = Path(sqlite_path).resolve()
-    encoded = quote(resolved.as_posix(), safe="/:")
-    if not encoded.startswith("/"):
-        encoded = f"/{encoded}"
-    return f"file:{encoded}?mode=ro"
+_sqlite_ro_uri = sqlite_ro_uri
 
 
 def _infer_provider_simple(model_id: str, config: GatewayConfig) -> str | None:
     available = {acc.provider for acc in config.accounts}
     if not available:
         return None
-    if ":" in model_id:
-        prefix = model_id.split(":", 1)[0].lower()
-        if prefix in available:
-            return prefix
-    lower_model = model_id.lower()
-    if lower_model.startswith(("models/", "gemini-", "gemma-")):
-        return "gemini" if "gemini" in available else None
-    if any(lower_model.startswith(p) for p in ("nvidia/", "moonshotai/", "mistralai/", "z-ai/")):
-        return "nvidia" if "nvidia" in available else None
-    if lower_model.endswith(":free"):
-        return "openrouter" if "openrouter" in available else None
-    for spec in sorted(config.providers.values(), key=lambda s: (s.infer_priority, s.slug)):
-        if spec.slug not in available:
-            continue
-        if spec.required_prefix and model_id.startswith(spec.required_prefix):
-            return spec.slug
-        if spec.infer_prefixes and any(lower_model.startswith(p.lower()) for p in spec.infer_prefixes):
-            return spec.slug
-        if spec.infer_suffixes and any(lower_model.endswith(suf.lower()) for suf in spec.infer_suffixes):
-            return spec.slug
-    return None
+    registry = ProviderRegistry(specs=config.providers) if config.providers else ProviderRegistry.builtin()
+    return registry.infer_provider(model_id, available)
 
 
 def _read_sqlite_tables(

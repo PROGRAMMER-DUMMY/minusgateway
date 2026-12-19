@@ -922,6 +922,7 @@ class ClientKeyStore:
         pepper: bytes | None = None,
         dynamic_lookup: Callable[[str], ClientPrincipal | None] | None = None,
         dynamic_touch: Callable[[str], None] | None = None,
+        dynamic_status_check: Callable[[str], tuple[float | None, float | None] | None] | None = None,
     ) -> None:
         self._pepper = pepper or secrets.token_bytes(32)
         self._digests: list[tuple[bytes, ClientPrincipal]] = []
@@ -929,6 +930,7 @@ class ClientKeyStore:
         self._dynamic_tokens: dict[str, dict[str, Any]] = {}
         self._dynamic_lookup = dynamic_lookup
         self._dynamic_touch = dynamic_touch
+        self._dynamic_status_check = dynamic_status_check
 
         admin_set = {k for k in admin_keys if k}
         all_keys = list(dict.fromkeys([*client_keys, *admin_set]))
@@ -954,6 +956,14 @@ class ClientKeyStore:
         """Configure best-effort callback invoked when a cached dynamic token is verified."""
         with self._lock:
             self._dynamic_touch = touch
+
+    def set_dynamic_status_check(
+        self,
+        status_check: Callable[[str], tuple[float | None, float | None] | None] | None,
+    ) -> None:
+        """Configure read-only SQLite callback checking live revocation/expiry for cached tokens."""
+        with self._lock:
+            self._dynamic_status_check = status_check
 
     @staticmethod
     def _normalize_dynamic_record(
@@ -1071,6 +1081,7 @@ class ClientKeyStore:
                     rec = dict(existing)
             lookup = self._dynamic_lookup
             touch = self._dynamic_touch
+            status_check = self._dynamic_status_check
 
         if rec is not None and token_id is not None:
             candidate_hash = hash_dynamic_token(token, rec["salt"])
@@ -1080,8 +1091,29 @@ class ClientKeyStore:
             if rec["revoked_at"] is not None:
                 return None
             expires_at = rec["expires_at"]
-            if expires_at is not None and expires_at <= time.time():
+            now_ts = time.time()
+            if expires_at is not None and expires_at <= now_ts:
                 return None
+            if status_check is not None:
+                live_status = status_check(token_id)
+                if live_status is None:
+                    with self._lock:
+                        self._dynamic_tokens.pop(token_id, None)
+                    return None
+                live_revoked_at, live_expires_at = live_status
+                if live_revoked_at is not None:
+                    with self._lock:
+                        cached = self._dynamic_tokens.get(token_id)
+                        if cached is not None:
+                            cached["revoked_at"] = float(live_revoked_at)
+                    return None
+                expires_at = float(live_expires_at) if live_expires_at is not None else None
+                if expires_at is not None and expires_at <= time.time():
+                    with self._lock:
+                        cached = self._dynamic_tokens.get(token_id)
+                        if cached is not None:
+                            cached["expires_at"] = expires_at
+                    return None
             if touch is not None:
                 touch(token_id)
             return ClientPrincipal(

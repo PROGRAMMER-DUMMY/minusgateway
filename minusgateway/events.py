@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import uuid
 from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -63,6 +64,12 @@ class GatewayEventBus:
         self._subscriber_queue_size = subscriber_queue_size
         self._subscribers: set[_SubscriberQueue] = set()
         self._next_seq = 1
+        self.boot_id = uuid.uuid4().hex[:12]
+
+    @property
+    def next_seq(self) -> int:
+        """Next sequence ID to be assigned by this in-process event bus."""
+        return self._next_seq
 
     def publish(self, event_type: str, **kwargs: Any) -> GatewayEvent:
         """Append event to ring buffer and fan out non-blockingly to live subscribers."""
@@ -96,7 +103,9 @@ class GatewayEventBus:
         if provider_filter:
             items = [e for e in items if not e.provider or e.provider == provider_filter]
         if last_event_id is not None:
-            return [e for e in items if e.seq_id > last_event_id]
+            # A Last-Event-ID at or above our next_seq indicates a prior process boot.
+            if last_event_id < self._next_seq:
+                return [e for e in items if e.seq_id > last_event_id]
         if tail <= 0:
             return []
         return items[-tail:]

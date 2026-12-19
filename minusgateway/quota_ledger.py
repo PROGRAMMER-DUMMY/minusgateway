@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
 import datetime
 import email.utils
 import hmac
@@ -16,12 +14,12 @@ import re
 import secrets
 import socket
 import sqlite3
-import struct
+import sys
 import threading
 import time
 import uuid
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,7 +29,12 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from minusgateway.events import GatewayEventBus
 from minusgateway.models import AccountSlot, GatewayConfig, ModelQuotaSpec
-from minusgateway.providers.registry import BUILTIN_PROVIDER_SPECS, resolve_provider_alias
+from minusgateway.providers.registry import (
+    BUILTIN_PROVIDER_SPECS,
+    NVIDIA_MODEL_PREFIXES,
+    ProviderRegistry,
+    resolve_provider_alias,
+)
 from minusgateway.security import (
     LONG_TOKEN_MAX_TTL_SECONDS,
     SHORT_TOKEN_MAX_TTL_SECONDS,
@@ -41,6 +44,18 @@ from minusgateway.security import (
     generate_gateway_token_secret,
     hash_dynamic_token,
     normalize_token_constraints,
+)
+from minusgateway.token_estimation import (
+    AUDIO_BYTES_PER_SECOND,
+    AUDIO_TOKENS_PER_SECOND,
+    DEFAULT_IMAGE_TOKENS,
+    IMAGE_HEADER_B64_PREFIX_CHARS,
+    MAX_IMAGE_TOKENS,
+    MIN_AUDIO_TOKENS,
+    MIN_IMAGE_TOKENS,
+    PDF_BYTES_PER_CHUNK,
+    PDF_TOKENS_PER_CHUNK,
+    estimate_request_tokens,
 )
 
 _T = TypeVar("_T")
@@ -56,31 +71,45 @@ _SQLITE_IN_BATCH_SIZE = 500
 MIN_RETRY_AFTER_SECONDS = 5.0
 MAX_NON_GEMINI_RETRY_AFTER_SECONDS = 86400.0
 AUTH_COOLDOWN_SECONDS = 3600.0
+MODEL_ACCESS_403_COOLDOWN_SECONDS = 600.0
+MODEL_UNAVAILABLE_404_COOLDOWN_SECONDS = 3600.0
 
-IMAGE_HEADER_B64_PREFIX_CHARS = 32768
-DEFAULT_IMAGE_TOKENS = 1105
-MIN_IMAGE_TOKENS = 255
-MAX_IMAGE_TOKENS = 2805
-PDF_BYTES_PER_CHUNK = 50000
-PDF_TOKENS_PER_CHUNK = 560
-AUDIO_BYTES_PER_SECOND = 16000
-AUDIO_TOKENS_PER_SECOND = 32
-MIN_AUDIO_TOKENS = 64
+_MODEL_SCOPED_403_MARKERS = (
+    "model agreement",
+    "community license",
+    "prior to using this model",
+    "submit the prompt 'agree'",
+    "not enabled for this model",
+    "model access",
+)
+_PER_ACCOUNT_MODEL_404_MARKERS = (
+    "no longer available to new users",
+    "not found for account",
+    "specified function in account",
+)
 
 _PROJECT_GROUP_RE = re.compile(r"^([a-z0-9_-]+?)-proj-\d+$", re.IGNORECASE)
-_NVIDIA_LEGACY_PREFIXES = (
-    "nvidia/",
-    "moonshotai/",
-    "mistralai/",
-    "z-ai/",
-    "minimaxai/",
-    "stepfun-ai/",
-    "poolside/",
-    "bigcode/",
-    "fastino/",
-    "snowflake/",
-    "google/gemma-3-",
-)
+
+
+def is_model_scoped_403(error_text: str) -> bool:
+    """Return True when a 403 reflects a model license/access gate rather than invalid credentials."""
+    lower = (error_text or "").lower()
+    return any(marker in lower for marker in _MODEL_SCOPED_403_MARKERS)
+
+
+def is_per_account_model_404(status_code: int, error_text: str) -> bool:
+    """Return True when a 404 indicates per-key/per-account model unavailability."""
+    if status_code != 404:
+        return False
+    lower = (error_text or "").lower()
+    return any(marker in lower for marker in _PER_ACCOUNT_MODEL_404_MARKERS)
+
+
+def _connect_sqlite_autocommit(path: str, *, uri: bool = False) -> sqlite3.Connection:
+    """Open a SQLite connection in autocommit mode across Python 3.11 and 3.12+."""
+    if sys.version_info >= (3, 12):
+        return sqlite3.connect(path, uri=uri, check_same_thread=True, autocommit=True)
+    return sqlite3.connect(path, uri=uri, check_same_thread=True, isolation_level=None)
 _MODALITY_DICT_KEYS = frozenset(
     {
         "image_url",
@@ -103,11 +132,14 @@ def _pacific_tz() -> datetime.tzinfo:
         return datetime.timezone(datetime.timedelta(hours=-8))
 
 
-def _pacific_date_str(now_ts: float | None = None) -> str:
+def pacific_date_str(now_ts: float | None = None) -> str:
     """Return current YYYY-MM-DD in America/Los_Angeles (Google AI Studio daily reset)."""
     current = time.time() if now_ts is None else now_ts
     dt = datetime.datetime.fromtimestamp(current, tz=datetime.timezone.utc)
     return dt.astimezone(_pacific_tz()).strftime("%Y-%m-%d")
+
+
+_pacific_date_str = pacific_date_str
 
 
 def _seconds_until_pacific_midnight(now_ts: float | None = None) -> float:
@@ -162,405 +194,12 @@ def parse_retry_after(
     return max(0.0, delta)
 
 
-def _decode_b64_prefix(b64_data: str) -> bytes:
-    """Decode at most the first 32KB base64 prefix for binary image header inspection."""
-    compact = "".join(b64_data[:IMAGE_HEADER_B64_PREFIX_CHARS].split())
-    aligned_len = (len(compact) // 4) * 4
-    if aligned_len <= 0:
-        return b""
-    try:
-        return base64.b64decode(compact[:aligned_len], validate=False)
-    except (binascii.Error, ValueError):
-        return b""
-
-
-def _estimate_b64_decoded_bytes(b64_data: str) -> int:
-    """Estimate decoded byte count in O(1) without copying or decoding full payloads."""
-    total_len = len(b64_data)
-    if total_len <= 0:
-        return 0
-    pad = 2 if b64_data.endswith("==") else (1 if b64_data.endswith("=") else 0)
-    return max(0, (total_len * 3) // 4 - pad)
-
-
-def _parse_image_dimensions(raw: bytes) -> tuple[int, int] | None:
-    """Parse width and height from PNG, GIF, WEBP, BMP, or JPEG headers."""
-    if len(raw) >= 24 and raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        w, h = struct.unpack(">II", raw[16:24])
-        return (w, h) if w > 0 and h > 0 else None
-
-    if len(raw) >= 10 and raw[:6] in (b"GIF87a", b"GIF89a"):
-        w, h = struct.unpack("<HH", raw[6:10])
-        return (w, h) if w > 0 and h > 0 else None
-
-    if len(raw) >= 30 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        chunk = raw[12:16]
-        if chunk == b"VP8 " and len(raw) >= 30:
-            w, h = struct.unpack("<HH", raw[26:30])
-            w &= 0x3FFF
-            h &= 0x3FFF
-            return (w, h) if w > 0 and h > 0 else None
-        if chunk == b"VP8L" and len(raw) >= 25:
-            packed = int.from_bytes(raw[21:25], "little")
-            w = (packed & 0x3FFF) + 1
-            h = ((packed >> 14) & 0x3FFF) + 1
-            return (w, h) if w > 0 and h > 0 else None
-        if chunk == b"VP8X" and len(raw) >= 30:
-            w = int.from_bytes(raw[24:27], "little") + 1
-            h = int.from_bytes(raw[27:30], "little") + 1
-            return (w, h) if w > 0 and h > 0 else None
-
-    if len(raw) >= 26 and raw[:2] == b"BM":
-        w, h = struct.unpack("<ii", raw[18:26])
-        w, h = abs(w), abs(h)
-        return (w, h) if w > 0 and h > 0 else None
-
-    if len(raw) >= 4 and raw[:2] == b"\xff\xd8":
-        idx = 2
-        while idx < len(raw):
-            if raw[idx] != 0xFF:
-                break
-            while idx < len(raw) and raw[idx] == 0xFF:
-                idx += 1
-            if idx >= len(raw):
-                break
-            marker = raw[idx]
-            idx += 1
-            if marker in (0xD8, 0xD9, 0x00) or (0xD0 <= marker <= 0xD7):
-                continue
-            if idx + 2 > len(raw):
-                break
-            seg_len = struct.unpack(">H", raw[idx : idx + 2])[0]
-            if seg_len < 2:
-                break
-            if marker in (
-                0xC0, 0xC1, 0xC2, 0xC3,
-                0xC5, 0xC6, 0xC7,
-                0xC9, 0xCA, 0xCB,
-                0xCD, 0xCE, 0xCF,
-            ):
-                if idx + 7 <= len(raw):
-                    h, w = struct.unpack(">HH", raw[idx + 3 : idx + 7])
-                    return (w, h) if w > 0 and h > 0 else None
-                break
-            if marker == 0xDA:
-                break
-            idx += seg_len
-
-    return None
-
-
-def _tokens_from_image_dimensions(width: int, height: int) -> int:
-    max_dim = max(width, height)
-    if max_dim > 2048:
-        scale = 2048.0 / max_dim
-        width = max(1, int(width * scale))
-        height = max(1, int(height * scale))
-    min_dim = min(width, height)
-    if min_dim > 768:
-        scale = 768.0 / min_dim
-        width = max(1, int(width * scale))
-        height = max(1, int(height * scale))
-    tiles = max(1, math.ceil(width / 512) * math.ceil(height / 512))
-    return max(MIN_IMAGE_TOKENS, min(MAX_IMAGE_TOKENS, 85 + 170 * tiles))
-
-
-def _estimate_image_tokens_from_b64(b64_data: str) -> int:
-    header = _decode_b64_prefix(b64_data)
-    dims = _parse_image_dimensions(header)
-    if dims is None:
-        return DEFAULT_IMAGE_TOKENS
-    return _tokens_from_image_dimensions(dims[0], dims[1])
-
-
-def _estimate_pdf_tokens(decoded_bytes: int) -> int:
-    return max(1, decoded_bytes // PDF_BYTES_PER_CHUNK) * PDF_TOKENS_PER_CHUNK
-
-
-def _estimate_audio_tokens(decoded_bytes: int) -> int:
-    return max(MIN_AUDIO_TOKENS, int((decoded_bytes / AUDIO_BYTES_PER_SECOND) * AUDIO_TOKENS_PER_SECOND))
-
-
-def _parse_data_uri_parts(text: str) -> tuple[str, str, int] | None:
-    """Return (mime, b64_prefix, estimated_decoded_bytes) for base64 data URIs without full copy."""
-    if not text.startswith("data:") and not text[:32].lstrip().startswith("data:"):
-        return None
-    stripped_offset = len(text) - len(text.lstrip())
-    head = text[stripped_offset : stripped_offset + 160]
-    marker_pos = head.lower().find(";base64,")
-    if marker_pos < 5:
-        return None
-    mime = head[5:marker_pos].split(";", 1)[0].strip().lower()
-    b64_start = stripped_offset + marker_pos + len(";base64,")
-    b64_len = max(0, len(text) - b64_start)
-    pad = 2 if text.endswith("==") else (1 if text.endswith("=") else 0)
-    decoded_bytes = max(0, (b64_len * 3) // 4 - pad)
-    b64_prefix = text[b64_start : b64_start + IMAGE_HEADER_B64_PREFIX_CHARS]
-    return mime, b64_prefix, decoded_bytes
-
-
-def _estimate_data_uri_tokens(text: str) -> int | None:
-    parsed = _parse_data_uri_parts(text)
-    if parsed is None:
-        return None
-    mime, b64_prefix, decoded_bytes = parsed
-    if mime.startswith("image/"):
-        return _estimate_image_tokens_from_b64(b64_prefix)
-    if mime == "application/pdf" or "pdf" in mime:
-        return _estimate_pdf_tokens(decoded_bytes)
-    if mime.startswith("audio/"):
-        return _estimate_audio_tokens(decoded_bytes)
-    return _estimate_pdf_tokens(decoded_bytes)
-
-
-def _extract_media_string(obj: Any) -> str | None:
-    if isinstance(obj, str):
-        return obj
-    if isinstance(obj, dict):
-        for key in ("url", "data", "file_data", "b64_json"):
-            val = obj.get(key)
-            if isinstance(val, str) and val:
-                return val
-        nested_source = obj.get("source")
-        if isinstance(nested_source, dict):
-            return _extract_media_string(nested_source)
-    return None
-
-
-def _estimate_image_block(block: dict[str, Any]) -> int:
-    if block.get("detail") == "low":
-        return 85
-    for key in ("image_url", "input_image", "image", "source"):
-        if key not in block:
-            continue
-        candidate = block[key]
-        if isinstance(candidate, dict) and candidate.get("detail") == "low":
-            return 85
-        raw = _extract_media_string(candidate)
-        if raw:
-            uri_tokens = _estimate_data_uri_tokens(raw)
-            if uri_tokens is not None:
-                return uri_tokens
-            if not raw.startswith(("http://", "https://")):
-                return _estimate_image_tokens_from_b64(raw)
-    if isinstance(block.get("url"), str):
-        uri_tokens = _estimate_data_uri_tokens(block["url"])
-        if uri_tokens is not None:
-            return uri_tokens
-    if isinstance(block.get("data"), str):
-        uri_tokens = _estimate_data_uri_tokens(block["data"])
-        return uri_tokens if uri_tokens is not None else _estimate_image_tokens_from_b64(block["data"])
-    return DEFAULT_IMAGE_TOKENS
-
-
-def _estimate_audio_block(block: dict[str, Any]) -> int:
-    candidate = block.get("input_audio") if isinstance(block.get("input_audio"), dict) else block
-    raw = _extract_media_string(candidate)
-    if not raw:
-        return MIN_AUDIO_TOKENS
-    parsed = _parse_data_uri_parts(raw)
-    if parsed is not None:
-        return _estimate_audio_tokens(parsed[2])
-    return _estimate_audio_tokens(_estimate_b64_decoded_bytes(raw))
-
-
-def _estimate_document_block(block: dict[str, Any]) -> tuple[int, int]:
-    source = block.get("source")
-    if isinstance(source, dict) and source.get("type") == "text" and isinstance(source.get("data"), str):
-        return len(source["data"]), 0
-
-    raw: str | None = None
-    mime_hint = ""
-    for key in ("file_data", "document", "input_file", "file", "source", "data"):
-        if key not in block:
-            continue
-        val = block[key]
-        if isinstance(val, dict):
-            mime_hint = str(val.get("media_type") or val.get("mime_type") or val.get("filename") or "")
-        extracted = _extract_media_string(val)
-        if extracted:
-            raw = extracted
-            break
-
-    if not mime_hint:
-        mime_hint = str(block.get("media_type") or block.get("mime_type") or block.get("filename") or "")
-
-    if not raw:
-        return 0, PDF_TOKENS_PER_CHUNK
-
-    uri_tokens = _estimate_data_uri_tokens(raw)
-    if uri_tokens is not None:
-        return 0, uri_tokens
-
-    decoded_bytes = _estimate_b64_decoded_bytes(raw)
-    lower_hint = mime_hint.lower()
-    if lower_hint.startswith("image/") or lower_hint.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
-        return 0, _estimate_image_tokens_from_b64(raw)
-    if lower_hint.startswith("audio/") or lower_hint.endswith((".wav", ".mp3", ".ogg", ".flac", ".m4a")):
-        return 0, _estimate_audio_tokens(decoded_bytes)
-    return 0, _estimate_pdf_tokens(decoded_bytes)
-
-
-def _estimate_inline_data_block(inline_obj: dict[str, Any]) -> tuple[int, int]:
-    """Estimate (text_chars, media_tokens) for Gemini inlineData / inline_data blocks."""
-    mime = str(
-        inline_obj.get("mimeType")
-        or inline_obj.get("mime_type")
-        or inline_obj.get("media_type")
-        or ""
-    ).strip().lower()
-    raw_data = inline_obj.get("data")
-    if not isinstance(raw_data, str) or not raw_data:
-        if mime.startswith("image/"):
-            return 0, DEFAULT_IMAGE_TOKENS
-        if mime.startswith("audio/"):
-            return 0, MIN_AUDIO_TOKENS
-        if mime.startswith("text/"):
-            return 0, 0
-        return 0, PDF_TOKENS_PER_CHUNK
-
-    uri_tokens = _estimate_data_uri_tokens(raw_data)
-    if uri_tokens is not None:
-        return 0, uri_tokens
-
-    decoded_bytes = _estimate_b64_decoded_bytes(raw_data)
-    if mime.startswith("image/"):
-        return 0, _estimate_image_tokens_from_b64(raw_data)
-    if mime.startswith("audio/"):
-        return 0, _estimate_audio_tokens(decoded_bytes)
-    if mime.startswith("text/"):
-        return decoded_bytes, 0
-    return 0, _estimate_pdf_tokens(decoded_bytes)
-
-
-def _walk_content_counts(obj: Any) -> tuple[int, int]:
-    """Return (text_char_count, media_tokens) while skipping raw base64 character counts."""
-    if obj is None:
-        return 0, 0
-    if isinstance(obj, str):
-        uri_tokens = _estimate_data_uri_tokens(obj)
-        if uri_tokens is not None:
-            return 0, uri_tokens
-        return len(obj), 0
-    if isinstance(obj, (list, tuple)):
-        chars = 0
-        media = 0
-        for item in obj:
-            c, m = _walk_content_counts(item)
-            chars += c
-            media += m
-        return chars, media
-    if isinstance(obj, dict):
-        if "inlineData" in obj or "inline_data" in obj:
-            chars = 0
-            media = 0
-            for key, val in obj.items():
-                if key in ("inlineData", "inline_data"):
-                    if isinstance(val, dict):
-                        c, m = _estimate_inline_data_block(val)
-                    elif isinstance(val, str):
-                        c, m = _estimate_inline_data_block({"data": val})
-                    else:
-                        c, m = 0, PDF_TOKENS_PER_CHUNK
-                else:
-                    c, m = _walk_content_counts(val)
-                chars += c
-                media += m
-            return chars, media
-
-        block_type = str(obj.get("type") or "").lower()
-        if block_type in ("image_url", "input_image", "image") or any(
-            k in obj for k in ("image_url", "input_image", "image")
-        ):
-            return 0, _estimate_image_block(obj)
-        if block_type == "input_audio" or "input_audio" in obj:
-            return 0, _estimate_audio_block(obj)
-        if block_type in ("document", "input_file", "file") or any(
-            k in obj for k in ("file_data", "document", "input_file")
-        ):
-            return _estimate_document_block(obj)
-        if ("mimeType" in obj or "mime_type" in obj) and isinstance(obj.get("data"), str):
-            return _estimate_inline_data_block(obj)
-        if block_type in ("text", "input_text") and isinstance(obj.get("text"), str):
-            return len(obj["text"]), 0
-
-        chars = 0
-        media = 0
-        for val in obj.values():
-            c, m = _walk_content_counts(val)
-            chars += c
-            media += m
-        return chars, media
-
-    return len(str(obj)), 0
-
-
-def estimate_request_tokens(payload: dict[str, Any], *, include_output: bool = True) -> int:
-    """Estimate modality-aware prompt tokens plus optional output token reservation."""
-    char_count = 0
-    media_tokens = 0
-
-    for top_key in ("system", "instructions", "systemInstruction"):
-        if top_key in payload and payload[top_key] is not None:
-            c, m = _walk_content_counts(payload[top_key])
-            char_count += c
-            media_tokens += m
-
-    messages = payload.get("messages") or []
-    for msg in messages:
-        if isinstance(msg, dict):
-            c, m = _walk_content_counts(msg.get("content"))
-            char_count += c
-            media_tokens += m
-            if msg.get("tool_calls"):
-                tc_chars, tc_media = _walk_content_counts(msg["tool_calls"])
-                char_count += tc_chars
-                media_tokens += tc_media
-
-    if "input" in payload and not messages:
-        c, m = _walk_content_counts(payload["input"])
-        char_count += c
-        media_tokens += m
-
-    if "contents" in payload and not messages and "input" not in payload:
-        c, m = _walk_content_counts(payload["contents"])
-        char_count += c
-        media_tokens += m
-
-    if payload.get("tools"):
-        tc_chars, tc_media = _walk_content_counts(payload["tools"])
-        char_count += tc_chars
-        media_tokens += tc_media
-
-    prompt_est = max(1, (char_count // 4) + 16) + media_tokens
-    if not include_output:
-        return prompt_est
-
-    requested_out = (
-        payload.get("max_completion_tokens")
-        or payload.get("max_tokens")
-        or payload.get("max_output_tokens")
-        or 512
-    )
-    try:
-        per_choice_out = max(0, min(int(requested_out), 8192))
-    except (TypeError, ValueError):
-        per_choice_out = 512
-
-    try:
-        n_choices = max(1, min(int(payload.get("n") or 1), 16))
-    except (TypeError, ValueError):
-        n_choices = 1
-
-    return prompt_est + (per_choice_out * n_choices)
-
-
 def _infer_legacy_provider(quota_group: str, model: str) -> str:
     lower_model = model.lower()
     lower_group = quota_group.lower()
     if lower_model.startswith("models/") or lower_model.startswith(("gemini-", "gemma-")):
         return "gemini"
-    if lower_model.startswith(_NVIDIA_LEGACY_PREFIXES):
+    if lower_model.startswith(NVIDIA_MODEL_PREFIXES):
         return "nvidia"
     if lower_model.endswith(":free"):
         return "openrouter"
@@ -618,29 +257,8 @@ def _infer_provider_from_config(
                 return prov
 
     specs_map = config.providers or BUILTIN_PROVIDER_SPECS
-    if ":" in model_id:
-        prefix = model_id.split(":", 1)[0].lower()
-        if prefix in available:
-            return prefix
-        if prefix in specs_map:
-            return None
-
-    ordered_specs = sorted(
-        specs_map.values(),
-        key=lambda s: (s.infer_priority, 0 if s.slug in available else 1, s.slug),
-    )
-    lower_model = model_id.lower()
-    for spec in ordered_specs:
-        if spec.required_prefix and model_id.startswith(spec.required_prefix):
-            return spec.slug if spec.slug in available else None
-    for spec in ordered_specs:
-        if spec.infer_prefixes and any(lower_model.startswith(p.lower()) for p in spec.infer_prefixes):
-            return spec.slug if spec.slug in available else None
-    for spec in ordered_specs:
-        if spec.infer_suffixes and any(lower_model.endswith(s.lower()) for s in spec.infer_suffixes):
-            return spec.slug if spec.slug in available else None
-
-    return None
+    registry = ProviderRegistry(specs=specs_map)
+    return registry.infer_provider(model_id, available)
 
 
 _API_TOKEN_PUBLIC_COLUMN_NAMES: tuple[str, ...] = (
@@ -845,6 +463,7 @@ class QuotaLedger:
         self._worker_id = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._pid = os.getpid()
         self._ttft_ewma_ms: dict[tuple[str, str, str], float] = {}
+        self._nonstream_latency_ewma_ms: dict[tuple[str, str, str], float] = {}
         self._closed = False
         self._touch_lock = threading.Lock()
         self._last_token_touch: dict[str, tuple[float, float]] = {}
@@ -855,6 +474,7 @@ class QuotaLedger:
         self._next_res_expiry_ts: float = float("inf")
         self._next_tombstone_gc_ts: float = float("inf")
         self._ro_conn: sqlite3.Connection | None = None
+        self._auth_ro_conn: sqlite3.Connection | None = None
 
         if sqlite_path != ":memory:" and not sqlite_path.startswith("file:"):
             Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
@@ -866,6 +486,11 @@ class QuotaLedger:
             if self._is_memory_db()
             else ThreadPoolExecutor(max_workers=1, thread_name_prefix="quota-sqlite-ro")
         )
+        self._auth_ro_executor: ThreadPoolExecutor | None = (
+            None
+            if self._is_memory_db()
+            else ThreadPoolExecutor(max_workers=1, thread_name_prefix="quota-sqlite-auth-ro")
+        )
 
     def _is_memory_db(self) -> bool:
         return (
@@ -875,7 +500,7 @@ class QuotaLedger:
         )
 
     def _init_sync(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._sqlite_path, check_same_thread=True, autocommit=True)
+        conn = _connect_sqlite_autocommit(self._sqlite_path)
         conn.row_factory = sqlite3.Row
         if not self._is_memory_db():
             conn.execute("PRAGMA journal_mode = WAL")
@@ -1241,6 +866,11 @@ class QuotaLedger:
                     self._ro_executor.submit(self._close_ro_sync).result()
                 finally:
                     self._ro_executor.shutdown(wait=True)
+            if self._auth_ro_executor is not None:
+                try:
+                    self._auth_ro_executor.submit(self._close_auth_ro_sync).result()
+                finally:
+                    self._auth_ro_executor.shutdown(wait=True)
 
     def _close_sync(self) -> None:
         self._flush_pending_token_touches_tx_sync()
@@ -1251,16 +881,29 @@ class QuotaLedger:
             self._ro_conn.close()
             self._ro_conn = None
 
+    def _close_auth_ro_sync(self) -> None:
+        if self._auth_ro_conn is not None:
+            self._auth_ro_conn.close()
+            self._auth_ro_conn = None
+
+    def _open_ro_conn_sync(self) -> sqlite3.Connection:
+        ro_uri = sqlite_ro_uri(self._sqlite_path)
+        conn = _connect_sqlite_autocommit(ro_uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        return conn
+
     def _get_ro_conn_sync(self) -> sqlite3.Connection:
         if self._ro_conn is None:
-            ro_uri = sqlite_ro_uri(self._sqlite_path)
-            conn = sqlite3.connect(ro_uri, uri=True, check_same_thread=True, autocommit=True)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA temp_store = MEMORY")
-            self._ro_conn = conn
+            self._ro_conn = self._open_ro_conn_sync()
         return self._ro_conn
+
+    def _get_auth_ro_conn_sync(self) -> sqlite3.Connection:
+        if self._auth_ro_conn is None:
+            self._auth_ro_conn = self._open_ro_conn_sync()
+        return self._auth_ro_conn
 
     def _read_tx_sync(self, conn: sqlite3.Connection, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         conn.execute("BEGIN DEFERRED")
@@ -1671,7 +1314,10 @@ class QuotaLedger:
             return False, False, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
         rpd_ratio = (daily_reqs + in_flight) / max(1, spec.rpd)
-        ewma_ms = self._ttft_ewma_ms.get((provider, quota_group, model))
+        bucket_key = (provider, quota_group, model)
+        ewma_ms = self._ttft_ewma_ms.get(bucket_key)
+        if ewma_ms is None or ewma_ms <= 0:
+            ewma_ms = self._nonstream_latency_ewma_ms.get(bucket_key)
         if ewma_ms is not None and ewma_ms > 0:
             ttft_penalty = min(1.0, ewma_ms / 10000.0)
         else:
@@ -2057,6 +1703,7 @@ class QuotaLedger:
         actual_tokens: int | None = None,
         *,
         ttft_ms: float | None = None,
+        latency_ms: float | None = None,
     ) -> None:
         """Idempotently release lease, reconcile TPM TAT, update RPD, and close circuit breaker."""
         tokens = lease.estimated_tokens if actual_tokens is None or actual_tokens <= 0 else int(actual_tokens)
@@ -2203,6 +1850,14 @@ class QuotaLedger:
                 else:
                     alpha = 0.5 if float(ttft_ms) >= prev else 0.2
                     self._ttft_ewma_ms[key] = alpha * float(ttft_ms) + (1.0 - alpha) * prev
+            elif latency_ms is not None and math.isfinite(latency_ms) and latency_ms >= 0:
+                key = (provider, qgroup, model)
+                prev_ns = self._nonstream_latency_ewma_ms.get(key)
+                if prev_ns is None:
+                    self._nonstream_latency_ewma_ms[key] = float(latency_ms)
+                else:
+                    alpha = 0.5 if float(latency_ms) >= prev_ns else 0.2
+                    self._nonstream_latency_ewma_ms[key] = alpha * float(latency_ms) + (1.0 - alpha) * prev_ns
 
             events.append(
                 (
@@ -2237,8 +1892,14 @@ class QuotaLedger:
         parsed_ra = parse_retry_after(retry_after_seconds, now_ts=now_ts)
         has_valid_ra = parsed_ra is not None and math.isfinite(parsed_ra) and parsed_ra > 0
 
+        if status_code == 403 and is_model_scoped_403(error_text):
+            return MODEL_ACCESS_403_COOLDOWN_SECONDS, "model_access_403", False
+
         if status_code in (401, 403):
             return AUTH_COOLDOWN_SECONDS, f"auth_{status_code}", True
+
+        if is_per_account_model_404(status_code, error_text):
+            return MODEL_UNAVAILABLE_404_COOLDOWN_SECONDS, "model_unavailable_404", False
 
         if status_code == 429:
             is_gemini_daily = provider == "gemini" and (
@@ -3093,6 +2754,29 @@ class QuotaLedger:
         except RuntimeError:
             return None
 
+    def get_dynamic_token_state_sync(self, token_id: str) -> tuple[float | None, float | None] | None:
+        """Read current (revoked_at, expires_at) from SQLite without touching the writer thread."""
+        if self._closed or not token_id:
+            return None
+
+        def _op(conn: sqlite3.Connection) -> tuple[float | None, float | None] | None:
+            row = conn.execute(
+                "SELECT revoked_at, expires_at FROM api_tokens WHERE token_id = ?",
+                (token_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            revoked_at = float(row["revoked_at"]) if row["revoked_at"] is not None else None
+            expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
+            return revoked_at, expires_at
+
+        try:
+            if self._auth_ro_executor is None:
+                return self._executor.submit(lambda: _op(self._conn)).result()
+            return self._auth_ro_executor.submit(lambda: _op(self._get_auth_ro_conn_sync())).result()
+        except RuntimeError:
+            return None
+
     async def check_and_reserve_client_token(
         self,
         *,
@@ -3370,15 +3054,22 @@ class QuotaLedger:
                 if override["priority"] is not None:
                     acc.priority = int(override["priority"])
 
+            active_registry = (
+                ProviderRegistry(specs=config.providers)
+                if config.providers
+                else ProviderRegistry.builtin()
+            )
             limit_rows = self._conn.execute(
                 "SELECT provider, model, rpm, tpm, rpd FROM limit_overrides"
             ).fetchall()
             for r in limit_rows:
-                prov = str(r["provider"]).strip().lower()
-                model = str(r["model"] or "").strip()
+                raw_prov = str(r["provider"]).strip().lower()
+                prov = resolve_provider_alias(raw_prov, active_registry.specs_dict().keys())
+                raw_model = str(r["model"] or "").strip()
+                norm_model = active_registry.normalize_model(prov, raw_model) if raw_model else ""
                 base = (
-                    config.spec_for(prov, model)
-                    if model
+                    config.spec_for(prov, norm_model)
+                    if norm_model
                     else (
                         config.providers[prov].defaults
                         if prov in config.providers
@@ -3391,8 +3082,8 @@ class QuotaLedger:
                     rpd=int(r["rpd"]) if r["rpd"] is not None else base.rpd,
                     context_window=base.context_window,
                 )
-                if model:
-                    config.model_limits[model] = updated
+                if norm_model:
+                    config.provider_model_limits[(prov, norm_model)] = updated
                 else:
                     config.provider_defaults[prov] = updated
                     if prov in config.providers:
@@ -3480,7 +3171,13 @@ class QuotaLedger:
         if prov not in known_providers:
             raise ValueError(f"Unknown provider '{provider}'.")
 
-        clean_model = model.strip() if isinstance(model, str) and model.strip() else ""
+        active_registry = (
+            ProviderRegistry(specs=config.providers)
+            if config.providers
+            else ProviderRegistry.builtin()
+        )
+        raw_model = model.strip() if isinstance(model, str) and model.strip() else ""
+        clean_model = active_registry.normalize_model(prov, raw_model) if raw_model else ""
         if rpm is None and tpm is None and rpd is None:
             raise ValueError("Provide at least one positive limit among rpm, tpm, or rpd.")
         for field_name, val in (("rpm", rpm), ("tpm", tpm), ("rpd", rpd)):
@@ -3522,7 +3219,7 @@ class QuotaLedger:
                 (scope_key, prov, clean_model, new_rpm, new_tpm, new_rpd, now_ts),
             )
             if clean_model:
-                config.model_limits[clean_model] = updated_spec
+                config.provider_model_limits[(prov, clean_model)] = updated_spec
             else:
                 config.provider_defaults[prov] = updated_spec
                 if prov in config.providers:
@@ -3551,9 +3248,11 @@ class QuotaLedger:
         provider: str | None = None,
         quota_group: str | None = None,
         model: str | None = None,
+        known_providers: Iterable[str] | None = None,
     ) -> dict[str, int]:
         """Manually reset open/half-open circuit breakers and optional account cooldowns."""
-        clean_prov = resolve_provider_alias(provider, BUILTIN_PROVIDER_SPECS.keys()) if provider and provider.strip() else None
+        alias_scope = known_providers if known_providers is not None else BUILTIN_PROVIDER_SPECS.keys()
+        clean_prov = resolve_provider_alias(provider, alias_scope) if provider and provider.strip() else None
         clean_group = quota_group.strip() if isinstance(quota_group, str) and quota_group.strip() else None
         clean_model = model.strip() if isinstance(model, str) and model.strip() else None
 

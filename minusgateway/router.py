@@ -2,24 +2,20 @@
 
 from __future__ import annotations
 
-import codecs
+import asyncio
 import datetime
-import inspect
 import json
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import anyio
-import asyncio
 import httpx
 from fastapi import HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
-from starlette.types import Receive, Scope, Send
 
 from minusgateway.catalog import ModelCatalog, filter_targets_for_acl
 from minusgateway.events import GatewayEventBus, GatewayMetrics
@@ -30,18 +26,34 @@ from minusgateway.quota_ledger import (
     CandidateLease,
     QuotaLedger,
     estimate_request_tokens,
+    is_model_scoped_403,
+    is_per_account_model_404,
     parse_retry_after,
 )
 from minusgateway.security import ClientPrincipal, scrub_secrets
+from minusgateway.sse import (
+    MAX_CAPTURED_OUTPUT_CHARS,
+    MAX_SSE_LINE_BYTES,
+    SafeStreamingResponse,
+    _MEANINGFUL_DELTA_FIELDS,
+    _SSELineTooLongError,
+    _SSEState,
+    _UNSET,
+    _extract_usage_details,
+    _extract_usage_tokens,
+    _has_meaningful_delta,
+    _invoke_on_close,
+    _safe_nonneg_int,
+    _usage_containers,
+    invoke_on_close,
+)
 from minusgateway.telemetry import TelemetryRecorder
 
 RETRYABLE_STATUS_CODES = {401, 403, 408, 429, 500, 502, 503, 504, 529}
-MAX_SSE_LINE_BYTES = 1024 * 1024
 STREAM_KEEPALIVE_INTERVAL_SECONDS = 15.0
 STREAM_LEASE_HEARTBEAT_INTERVAL_SECONDS = 45.0
 STREAM_OPTIONS_CACHE_MAXLEN = 2048
 STREAM_OPTIONS_CACHE_TTL_SECONDS = 3600.0
-MAX_CAPTURED_OUTPUT_CHARS = 4000
 
 _STREAM_OPTIONS_ERROR_MARKERS = (
     "stream_options",
@@ -49,8 +61,6 @@ _STREAM_OPTIONS_ERROR_MARKERS = (
     "extra_forbidden",
     "unknown field",
 )
-_MEANINGFUL_DELTA_FIELDS = ("content", "reasoning_content", "reasoning")
-_UNSET = object()
 _HEAVY_PAYLOAD_CHARS_THRESHOLD = 8192
 _HEAVY_PAYLOAD_ITEMS_THRESHOLD = 16
 _MEDIA_BLOCK_KEYS = frozenset(
@@ -110,110 +120,6 @@ def _is_heavy_token_estimation_payload(payload: dict[str, Any]) -> bool:
     return False
 
 
-class _SSELineTooLongError(ValueError):
-    """Internal signal raised when an upstream SSE line exceeds MAX_SSE_LINE_BYTES."""
-
-
-def _safe_nonneg_int(val: Any) -> int:
-    """Safely convert a scalar to a non-negative int, returning 0 for None, bool, or malformed values."""
-    if val is None or isinstance(val, bool):
-        return 0
-    try:
-        result = int(val)
-        return result if result >= 0 else 0
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
-def _usage_containers(body: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Locate (usage_dict, gemini_usage_metadata) across top-level, Anthropic message, and Responses wrappers."""
-    usage = body.get("usage")
-    if isinstance(usage, dict):
-        usage_dict: dict[str, Any] | None = usage
-    elif usage is None:
-        usage_dict = None
-        for wrapper_key in ("message", "response"):
-            wrapper = body.get(wrapper_key)
-            if isinstance(wrapper, dict) and isinstance(wrapper.get("usage"), dict):
-                usage_dict = wrapper["usage"]
-                break
-    else:
-        usage_dict = None
-
-    um = body.get("usageMetadata")
-    if isinstance(um, dict):
-        um_dict: dict[str, Any] | None = um
-    elif um is None and isinstance(body.get("response"), dict) and isinstance(body["response"].get("usageMetadata"), dict):
-        um_dict = body["response"]["usageMetadata"]
-    else:
-        um_dict = None
-    return usage_dict, um_dict
-
-
-def _extract_usage_tokens(body: dict[str, Any]) -> tuple[int, int, int]:
-    """Extract normalized (prompt_tokens, completion_tokens, total_tokens) across OpenAI, Anthropic, Responses, and Gemini."""
-    usage, um = _usage_containers(body)
-    if usage is not None:
-        if usage.get("prompt_tokens") is not None:
-            prompt = _safe_nonneg_int(usage.get("prompt_tokens"))
-        else:
-            # Anthropic input_tokens excludes cache_read/cache_creation; OpenAI Responses omits those two keys.
-            uncached_input = _safe_nonneg_int(usage.get("input_tokens"))
-            cache_read = _safe_nonneg_int(usage.get("cache_read_input_tokens"))
-            cache_creation = _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
-            prompt = uncached_input + cache_read + cache_creation
-        comp_raw = usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens")
-        completion = _safe_nonneg_int(comp_raw)
-        total = _safe_nonneg_int(usage.get("total_tokens")) or (prompt + completion)
-        return prompt, completion, total
-
-    if um is not None:
-        prompt = _safe_nonneg_int(um.get("promptTokenCount"))
-        completion = _safe_nonneg_int(um.get("candidatesTokenCount"))
-        thoughts = _safe_nonneg_int(um.get("thoughtsTokenCount"))
-        total = _safe_nonneg_int(um.get("totalTokenCount")) or (prompt + completion + thoughts)
-        return prompt, completion, total
-
-    return 0, 0, 0
-
-
-def _extract_usage_details(body: dict[str, Any]) -> tuple[int, int, int]:
-    """Return (cached_tokens, cache_creation_tokens, reasoning_tokens) across OpenAI, Anthropic, Responses, and Gemini."""
-    usage, um = _usage_containers(body)
-    if usage is not None:
-        prompt_details = usage.get("prompt_tokens_details")
-        input_details = usage.get("input_tokens_details")
-        if isinstance(prompt_details, dict):
-            cached_raw = prompt_details.get("cached_tokens")
-        elif isinstance(input_details, dict):
-            cached_raw = input_details.get("cached_tokens")
-        else:
-            cached_raw = usage.get("cache_read_input_tokens")
-        cached = _safe_nonneg_int(cached_raw)
-
-        creation = _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
-
-        comp_details = usage.get("completion_tokens_details")
-        output_details = usage.get("output_tokens_details")
-        if isinstance(comp_details, dict):
-            reasoning_raw = comp_details.get("reasoning_tokens")
-        elif isinstance(output_details, dict):
-            reasoning_raw = output_details.get("reasoning_tokens")
-        else:
-            reasoning_raw = None
-        reasoning = _safe_nonneg_int(reasoning_raw)
-        return cached, creation, reasoning
-
-    if um is not None:
-        return (
-            _safe_nonneg_int(um.get("cachedContentTokenCount")),
-            0,
-            _safe_nonneg_int(um.get("thoughtsTokenCount")),
-        )
-
-    return 0, 0, 0
-
-
 def _is_stream_options_rejection(status_code: int, error_text: str) -> bool:
     if status_code not in (400, 422):
         return False
@@ -221,16 +127,8 @@ def _is_stream_options_rejection(status_code: int, error_text: str) -> bool:
     return any(marker in lower for marker in _STREAM_OPTIONS_ERROR_MARKERS)
 
 
-def _has_meaningful_delta(delta: dict[str, Any]) -> bool:
-    for field_name in _MEANINGFUL_DELTA_FIELDS:
-        val = delta.get(field_name)
-        if isinstance(val, str) and val != "":
-            return True
-    tool_calls = delta.get("tool_calls")
-    return isinstance(tool_calls, list) and len(tool_calls) > 0
-
-
-def _collect_known_secrets(config: GatewayConfig) -> tuple[str, ...]:
+def collect_known_secrets(config: GatewayConfig) -> tuple[str, ...]:
+    """Gather all configured provider, client, admin, and telemetry secrets for scrubbing."""
     secrets_list: list[str] = [acc.api_key for acc in config.accounts if acc.api_key]
     secrets_list.extend(k for k in config.client_keys if k)
     secrets_list.extend(k for k in config.admin_keys if k)
@@ -239,6 +137,9 @@ def _collect_known_secrets(config: GatewayConfig) -> tuple[str, ...]:
     if config.langfuse.secret_key:
         secrets_list.append(config.langfuse.secret_key)
     return tuple(dict.fromkeys(secrets_list))
+
+
+_collect_known_secrets = collect_known_secrets
 
 
 def _request_id_from(request: Request | None) -> str:
@@ -252,338 +153,75 @@ def _request_id_from(request: Request | None) -> str:
     return uuid.uuid4().hex[:16]
 
 
-async def _invoke_on_close(
-    callback: Callable[..., Any],
-    disconnected: bool,
-) -> None:
-    sig = inspect.signature(callback)
-    accepts_arg = any(
-        param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
-        for param in sig.parameters.values()
-    )
-    result = callback(disconnected) if accepts_arg else callback()
-    if inspect.isawaitable(result):
-        await result
-
-
-class SafeStreamingResponse(StreamingResponse):
-    """StreamingResponse guaranteeing shielded cleanup on all ASGI client disconnect paths."""
-
-    def __init__(
-        self,
-        content: AsyncIterable[bytes | str] | Iterable[bytes | str],
-        *,
-        on_close: Callable[..., Awaitable[None] | None] | None = None,
-        status_code: int = 200,
-        headers: Mapping[str, str] | None = None,
-        media_type: str | None = None,
-        background: BackgroundTask | None = None,
-    ) -> None:
-        super().__init__(
-            content=content,
-            status_code=status_code,
-            headers=headers,
-            media_type=media_type,
-            background=background,
+def _validate_inference_payload(payload: dict[str, Any], *, require_model: bool = True) -> str:
+    requested_model = str(payload.get("model", "")).strip() if require_model else ""
+    if require_model and not requested_model:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "Missing required field 'model'.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request_body",
+                }
+            },
         )
-        self._on_close = on_close
-        self._closed = False
-        self._disconnected = False
-        self._stream_completed_cleanly = False
+    if "messages" in payload and payload["messages"] is not None and not isinstance(payload["messages"], list):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "Field 'messages' must be a list.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request_body",
+                }
+            },
+        )
+    if "tools" in payload and payload["tools"] is not None and not isinstance(payload["tools"], list):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "Field 'tools' must be a list.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request_body",
+                }
+            },
+        )
+    if "input" in payload and payload["input"] is not None and not isinstance(payload["input"], (str, list)):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "Field 'input' must be a string or list.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request_body",
+                }
+            },
+        )
+    if "contents" in payload and payload["contents"] is not None and not isinstance(payload["contents"], (list, dict)):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": "Field 'contents' must be a list or object.",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request_body",
+                }
+            },
+        )
+    return requested_model
 
-    async def listen_for_disconnect(self, receive: Receive) -> None:
-        await super().listen_for_disconnect(receive)
-        self._disconnected = True
 
-    async def stream_response(self, send: Send) -> None:
-        try:
-            await super().stream_response(send)
-            self._stream_completed_cleanly = True
-        except (ClientDisconnect, OSError):
-            self._disconnected = True
-            raise
-
-    async def _finalize(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        aclose = getattr(self.body_iterator, "aclose", None)
-        if aclose is not None:
-            try:
-                await aclose()
-            except Exception:
-                pass
-        if self._on_close is not None:
-            try:
-                await _invoke_on_close(self._on_close, self._disconnected)
-            except Exception:
-                pass
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        except BaseException:
-            if not self._stream_completed_cleanly:
-                self._disconnected = True
-            raise
-        finally:
-            if not self._stream_completed_cleanly:
-                self._disconnected = True
-            with anyio.CancelScope(shield=True):
-                await self._finalize()
-
-
-class _SSEState:
-    """Tracks WHATWG SSE line scanning, UTF-8 decoding, usage tokens, TTFT, and errors."""
-
-    def __init__(self, *, t_start: float) -> None:
-        self.t_start = t_start
-        self.decoder = codecs.getincrementaldecoder("utf-8-sig")("replace")
-        self.byte_buf = bytearray()
-        self.current_event_type = ""
-        self.current_data_lines: list[str] = []
-        self.prompt_tokens = 0
-        self.completion_tokens = 0
-        self.total_tokens = 0
-        self.cached_tokens = 0
-        self.cache_creation_tokens = 0
-        self.reasoning_tokens = 0
-        self.ttft_ms: float | None = None
-        self.ttft_wall: datetime.datetime | None = None
-        self.output_chunks: list[str] = []
-        self._captured_output_chars = 0
-        self.output_chars = 0
-        self.stream_error: str | None = None
-        self.stream_error_status = 502
-        self.saw_done = False
-
-    def feed_chunk(self, chunk: bytes) -> None:
-        """Append incoming bytes, enforce 1 MiB line cap, and process complete lines."""
-        self.byte_buf.extend(chunk)
-        self._drain_complete_lines(eof=False)
-
-    def finish_eof(self) -> None:
-        """Flush any trailing bytes without a final newline and dispatch pending event."""
-        self._drain_complete_lines(eof=True)
-        if self.byte_buf:
-            line = self.decoder.decode(bytes(self.byte_buf), final=True)
-            self.byte_buf.clear()
-            self._handle_line(line)
-        else:
-            tail = self.decoder.decode(b"", final=True)
-            if tail:
-                self._handle_line(tail)
-        self._flush_pending_event()
-
-    def _drain_complete_lines(self, *, eof: bool) -> None:
-        pos = 0
-        buf = self.byte_buf
-        buf_len = len(buf)
-        while pos < buf_len:
-            cr_idx = buf.find(b"\r", pos)
-            lf_idx = buf.find(b"\n", pos)
-            if cr_idx == -1 and lf_idx == -1:
-                break
-            if lf_idx != -1 and (cr_idx == -1 or lf_idx < cr_idx):
-                line_end = lf_idx
-                next_pos = lf_idx + 1
-            else:
-                if cr_idx == buf_len - 1 and not eof:
-                    break
-                line_end = cr_idx
-                next_pos = cr_idx + 2 if (cr_idx + 1 < buf_len and buf[cr_idx + 1] == 0x0A) else cr_idx + 1
-
-            if (line_end - pos) > MAX_SSE_LINE_BYTES:
-                raise _SSELineTooLongError("Upstream SSE line exceeded 1 MiB limit")
-
-            raw_line = bytes(buf[pos:line_end])
-            pos = next_pos
-            decoded = self.decoder.decode(raw_line, final=False)
-            self._handle_line(decoded)
-
-        if pos > 0:
-            del buf[:pos]
-        if len(buf) > MAX_SSE_LINE_BYTES:
-            raise _SSELineTooLongError("Upstream SSE line exceeded 1 MiB limit")
-
-    def _handle_line(self, line: str) -> None:
-        if line == "":
-            self._flush_pending_event()
-            return
-        if line.startswith(":"):
-            return
-
-        if ":" in line:
-            field_name, raw_val = line.split(":", 1)
-            value = raw_val[1:] if raw_val.startswith(" ") else raw_val
-        else:
-            field_name, value = line, ""
-
-        if field_name == "event":
-            self.current_event_type = value.strip().lower()
-            return
-
-        if field_name != "data":
-            return
-
-        stripped = value.strip()
-        if stripped == "[DONE]":
-            self._flush_pending_event()
-            self.saw_done = True
-            self.current_event_type = ""
-            return
-
-        if self.current_data_lines:
-            is_complete, raw_data, parsed_json = self._try_parse_buffered_data()
-            if is_complete:
-                self._flush_pending_event(raw_data=raw_data, preparsed_json=parsed_json)
-        self.current_data_lines.append(value)
-
-    def _try_parse_buffered_data(self) -> tuple[bool, str, Any]:
-        if len(self.current_data_lines) == 1:
-            raw_data = self.current_data_lines[0].strip()
-        else:
-            raw_data = "\n".join(self.current_data_lines).strip()
-        if not raw_data:
-            return False, raw_data, _UNSET
-        if (raw_data[0] == "{" and raw_data[-1] != "}") or (raw_data[0] == "[" and raw_data[-1] != "]"):
-            return False, raw_data, _UNSET
-        try:
-            return True, raw_data, json.loads(raw_data)
-        except json.JSONDecodeError:
-            return False, raw_data, _UNSET
-
-    def _flush_pending_event(
-        self,
-        *,
-        raw_data: str | None = None,
-        preparsed_json: Any = _UNSET,
-    ) -> None:
-        if not self.current_data_lines and self.current_event_type != "error":
-            self.current_event_type = ""
-            return
-
-        event_type = self.current_event_type
-        if raw_data is not None:
-            data_str = raw_data
-        elif len(self.current_data_lines) == 1:
-            data_str = self.current_data_lines[0].strip()
-        else:
-            data_str = "\n".join(self.current_data_lines).strip()
-        self.current_event_type = ""
-        self.current_data_lines.clear()
-
-        if event_type == "error":
-            self.stream_error = (
-                self._extract_error_message(data_str, preparsed_json=preparsed_json)
-                or "upstream sse event: error"
-            )
-            return
-
-        if not data_str or data_str == "[DONE]":
-            if data_str == "[DONE]":
-                self.saw_done = True
-            return
-
-        if preparsed_json is _UNSET:
-            try:
-                event = json.loads(data_str)
-            except json.JSONDecodeError:
-                return
-        else:
-            event = preparsed_json
-        if not isinstance(event, dict):
-            return
-
-        if event.get("error") is not None:
-            err_obj = event["error"]
-            if isinstance(err_obj, dict):
-                raw_code = err_obj.get("code") or err_obj.get("status")
-                if isinstance(raw_code, int) and 400 <= raw_code < 600:
-                    self.stream_error_status = raw_code
-                self.stream_error = str(err_obj.get("message") or err_obj)[:500] or "upstream stream error"
-            else:
-                self.stream_error = str(err_obj)[:500] or "upstream stream error"
-            return
-
-        if str(event.get("type") or "") == "response.failed":
-            resp_obj = event.get("response")
-            resp_err: Any = None
-            if isinstance(resp_obj, dict):
-                resp_err = resp_obj.get("error")
-                if not isinstance(resp_err, dict):
-                    status_details = resp_obj.get("status_details")
-                    if isinstance(status_details, dict):
-                        resp_err = status_details.get("error")
-            if isinstance(resp_err, dict):
-                raw_code = resp_err.get("code") or resp_err.get("status")
-                if isinstance(raw_code, int) and 400 <= raw_code < 600:
-                    self.stream_error_status = raw_code
-                self.stream_error = str(resp_err.get("message") or "response.failed")[:500]
-            else:
-                self.stream_error = "response.failed"
-            return
-
-        prompt_tok, comp_tok, total_tok = _extract_usage_tokens(event)
-        if prompt_tok > 0 or comp_tok > 0 or total_tok > 0:
-            if prompt_tok > 0:
-                self.prompt_tokens = prompt_tok
-            if comp_tok > 0:
-                self.completion_tokens = comp_tok
-            self.total_tokens = max(
-                self.total_tokens,
-                total_tok,
-                self.prompt_tokens + self.completion_tokens,
-            )
-        cached_tok, cache_create_tok, reasoning_tok = _extract_usage_details(event)
-        if cached_tok > 0:
-            self.cached_tokens = max(self.cached_tokens, cached_tok)
-        if cache_create_tok > 0:
-            self.cache_creation_tokens = max(self.cache_creation_tokens, cache_create_tok)
-        if reasoning_tok > 0:
-            self.reasoning_tokens = max(self.reasoning_tokens, reasoning_tok)
-
-        for choice in event.get("choices") or ():
-            if not isinstance(choice, dict):
-                continue
-            if choice.get("finish_reason") == "error":
-                self.stream_error = "upstream stream finish_reason=error"
-                return
-            delta = choice.get("delta")
-            if not isinstance(delta, dict):
-                continue
-            if self.ttft_ms is None and _has_meaningful_delta(delta):
-                self.ttft_ms = (time.perf_counter() - self.t_start) * 1000.0
-                self.ttft_wall = datetime.datetime.now(datetime.timezone.utc)
-            for field_name in _MEANINGFUL_DELTA_FIELDS:
-                delta_val = delta.get(field_name)
-                if isinstance(delta_val, str) and delta_val:
-                    self.output_chars += len(delta_val)
-            tool_calls = delta.get("tool_calls")
-            if isinstance(tool_calls, list) and tool_calls:
-                self.output_chars += len(json.dumps(tool_calls, ensure_ascii=False))
-            content = delta.get("content")
-            if isinstance(content, str) and content and self._captured_output_chars < MAX_CAPTURED_OUTPUT_CHARS:
-                remaining = MAX_CAPTURED_OUTPUT_CHARS - self._captured_output_chars
-                snippet = content[:remaining]
-                self.output_chunks.append(snippet)
-                self._captured_output_chars += len(snippet)
-
-    @staticmethod
-    def _extract_error_message(data_str: str, *, preparsed_json: Any = _UNSET) -> str:
-        if not data_str:
-            return ""
-        try:
-            parsed = json.loads(data_str) if preparsed_json is _UNSET else preparsed_json
-            if isinstance(parsed, dict):
-                err = parsed.get("error")
-                if isinstance(err, dict) and err.get("message"):
-                    return str(err["message"])[:500]
-                if parsed.get("message"):
-                    return str(parsed["message"])[:500]
-        except json.JSONDecodeError:
-            pass
-        return data_str[:500]
+def _classify_retryable_failure(status_code: int, error_text: str) -> tuple[bool, bool, str]:
+    """Return (should_retry, account_wide, reason) for an upstream HTTP failure."""
+    if status_code == 403 and is_model_scoped_403(error_text):
+        return True, False, "model_access_403"
+    if is_per_account_model_404(status_code, error_text):
+        return True, False, "model_unavailable_404"
+    if status_code in RETRYABLE_STATUS_CODES:
+        return True, status_code in (401, 403), f"http_{status_code}"
+    return False, False, f"http_{status_code}"
 
 
 class GatewayRouter:
@@ -845,7 +483,12 @@ class GatewayRouter:
                     }
                 },
             )
-        status = last_status if last_status in (400, 404, 429, 502) else 503
+        if last_status == 403 and is_model_scoped_403(last_error):
+            status = 403
+            error_code = "model_access_required"
+        else:
+            status = last_status if last_status in (400, 404, 429, 502) else 503
+            error_code = "keys_exhausted"
         safe_error = self._scrub(last_error[:300]) or "all matching keys cooling down or exhausted"
         headers = self._response_headers(last_lease, attempts_made) if last_lease is not None else None
         raise HTTPException(
@@ -854,7 +497,7 @@ class GatewayRouter:
                 "error": {
                     "message": f"No eligible key capacity left for '{safe_model}'. Last upstream error: {safe_error}",
                     "type": "rate_limit_error" if status == 429 else "upstream_error",
-                    "code": "keys_exhausted",
+                    "code": error_code,
                 }
             },
             headers=headers,
@@ -970,12 +613,7 @@ class GatewayRouter:
         principal: ClientPrincipal | None = None,
     ) -> JSONResponse | SafeStreamingResponse:
         """Route a chat completion request across eligible keys of the resolved provider."""
-        requested_model = str(payload.get("model", "")).strip()
-        if not requested_model:
-            raise HTTPException(
-                status_code=400,
-                detail={"error": {"message": "Missing required field 'model'.", "type": "invalid_request_error"}},
-            )
+        requested_model = _validate_inference_payload(payload, require_model=True)
 
         await self._catalog.ensure_fresh(self._config.accounts, self._client)
         targets = self.resolve_targets(requested_model)
@@ -1184,16 +822,19 @@ class GatewayRouter:
                 prompt_tok, comp_tok, total_tok = _extract_usage_tokens(data)
                 if not track_completion_tokens:
                     comp_tok = 0
+                dt_ms = (time.perf_counter() - t_start) * 1000.0
                 with anyio.CancelScope(shield=True):
-                    await self._ledger.commit_success(lease, actual_tokens=total_tok or None)
+                    await self._ledger.commit_success(
+                        lease,
+                        actual_tokens=total_tok or None,
+                        latency_ms=dt_ms,
+                    )
                     await self._record_principal_tokens(
                         principal,
                         total_tok,
                         reservation_id=reservation_id,
                     )
                     lease_settled = True
-
-                dt_ms = (time.perf_counter() - t_start) * 1000.0
                 self._record_outcome(
                     endpoint=endpoint,
                     telemetry_name=telemetry_name,
@@ -1243,7 +884,8 @@ class GatewayRouter:
                 return None, 502, redirect_err
 
             safe_err = self._scrub(resp.text[:500])
-            if resp.status_code in RETRYABLE_STATUS_CODES:
+            should_retry, is_acct_wide, fail_reason = _classify_retryable_failure(resp.status_code, safe_err)
+            if should_retry:
                 retry_after = parse_retry_after(resp.headers.get("retry-after"))
                 with anyio.CancelScope(shield=True):
                     cooldown = await self._ledger.mark_failure(
@@ -1251,14 +893,14 @@ class GatewayRouter:
                         status_code=resp.status_code,
                         error_text=safe_err,
                         retry_after_seconds=retry_after,
-                        account_wide=(resp.status_code in (401, 403)),
+                        account_wide=is_acct_wide,
                     )
                     lease_settled = True
                 self._emit_failover(
                     request_id=request_id,
                     lease=lease,
                     status_code=resp.status_code,
-                    reason=f"http_{resp.status_code}",
+                    reason=fail_reason,
                     attempt=attempt,
                     stream=False,
                     cooldown_seconds=cooldown,
@@ -1325,15 +967,20 @@ class GatewayRouter:
         principal: ClientPrincipal | None = None,
         reservation_id: str | None = None,
     ) -> tuple[JSONResponse | None, int | None, str]:
-        adapter = self._registry.get_adapter(lease.account.protocol)
-        spec = self._spec_for_lease(lease)
-        upstream_req = adapter.build_chat_request(
-            payload,
-            lease.account,
-            spec,
-            lease.model,
-            include_stream_usage=False,
-        )
+        try:
+            adapter = self._registry.get_adapter(lease.account.protocol)
+            spec = self._spec_for_lease(lease)
+            upstream_req = adapter.build_chat_request(
+                payload,
+                lease.account,
+                spec,
+                lease.model,
+                include_stream_usage=False,
+            )
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                await self._ledger.release_without_commit(lease)
+            raise
         return await self._execute_non_streaming_attempt(
             endpoint="chat.completions",
             telemetry_name="chat.completions",
@@ -1481,7 +1128,8 @@ class GatewayRouter:
                     include_stream_usage = False
                     continue
 
-                if err_status in RETRYABLE_STATUS_CODES:
+                should_retry, is_acct_wide, fail_reason = _classify_retryable_failure(err_status, safe_err)
+                if should_retry:
                     retry_after = parse_retry_after(err_headers.get("retry-after"))
                     with anyio.CancelScope(shield=True):
                         cooldown = await self._ledger.mark_failure(
@@ -1489,14 +1137,14 @@ class GatewayRouter:
                             status_code=err_status,
                             error_text=safe_err,
                             retry_after_seconds=retry_after,
-                            account_wide=(err_status in (401, 403)),
+                            account_wide=is_acct_wide,
                         )
                         lease_settled = True
                     self._emit_failover(
                         request_id=request_id,
                         lease=lease,
                         status_code=err_status,
-                        reason=f"http_{err_status}",
+                        reason=fail_reason,
                         attempt=attempt,
                         stream=True,
                         cooldown_seconds=cooldown,
@@ -1783,12 +1431,7 @@ class GatewayRouter:
         principal: ClientPrincipal | None = None,
     ) -> JSONResponse:
         """Route an embeddings request across eligible keys of the resolved provider."""
-        requested_model = str(payload.get("model", "")).strip()
-        if not requested_model:
-            raise HTTPException(
-                status_code=400,
-                detail={"error": {"message": "Missing required field 'model'.", "type": "invalid_request_error"}},
-            )
+        requested_model = _validate_inference_payload(payload, require_model=True)
 
         await self._catalog.ensure_fresh(self._config.accounts, self._client)
         targets = self.resolve_targets(requested_model)
@@ -1836,9 +1479,14 @@ class GatewayRouter:
                 attempts_made = attempt
                 last_lease = lease
                 excluded.add((lease.account.id, lease.model))
-                adapter = self._registry.get_adapter(lease.account.protocol)
-                spec = self._spec_for_lease(lease)
-                upstream_req = adapter.build_embeddings_request(payload, lease.account, spec, lease.model)
+                try:
+                    adapter = self._registry.get_adapter(lease.account.protocol)
+                    spec = self._spec_for_lease(lease)
+                    upstream_req = adapter.build_embeddings_request(payload, lease.account, spec, lease.model)
+                except BaseException:
+                    with anyio.CancelScope(shield=True):
+                        await self._ledger.release_without_commit(lease)
+                    raise
                 result, last_status, last_error = await self._execute_non_streaming_attempt(
                     endpoint="embeddings",
                     telemetry_name="embeddings",

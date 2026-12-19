@@ -103,7 +103,26 @@ def infer_provider_for_model(
     return active_registry.infer_provider(model, available_providers)
 
 
+def _parse_optional_bool(raw: str | None) -> bool | None:
+    if raw is None or not raw.strip():
+        return None
+    lowered = raw.strip().lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value '{raw}' for gateway configuration.")
+
+
 def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str]) -> ServerSettings:
+    strict_env = _parse_optional_bool(env_map.get("GATEWAY_STRICT_ADMIN_TELEMETRY"))
+    max_conn_raw = env_map.get("GATEWAY_HTTP_MAX_CONNECTIONS")
+    if max_conn_raw is not None and max_conn_raw.strip():
+        http_max_connections = int(max_conn_raw.strip())
+        if http_max_connections < 1:
+            raise ValueError("GATEWAY_HTTP_MAX_CONNECTIONS must be at least 1.")
+    else:
+        http_max_connections = server_yaml.http_max_connections
     return ServerSettings(
         host=env_map.get("GATEWAY_HOST") or server_yaml.host,
         port=int(env_map.get("GATEWAY_PORT") or server_yaml.port),
@@ -118,6 +137,10 @@ def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str
         allow_local_providers=server_yaml.allow_local_providers,
         allowed_local_cidrs=tuple(server_yaml.allowed_local_cidrs),
         metrics_enabled=server_yaml.metrics_enabled,
+        strict_admin_telemetry=(
+            strict_env if strict_env is not None else server_yaml.strict_admin_telemetry
+        ),
+        http_max_connections=http_max_connections,
     )
 
 

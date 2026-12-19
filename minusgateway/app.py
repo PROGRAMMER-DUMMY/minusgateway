@@ -6,7 +6,6 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-import inspect
 import json
 from pathlib import Path
 import re
@@ -32,7 +31,12 @@ from minusgateway.events import GatewayEventBus, GatewayMetrics
 from minusgateway.models import DegradedProvider, GatewayConfig
 from minusgateway.providers.registry import ProviderRegistry
 from minusgateway.quota_ledger import QuotaLedger
-from minusgateway.router import GatewayRouter, SafeStreamingResponse
+from minusgateway.router import (
+    GatewayRouter,
+    SafeStreamingResponse,
+    collect_known_secrets as _collect_known_secrets,
+    invoke_on_close as _call_on_close,
+)
 from minusgateway.security import (
     LONG_TOKEN_MAX_TTL_SECONDS,
     SHORT_TOKEN_MAX_TTL_SECONDS,
@@ -307,20 +311,16 @@ class RequestIDMiddleware:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers["X-Request-ID"] = request_id
+                if scope.get("path") == "/v1/events" and message.get("status") == 200:
+                    asgi_app = scope.get("app")
+                    runtime = getattr(getattr(asgi_app, "state", None), "runtime", None)
+                    event_bus = getattr(runtime, "event_bus", None)
+                    boot_id = getattr(event_bus, "boot_id", None)
+                    if boot_id:
+                        headers["X-MinusGateway-Boot-Id"] = str(boot_id)
             await send(message)
 
         await self.app(scope, receive, send_with_request_id)
-
-
-def _collect_known_secrets(config: GatewayConfig) -> tuple[str, ...]:
-    secrets_list: list[str] = [acc.api_key for acc in config.accounts if acc.api_key]
-    secrets_list.extend(k for k in config.client_keys if k)
-    secrets_list.extend(k for k in config.admin_keys if k)
-    if config.langfuse.public_key:
-        secrets_list.append(config.langfuse.public_key)
-    if config.langfuse.secret_key:
-        secrets_list.append(config.langfuse.secret_key)
-    return tuple(dict.fromkeys(secrets_list))
 
 
 def _serialize_degraded_providers(
@@ -420,22 +420,6 @@ async def _parse_json_object(request: Request) -> dict[str, Any]:
     return payload
 
 
-async def _call_on_close(callback: Callable[..., Any], disconnected: bool) -> None:
-    sig = inspect.signature(callback)
-    accepts_arg = any(
-        param.kind
-        in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.VAR_POSITIONAL,
-        )
-        for param in sig.parameters.values()
-    )
-    result = callback(disconnected) if accepts_arg else callback()
-    if inspect.isawaitable(result):
-        await result
-
-
 def _chain_runtime_release(response: SafeStreamingResponse, runtime: GatewayRuntime) -> None:
     previous_on_close = response._on_close
     released = False
@@ -526,7 +510,7 @@ def create_app(
         )
         telemetry = TelemetryRecorder(
             resolved_config.langfuse,
-            known_secrets=[acc.api_key for acc in resolved_config.accounts],
+            known_secrets=_collect_known_secrets(resolved_config),
             metrics=metrics,
             allow_local=resolved_config.server.allow_local_providers,
             gateway_port=resolved_config.server.port,
@@ -552,6 +536,7 @@ def create_app(
                 allow_loopback_admin_fallback=is_loopback_bind_host(resolved_config.server.host),
                 dynamic_lookup=ledger.verify_and_record_dynamic_token_sync,
                 dynamic_touch=ledger.touch_api_token_last_used,
+                dynamic_status_check=ledger.get_dynamic_token_state_sync,
             )
             key_store.load_dynamic_tokens(ledger.load_active_tokens_sync())
             runtime = GatewayRuntime(
@@ -987,6 +972,8 @@ def create_app(
         runtime: GatewayRuntime = request.app.state.runtime
         provider_filter = provider.strip() or None if provider is not None else None
         parsed_last_id = _parse_last_event_id(last_event_id)
+        if parsed_last_id is not None and parsed_last_id >= runtime.event_bus.next_seq:
+            parsed_last_id = None
         sub = runtime.event_bus.subscribe(provider_filter=provider_filter)
         replayed = runtime.event_bus.replay(
             last_event_id=parsed_last_id,
@@ -1084,6 +1071,7 @@ def create_app(
             provider=payload.get("provider"),
             quota_group=payload.get("quota_group"),
             model=payload.get("model"),
+            known_providers=runtime.config.providers.keys(),
         )
 
     @app.post("/v1/chat/completions")

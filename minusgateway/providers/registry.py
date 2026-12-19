@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Iterable
 from dataclasses import replace
@@ -213,6 +214,25 @@ class ServerConfigYaml(BaseModel):
     allow_local_providers: bool = False
     allowed_local_cidrs: list[str] = Field(default_factory=list)
     metrics_enabled: bool = True
+    strict_admin_telemetry: bool = False
+    http_max_connections: int = Field(default=512, ge=1)
+
+    @field_validator("allowed_local_cidrs")
+    @classmethod
+    def _validate_allowed_local_cidrs(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for entry in value:
+            if not isinstance(entry, str):
+                raise ValueError("allowed_local_cidrs entries must be CIDR strings.")
+            cleaned = entry.strip()
+            if not cleaned:
+                raise ValueError("allowed_local_cidrs entries must not be blank.")
+            try:
+                ipaddress.ip_network(cleaned, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid CIDR in allowed_local_cidrs: '{entry}'") from exc
+            normalized.append(cleaned)
+        return normalized
 
 
 class ProviderSpecYaml(BaseModel):
@@ -490,6 +510,8 @@ class ProviderRegistry:
             resolved_prefix = resolve_provider_alias(prefix, self._specs.keys())
             if resolved_prefix in normalized_available:
                 return resolved_prefix
+            if resolved_prefix in self._specs:
+                return None
 
         ordered_specs = sorted(
             (spec for spec in self._specs.values() if spec.slug in normalized_available),
@@ -498,16 +520,12 @@ class ProviderRegistry:
         lower = model.lower()
 
         for spec in ordered_specs:
+            if spec.required_prefix and model.startswith(spec.required_prefix):
+                return spec.slug
+        for spec in ordered_specs:
             if spec.infer_prefixes and lower.startswith(tuple(p.lower() for p in spec.infer_prefixes)):
                 return spec.slug
             if spec.infer_suffixes and lower.endswith(tuple(s.lower() for s in spec.infer_suffixes)):
                 return spec.slug
 
-        if "/" in model:
-            for spec in ordered_specs:
-                if not spec.required_prefix:
-                    return spec.slug
-
-        if ordered_specs:
-            return ordered_specs[0].slug
-        return sorted(normalized_available)[0]
+        return None

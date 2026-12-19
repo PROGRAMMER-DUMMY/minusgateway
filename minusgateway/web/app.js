@@ -39,6 +39,7 @@ const state = {
   quotas: null,
   events: [],
   lastEventId: null,
+  eventBootId: null,
   eventsPaused: false,
   eventsGrouped: true,
   eventsSearchQuery: "",
@@ -886,6 +887,7 @@ function purgeAdminTelemetry() {
   state.quotas = null;
   state.events = [];
   state.lastEventId = null;
+  state.eventBootId = null;
   state.selectedEventKey = null;
   state.tokens = [];
   state.tokensLoaded = false;
@@ -1171,9 +1173,11 @@ function renderOverviewRecentEvents() {
     btn.appendChild(el("span", "mono-copy", leftText));
     btn.appendChild(el("span", "mono-copy muted-copy model-id-truncate", rightText));
     btn.addEventListener("click", () => {
-      state.selectedEventKey = ev._eventKey || null;
+      const targetKey = eventDisplayKey(ev);
+      state.selectedEventKey = targetKey;
       navigate("/events");
-      openEventDetail(ev, btn);
+      const matched = getDisplayEventItems().find((item) => item._eventKey === targetKey) || ev;
+      openEventDetail(matched, btn);
     });
     li.appendChild(btn);
     dom.overviewRecentEvents.appendChild(li);
@@ -1217,7 +1221,13 @@ function buildMergedModelRows() {
     const modelsObj = acc.models || {};
     for (const [modelId, mdata] of Object.entries(modelsObj)) {
       if (!aggByModel.has(modelId)) {
-        if (hasCatalogEntries) {
+        const hasActivity =
+          (mdata.rpm_used ?? 0) > 0 ||
+          (mdata.rpd_used ?? 0) > 0 ||
+          (mdata.in_flight ?? 0) > 0 ||
+          (mdata.cooldown_seconds ?? 0) > 0 ||
+          (mdata.circuit_state && mdata.circuit_state !== "CLOSED");
+        if (hasCatalogEntries && !hasActivity) {
           continue;
         }
         aggByModel.set(modelId, {
@@ -1311,7 +1321,9 @@ function buildMergedModelRows() {
       if (states.every((s) => s === "OPEN")) {
         row.circuit = "OPEN";
         row.cooldown = cds.length ? Math.min(...cds) : 0;
-      } else if (states.some((s) => s === "OPEN" || s === "HALF_OPEN")) {
+      } else if (states.some((s) => s === "OPEN")) {
+        row.circuit = "DEGRADED";
+      } else if (states.some((s) => s === "HALF_OPEN")) {
         row.circuit = "HALF_OPEN";
       } else {
         row.circuit = "CLOSED";
@@ -1342,6 +1354,9 @@ function circuitBadgeInfo(circuit, cooldown) {
   if (upper === "OPEN") {
     const cdText = cooldown > 0 ? ` (${formatCooldown(cooldown)})` : "";
     return { cls: "badge-pill badge-open", text: `[X] OPEN${cdText}` };
+  }
+  if (upper === "DEGRADED") {
+    return { cls: "badge-pill badge-half", text: "[!] DEGRADED" };
   }
   if (upper === "HALF_OPEN") {
     return { cls: "badge-pill badge-half", text: "[~] HALF" };
@@ -1534,7 +1549,7 @@ function getFilteredCatalogRows() {
 
   if (state.sortCol) {
     const dir = state.sortDir === "desc" ? -1 : 1;
-    const circuitRank = { OPEN: 2, HALF_OPEN: 1, CLOSED: 0 };
+    const circuitRank = { OPEN: 3, DEGRADED: 2, HALF_OPEN: 1, CLOSED: 0 };
     filtered.sort((a, b) => {
       if (state.sortCol === "id") {
         return a.id.localeCompare(b.id) * dir;
@@ -2090,35 +2105,90 @@ function closeEventDetail(restoreFocus = true) {
   state.lastEventTriggerEl = null;
 }
 
-function createEventRowNode(ev) {
-  const tr = el("tr");
-  tr.dataset.eventKey = ev._eventKey;
-  if (state.selectedEventKey && state.selectedEventKey === ev._eventKey) {
-    tr.classList.add("is-row-selected");
+function eventDisplayKey(ev) {
+  if (state.eventsGrouped && ev?.request_id) {
+    return `trace:${String(ev.request_id)}`;
   }
-  tr.appendChild(el("td", "mono-copy nowrap-cell", formatTime(ev.ts)));
+  return ev?._eventKey || null;
+}
 
-  const evTypeText = ev._isTraceGroup && ev._steps.length > 1
-    ? `${ev.event_type || "trace"} (${ev._steps.length})`
-    : ev.event_type || "event";
-  tr.appendChild(el("td", "mono-copy nowrap-cell", evTypeText));
-  tr.appendChild(el("td", "nowrap-cell", ev.provider || "-"));
-  tr.appendChild(el("td", "mono-copy nowrap-cell", ev.account_id || "-"));
+function createSSELineParser(onLine) {
+  let buffer = "";
+  let pendingCR = false;
+  return {
+    push(text) {
+      let chunk = String(text || "");
+      if (pendingCR) {
+        pendingCR = false;
+        if (chunk.startsWith("\n")) {
+          chunk = chunk.slice(1);
+        }
+      }
+      if (!chunk) {
+        return;
+      }
+      buffer += chunk;
+      let start = 0;
+      for (let i = 0; i < buffer.length; i += 1) {
+        const ch = buffer[i];
+        if (ch === "\r") {
+          onLine(buffer.slice(start, i));
+          if (i + 1 < buffer.length) {
+            if (buffer[i + 1] === "\n") {
+              i += 1;
+            }
+            start = i + 1;
+          } else {
+            pendingCR = true;
+            start = buffer.length;
+          }
+        } else if (ch === "\n") {
+          onLine(buffer.slice(start, i));
+          start = i + 1;
+        }
+      }
+      buffer = buffer.slice(start);
+    },
+    finish() {
+      if (buffer.length > 0) {
+        onLine(buffer);
+        buffer = "";
+      }
+      pendingCR = false;
+    },
+  };
+}
 
-  const modelLabel = ev.resolved_model || ev.requested_model || "-";
-  const modelTd = el("td", "model-id-cell", modelLabel);
-  modelTd.title = modelLabel;
-  tr.appendChild(modelTd);
-
-  const statusTd = el("td", "mono-copy nowrap-cell");
-  const statusBadge = eventStatusBadgeInfo(ev.status_code);
-  if (statusBadge) {
-    statusTd.appendChild(el("span", statusBadge.cls, statusBadge.text));
-  } else {
-    statusTd.textContent = "-";
+function toPythonLiteral(value, indent = 0) {
+  if (value === null || value === undefined) {
+    return "None";
   }
-  tr.appendChild(statusTd);
+  if (typeof value === "boolean") {
+    return value ? "True" : "False";
+  }
+  if (typeof value === "number" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  const pad = "  ".repeat(indent);
+  const childPad = "  ".repeat(indent + 1);
+  if (Array.isArray(value)) {
+    if (!value.length) {
+      return "[]";
+    }
+    const items = value.map((item) => `${childPad}${toPythonLiteral(item, indent + 1)}`);
+    return `[\n${items.join(",\n")}\n${pad}]`;
+  }
+  const entries = Object.entries(value).filter(([, v]) => v !== undefined);
+  if (!entries.length) {
+    return "{}";
+  }
+  const pairs = entries.map(
+    ([k, v]) => `${childPad}${JSON.stringify(k)}: ${toPythonLiteral(v, indent + 1)}`
+  );
+  return `{\n${pairs.join(",\n")}\n${pad}}`;
+}
 
+function eventRowDetailText(ev) {
   let detail = ev.reason || ev.circuit_state || "-";
   if (ev.cooldown_seconds) {
     detail = `cd ${formatCooldown(ev.cooldown_seconds)}`;
@@ -2127,10 +2197,63 @@ function createEventRowNode(ev) {
   } else if (ev.ttft_ms !== null && ev.ttft_ms !== undefined) {
     detail = `ttft ${formatMs(ev.ttft_ms)}`;
   }
-  tr.appendChild(el("td", "mono-copy", detail));
+  return detail;
+}
 
+function updateEventRowNode(tr, ev) {
+  tr._eventRef = ev;
+  tr.dataset.eventKey = ev._eventKey;
+  tr.classList.toggle("is-row-selected", Boolean(state.selectedEventKey && state.selectedEventKey === ev._eventKey));
+
+  const cells = tr.children;
+  const timeText = formatTime(ev.ts);
+  if (cells[0].textContent !== timeText) cells[0].textContent = timeText;
+
+  const evTypeText = ev._isTraceGroup && ev._steps.length > 1
+    ? `${ev.event_type || "trace"} (${ev._steps.length})`
+    : ev.event_type || "event";
+  if (cells[1].textContent !== evTypeText) cells[1].textContent = evTypeText;
+
+  const provText = ev.provider || "-";
+  if (cells[2].textContent !== provText) cells[2].textContent = provText;
+
+  const accText = ev.account_id || "-";
+  if (cells[3].textContent !== accText) cells[3].textContent = accText;
+
+  const modelLabel = ev.resolved_model || ev.requested_model || "-";
+  if (cells[4].textContent !== modelLabel) {
+    cells[4].textContent = modelLabel;
+    cells[4].title = modelLabel;
+  }
+
+  const statusBadge = eventStatusBadgeInfo(ev.status_code);
+  const statusKey = statusBadge ? `${statusBadge.cls}:${statusBadge.text}` : "-";
+  if (cells[5].dataset.statusKey !== statusKey) {
+    cells[5].dataset.statusKey = statusKey;
+    clearNode(cells[5]);
+    if (statusBadge) {
+      cells[5].appendChild(el("span", statusBadge.cls, statusBadge.text));
+    } else {
+      cells[5].textContent = "-";
+    }
+  }
+
+  const detail = eventRowDetailText(ev);
+  if (cells[6].textContent !== detail) cells[6].textContent = detail;
+}
+
+function createEventRowNode(ev) {
+  const tr = el("tr");
+  tr.appendChild(el("td", "mono-copy nowrap-cell", ""));
+  tr.appendChild(el("td", "mono-copy nowrap-cell", ""));
+  tr.appendChild(el("td", "nowrap-cell", ""));
+  tr.appendChild(el("td", "mono-copy nowrap-cell", ""));
+  tr.appendChild(el("td", "model-id-cell", ""));
+  tr.appendChild(el("td", "mono-copy nowrap-cell", ""));
+  tr.appendChild(el("td", "mono-copy", ""));
+  updateEventRowNode(tr, ev);
   tr.addEventListener("click", () => {
-    openEventDetail(ev, tr);
+    openEventDetail(tr._eventRef || ev, tr);
   });
   return tr;
 }
@@ -2173,10 +2296,34 @@ function renderEventsTable() {
     placeholder.remove();
   }
 
-  clearNode(dom.eventsTbody);
-  for (const ev of recentFirst) {
-    dom.eventsTbody.appendChild(createEventRowNode(ev));
+  const existingRows = new Map();
+  for (const child of Array.from(dom.eventsTbody.querySelectorAll("tr[data-event-key]"))) {
+    existingRows.set(child.dataset.eventKey, child);
   }
+  const desiredKeys = new Set();
+  const orderedNodes = [];
+  for (const ev of recentFirst) {
+    const key = ev._eventKey;
+    desiredKeys.add(key);
+    const existing = existingRows.get(key);
+    if (existing) {
+      updateEventRowNode(existing, ev);
+      orderedNodes.push(existing);
+    } else {
+      orderedNodes.push(createEventRowNode(ev));
+    }
+  }
+  for (const [key, node] of existingRows.entries()) {
+    if (!desiredKeys.has(key)) {
+      node.remove();
+    }
+  }
+  orderedNodes.forEach((node, idx) => {
+    const current = dom.eventsTbody.children[idx];
+    if (current !== node) {
+      dom.eventsTbody.insertBefore(node, current || null);
+    }
+  });
   dom.eventsTbody.dataset.renderedFilter = `${state.eventFilter}:${state.eventsGrouped}:${state.eventsSearchQuery}`;
 }
 
@@ -2484,12 +2631,32 @@ async function consumeEventStream() {
       return;
     }
 
+    const respBootId = resp.headers.get("X-MinusGateway-Boot-Id");
+    if (respBootId) {
+      if (state.eventBootId && respBootId !== state.eventBootId) {
+        state.lastEventId = null;
+        state.events = [];
+        state.selectedEventKey = null;
+        closeEventDetail(false);
+        if (state.currentRoute === "/") {
+          renderOverviewRecentEvents();
+        } else {
+          state.dirtyViews["/"] = true;
+        }
+        if (state.currentRoute === "/events") {
+          renderEventsTable();
+        } else {
+          state.dirtyViews["/events"] = true;
+        }
+      }
+      state.eventBootId = respBootId;
+    }
+
     state.sseStatus = "live";
     updateEventsSseBadge();
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
-    let buffer = "";
     let dataLines = [];
 
     const flushEvent = () => {
@@ -2537,31 +2704,32 @@ async function consumeEventStream() {
       }
     };
 
+    const lineParser = createSSELineParser((line) => {
+      if (line === "") {
+        flushEvent();
+        return;
+      }
+      if (line.startsWith(":")) {
+        return;
+      }
+      if (line.startsWith("data:")) {
+        let val = line.slice(5);
+        if (val.startsWith(" ")) {
+          val = val.slice(1);
+        }
+        dataLines.push(val);
+      }
+    });
+
     while (true) {
       const { value, done } = await reader.read();
       if (done) {
         break;
       }
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r\n|\n|\r/);
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        if (line === "") {
-          flushEvent();
-          continue;
-        }
-        if (line.startsWith(":")) {
-          continue;
-        }
-        if (line.startsWith("data:")) {
-          let val = line.slice(5);
-          if (val.startsWith(" ")) {
-            val = val.slice(1);
-          }
-          dataLines.push(val);
-        }
-      }
+      lineParser.push(decoder.decode(value, { stream: true }));
     }
+    lineParser.push(decoder.decode());
+    lineParser.finish();
     flushEvent();
   } catch (err) {
     if (err && err.name === "AbortError") {
@@ -2761,8 +2929,10 @@ function disconnectKey(feedbackMessage = "Disconnected.") {
 function buildPlaygroundPayload() {
   const model = (dom.pgModelInput?.value || DEFAULT_PLAYGROUND_MODEL).trim();
   const maxTokens = Math.max(1, Math.min(16384, Number(dom.pgMaxTokens?.value || 256)));
-  const tempRaw = Number(dom.pgTemperature?.value ?? 0.7);
-  const topPRaw = Number(dom.pgTopP?.value ?? 1);
+  const tempStr = dom.pgTemperature ? String(dom.pgTemperature.value).trim() : "";
+  const topPStr = dom.pgTopP ? String(dom.pgTopP.value).trim() : "";
+  const tempRaw = tempStr !== "" ? Number(tempStr) : NaN;
+  const topPRaw = topPStr !== "" ? Number(topPStr) : NaN;
   const useStream = Boolean(dom.pgStreamToggle?.checked);
   const systemPrompt = (dom.pgSystemInput?.value || "").trim();
 
@@ -2777,10 +2947,10 @@ function buildPlaygroundPayload() {
     }
   }
   const payload = { model, messages, max_tokens: maxTokens, stream: useStream };
-  if (Number.isFinite(tempRaw) && tempRaw !== 0.7) {
+  if (Number.isFinite(tempRaw)) {
     payload.temperature = Math.max(0, Math.min(2, tempRaw));
   }
-  if (Number.isFinite(topPRaw) && topPRaw !== 1) {
+  if (Number.isFinite(topPRaw)) {
     payload.top_p = Math.max(0, Math.min(1, topPRaw));
   }
   return payload;
@@ -2808,7 +2978,7 @@ function updatePlaygroundCodePreview(payload = buildPlaygroundPayload()) {
     `    base_url="${baseUrl}",`,
     `    api_key="${keyHint}",`,
     ")",
-    `resp = client.chat.completions.create(**${JSON.stringify(payload, null, 2).replace(/true/g, "True").replace(/false/g, "False")})`,
+    `resp = client.chat.completions.create(**${toPythonLiteral(payload)})`,
     'print(resp.choices[0].message.content if hasattr(resp, "choices") else resp)',
   ].join("\n");
 }
@@ -3098,7 +3268,6 @@ async function runPlaygroundRequest(ev) {
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
-    let buf = "";
     let dataLines = [];
 
     const flushFrame = () => {
@@ -3138,26 +3307,27 @@ async function runPlaygroundRequest(ev) {
       }
     };
 
+    const pgLineParser = createSSELineParser((line) => {
+      if (line === "") {
+        flushFrame();
+      } else if (line.startsWith("data:")) {
+        let framePayload = line.slice(5);
+        if (framePayload.startsWith(" ")) {
+          framePayload = framePayload.slice(1);
+        }
+        dataLines.push(framePayload);
+      }
+    });
+
     while (true) {
       const { value, done } = await reader.read();
       if (done) {
         break;
       }
-      buf += decoder.decode(value, { stream: true });
-      const lines = buf.split(/\r\n|\n|\r/);
-      buf = lines.pop() || "";
-      for (const line of lines) {
-        if (line === "") {
-          flushFrame();
-        } else if (line.startsWith("data:")) {
-          let framePayload = line.slice(5);
-          if (framePayload.startsWith(" ")) {
-            framePayload = framePayload.slice(1);
-          }
-          dataLines.push(framePayload);
-        }
-      }
+      pgLineParser.push(decoder.decode(value, { stream: true }));
     }
+    pgLineParser.push(decoder.decode());
+    pgLineParser.finish();
     flushFrame();
     const totalMs = performance.now() - t0;
     state.pgLastResponseText = assembled;

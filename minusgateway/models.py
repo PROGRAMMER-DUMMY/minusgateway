@@ -137,22 +137,34 @@ class GatewayConfig:
     providers: dict[str, ProviderSpec] = field(default_factory=dict)
     degraded_providers: list[DegradedProvider] = field(default_factory=list)
     admin_keys: set[str] = field(default_factory=set)
+    provider_model_limits: dict[tuple[str, str], ModelQuotaSpec] = field(default_factory=dict)
 
     def spec_for(self, provider: str, model: str) -> ModelQuotaSpec:
         """Return rate-limit spec for a model or fall back to provider defaults."""
-        if model in self.model_limits:
-            return self.model_limits[model]
-        prov_spec = self.providers.get(provider)
+        prov = provider.strip().lower()
+        prov_spec = self.providers.get(provider) or self.providers.get(prov)
+        prefixed: str | None = None
         if prov_spec and prov_spec.required_prefix and not model.startswith(prov_spec.required_prefix):
             prefixed = f"{prov_spec.required_prefix}{model}"
-            if prefixed in self.model_limits:
-                return self.model_limits[prefixed]
-        elif provider == "gemini" and not model.startswith("models/"):
+        elif prov == "gemini" and not model.startswith("models/"):
             prefixed = f"models/{model}"
-            if prefixed in self.model_limits:
-                return self.model_limits[prefixed]
+
+        scoped = self.provider_model_limits.get((prov, model))
+        if scoped is not None:
+            return scoped
+        if prefixed is not None:
+            scoped = self.provider_model_limits.get((prov, prefixed))
+            if scoped is not None:
+                return scoped
+
+        if model in self.model_limits:
+            return self.model_limits[model]
+        if prefixed is not None and prefixed in self.model_limits:
+            return self.model_limits[prefixed]
         if prov_spec is not None:
             return prov_spec.defaults
         if provider in self.provider_defaults:
             return self.provider_defaults[provider]
+        if prov in self.provider_defaults:
+            return self.provider_defaults[prov]
         return self.provider_defaults.get("openai-compat", ModelQuotaSpec())

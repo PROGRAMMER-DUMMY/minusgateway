@@ -773,6 +773,131 @@ def provider_list(
     console.print(table)
 
 
+def _yaml_upsert_matches(text: str, slug: str, provider_entry: dict[str, Any]) -> bool:
+    try:
+        parsed = yaml.safe_load(text)
+        if not isinstance(parsed, dict):
+            return False
+        providers = parsed.get("providers")
+        if not isinstance(providers, dict) or providers.get(slug) != provider_entry:
+            return False
+        ProviderRegistry.from_yaml_dict(parsed)
+        return True
+    except (ValidationError, ValueError, yaml.YAMLError):
+        return False
+
+
+def _indent_yaml_entry(entry_yaml: str, indent_str: str, newline: str) -> list[str]:
+    result: list[str] = []
+    for raw_line in entry_yaml.splitlines():
+        result.append(indent_str + raw_line.rstrip("\r\n") + newline)
+    return result
+
+
+def _upsert_yaml_provider_preserving_comments(
+    original_text: str,
+    slug: str,
+    provider_entry: dict[str, Any],
+    fallback_yaml: dict[str, Any],
+) -> str:
+    if not original_text.strip():
+        return yaml.safe_dump(fallback_yaml, sort_keys=False, default_flow_style=False)
+
+    newline = "\r\n" if "\r\n" in original_text else "\n"
+    lines = original_text.splitlines(keepends=True)
+    entry_yaml = yaml.safe_dump({slug: provider_entry}, sort_keys=False, default_flow_style=False)
+
+    providers_idx: int | None = None
+    for idx, line in enumerate(lines):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if indent == 0 and re.match(r"^providers\s*:(?:\s*(?:#.*)?)?$", stripped):
+            providers_idx = idx
+            break
+        if indent == 0 and re.match(r"^providers\s*:\s*(?:\{\s*\}|null|~)\s*(?:#.*)?$", stripped):
+            comment_match = re.search(r"(\s+#.*)$", line.rstrip("\r\n"))
+            comment_suffix = comment_match.group(1) if comment_match else ""
+            candidate = "".join(
+                [
+                    *lines[:idx],
+                    f"providers:{comment_suffix}{newline}",
+                    *_indent_yaml_entry(entry_yaml, "  ", newline),
+                    *lines[idx + 1 :],
+                ]
+            )
+            if _yaml_upsert_matches(candidate, slug, provider_entry):
+                return candidate
+            return yaml.safe_dump(fallback_yaml, sort_keys=False, default_flow_style=False)
+        if indent == 0 and re.match(r"^providers\s*:", stripped):
+            return yaml.safe_dump(fallback_yaml, sort_keys=False, default_flow_style=False)
+
+    if providers_idx is None:
+        sep = "" if original_text.endswith(("\n", "\r\n")) else newline
+        extra_blank = newline if original_text.strip() else ""
+        candidate = (
+            original_text
+            + sep
+            + extra_blank
+            + f"providers:{newline}"
+            + "".join(_indent_yaml_entry(entry_yaml, "  ", newline))
+        )
+        if _yaml_upsert_matches(candidate, slug, provider_entry):
+            return candidate
+        return yaml.safe_dump(fallback_yaml, sort_keys=False, default_flow_style=False)
+
+    section_end = len(lines)
+    child_start: int | None = None
+    child_end: int | None = None
+    child_indent: int | None = None
+    slug_re = re.compile(rf"^{re.escape(slug)}\s*:(?:\s|$)")
+
+    for idx in range(providers_idx + 1, len(lines)):
+        line = lines[idx]
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if indent == 0:
+            section_end = idx
+            break
+        if child_indent is None:
+            child_indent = indent
+        if child_start is not None and indent <= child_indent:
+            child_end = idx
+            break
+        if indent == child_indent and slug_re.match(stripped):
+            child_start = idx
+    if child_start is not None and child_end is None:
+        child_end = section_end
+
+    indent_str = " " * (child_indent or 2)
+    reindented = _indent_yaml_entry(entry_yaml, indent_str, newline)
+    if child_start is not None and child_end is not None:
+        trim_end = child_end
+        while trim_end > child_start + 1:
+            tail = lines[trim_end - 1].lstrip()
+            if not tail or tail.startswith("#"):
+                trim_end -= 1
+            else:
+                break
+        candidate = "".join([*lines[:child_start], *reindented, *lines[trim_end:]])
+    else:
+        insert_at = section_end
+        while insert_at > providers_idx + 1:
+            if not lines[insert_at - 1].lstrip():
+                insert_at -= 1
+            else:
+                break
+        prefix_nl = [newline] if insert_at > 0 and not lines[insert_at - 1].endswith(("\n", "\r\n")) else []
+        candidate = "".join([*lines[:insert_at], *prefix_nl, *reindented, *lines[insert_at:]])
+
+    if _yaml_upsert_matches(candidate, slug, provider_entry):
+        return candidate
+    return yaml.safe_dump(fallback_yaml, sort_keys=False, default_flow_style=False)
+
+
 @provider_app.command("add")
 def provider_add(
     slug: str = typer.Option(..., "--slug", help="Provider slug (lowercase letters, digits, hyphens)."),
@@ -875,7 +1000,13 @@ def provider_add(
         secret_value = entered
 
     try:
-        yaml_text = yaml.safe_dump(updated_yaml, sort_keys=False, default_flow_style=False)
+        original_yaml_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        yaml_text = _upsert_yaml_provider_preserving_comments(
+            original_yaml_text,
+            cleaned_slug,
+            provider_entry,
+            updated_yaml,
+        )
         env_text, env_preview = _render_dotenv_update(env_path, primary_env_var, secret_value)
         _atomic_write_text(config_path, yaml_text)
         _atomic_write_text(env_path, env_text, mode=0o600)
