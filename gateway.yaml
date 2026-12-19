@@ -137,3 +137,15 @@ model_limits:
     tpm: 250000
     rpd: 1000
     context_window: 2048
+
+# Optional per-model USD pricing per 1M tokens (used for SSE usage.cost and ledger budgets).
+model_pricing:
+  "cloudflare:@cf/qwen/qwen2.5-coder-32b-instruct":
+    # Verified against live Cloudflare Workers AI neuron metering (1000 neurons = $0.011).
+    input_per_1m: 0.66
+    output_per_1m: 1.00
+  "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b":
+    # Published API reference rate (NVIDIA Build trial endpoints may be free/credit-backed).
+    input_per_1m: 0.15
+    output_per_1m: 0.50
+    cached_input_per_1m: 0.03

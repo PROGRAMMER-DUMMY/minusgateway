@@ -567,6 +567,8 @@ def test_cli_refuses_remote_env_key_forwarding_without_explicit_api_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    for var_name in ("GATEWAY_API_KEY", "GATEWAY_API_KEYS", "GATEWAY_ADMIN_KEY", "GATEWAY_ADMIN_KEYS"):
+        monkeypatch.delenv(var_name, raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(

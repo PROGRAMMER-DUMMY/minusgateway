@@ -22,6 +22,11 @@ from minusgateway.dlp import redact_payload
 from minusgateway.events import GatewayEventBus, GatewayMetrics
 from minusgateway.models import GatewayConfig, ProviderSpec
 from minusgateway.pricing import PricingTable
+from minusgateway.providers.adapters.cloudflare import (
+    CloudflareAIAdapter,
+    CloudflareToolCallStreamTranslator,
+    extract_allowed_tool_names,
+)
 from minusgateway.providers.registry import ProviderRegistry
 from minusgateway.quota_ledger import (
     DEFAULT_LEASE_TTL_SECONDS,
@@ -834,6 +839,7 @@ class GatewayRouter:
         track_completion_tokens: bool,
         principal: ClientPrincipal | None = None,
         reservation_id: str | None = None,
+        response_normalizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> tuple[JSONResponse | None, int | None, str]:
         lease_settled = False
         try:
@@ -882,6 +888,8 @@ class GatewayRouter:
 
                 prompt_tok, comp_tok, total_tok = _extract_usage_tokens(data)
                 cached_tok, _, _ = _extract_usage_details(data)
+                if response_normalizer is not None:
+                    data = response_normalizer(data)
                 if not track_completion_tokens:
                     comp_tok = 0
                 cost_usd = self._pricing.compute_cost_usd(
@@ -1053,6 +1061,10 @@ class GatewayRouter:
             with anyio.CancelScope(shield=True):
                 await self._ledger.release_without_commit(lease)
             raise
+        allowed_tools = extract_allowed_tool_names(payload.get("tools"))
+        response_normalizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+        if isinstance(adapter, CloudflareAIAdapter) and allowed_tools:
+            response_normalizer = lambda d: adapter.normalize_chat_response(d, allowed_tools)
         return await self._execute_non_streaming_attempt(
             endpoint="chat.completions",
             telemetry_name="chat.completions",
@@ -1068,6 +1080,7 @@ class GatewayRouter:
             track_completion_tokens=True,
             principal=principal,
             reservation_id=reservation_id,
+            response_normalizer=response_normalizer,
         )
 
     async def _execute_streaming_chat_handshake(
@@ -1164,6 +1177,11 @@ class GatewayRouter:
                         principal=principal,
                         reservation_id=reservation_id,
                         prompt_tokens_est=prompt_tokens_est,
+                        allowed_tools=(
+                            extract_allowed_tool_names(payload.get("tools"))
+                            if isinstance(adapter, CloudflareAIAdapter)
+                            else frozenset()
+                        ),
                     )
                     lease_handed_off = True
                     return response, 200, ""
@@ -1290,6 +1308,7 @@ class GatewayRouter:
         principal: ClientPrincipal | None = None,
         reservation_id: str | None = None,
         prompt_tokens_est: int = 0,
+        allowed_tools: frozenset[str] = frozenset(),
     ) -> SafeStreamingResponse:
         state = _SSEState(t_start=t_start)
         cleanup_state: dict[str, Any] = {
@@ -1402,6 +1421,11 @@ class GatewayRouter:
             done_splitter = SSEDoneSplitter()
             emitted_usage_chunk = False
             tail_bytes = b"\n\n"
+            cf_translator = (
+                CloudflareToolCallStreamTranslator(allowed_tools)
+                if lease.account.protocol == "cloudflare-ai" and allowed_tools
+                else None
+            )
 
             def _record_tail(data: bytes) -> None:
                 nonlocal tail_bytes
@@ -1494,9 +1518,16 @@ class GatewayRouter:
                         eof_before, eof_done, eof_tail = done_splitter.flush_eof()
                         if eof_before:
                             state.feed_chunk(eof_before)
-                            _record_tail(eof_before)
-                            yield eof_before
+                            out_eof = cf_translator.feed(eof_before) if cf_translator is not None else eof_before
+                            if out_eof:
+                                _record_tail(out_eof)
+                                yield out_eof
                         if eof_done:
+                            if cf_translator is not None:
+                                flushed = cf_translator.flush()
+                                if flushed:
+                                    _record_tail(flushed)
+                                    yield flushed
                             if not emitted_usage_chunk and state.stream_error is None:
                                 emitted_usage_chunk = True
                                 usage_chunk = _build_usage_chunk()
@@ -1509,6 +1540,11 @@ class GatewayRouter:
                             state.finish_eof()
                         else:
                             state.finish_eof()
+                            if cf_translator is not None:
+                                flushed = cf_translator.flush()
+                                if flushed:
+                                    _record_tail(flushed)
+                                    yield flushed
                             if (
                                 not emitted_usage_chunk
                                 and state.stream_error is None
@@ -1530,10 +1566,17 @@ class GatewayRouter:
                     before, saw_done, done_tail = done_splitter.feed(chunk)
                     if before:
                         state.feed_chunk(before)
-                        _record_tail(before)
+                        out_before = cf_translator.feed(before) if cf_translator is not None else before
                         await _maybe_heartbeat()
-                        yield before
+                        if out_before:
+                            _record_tail(out_before)
+                            yield out_before
                     if saw_done:
+                        if cf_translator is not None:
+                            flushed = cf_translator.flush()
+                            if flushed:
+                                _record_tail(flushed)
+                                yield flushed
                         if not emitted_usage_chunk and state.stream_error is None:
                             emitted_usage_chunk = True
                             usage_chunk = _build_usage_chunk()

@@ -269,21 +269,26 @@ class _SSEState:
         created_ts = (
             self.last_chunk_created if self.last_chunk_created is not None else int(time.time())
         )
+        usage_payload: dict[str, Any] = {
+            "prompt_tokens": int(self.prompt_tokens),
+            "completion_tokens": int(self.completion_tokens),
+            "total_tokens": int(total_tokens),
+            "prompt_tokens_details": {
+                "cached_tokens": int(self.cached_tokens),
+            },
+            "cost": float(cost_usd),
+        }
+        if self.reasoning_tokens > 0:
+            usage_payload["completion_tokens_details"] = {
+                "reasoning_tokens": int(self.reasoning_tokens),
+            }
         payload = {
             "id": self.last_chunk_id or fallback_id,
             "object": "chat.completion.chunk",
             "created": created_ts,
             "model": self.last_chunk_model or fallback_model,
             "choices": [],
-            "usage": {
-                "prompt_tokens": int(self.prompt_tokens),
-                "completion_tokens": int(self.completion_tokens),
-                "total_tokens": int(total_tokens),
-                "prompt_tokens_details": {
-                    "cached_tokens": int(self.cached_tokens),
-                },
-                "cost": float(cost_usd),
-            },
+            "usage": usage_payload,
         }
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
@@ -467,9 +472,9 @@ class _SSEState:
         prompt_tok, comp_tok, total_tok = _extract_usage_tokens(event)
         if prompt_tok > 0 or comp_tok > 0 or total_tok > 0:
             if prompt_tok > 0:
-                self.prompt_tokens = prompt_tok
+                self.prompt_tokens = max(self.prompt_tokens, prompt_tok)
             if comp_tok > 0:
-                self.completion_tokens = comp_tok
+                self.completion_tokens = max(self.completion_tokens, comp_tok)
             self.total_tokens = max(
                 self.total_tokens,
                 total_tok,
