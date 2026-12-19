@@ -11,6 +11,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from minusgateway.models import ModelQuotaSpec, ProviderSpec
+from minusgateway.providers.adapters.bedrock import (
+    BedrockOpenAIAdapter,
+    bedrock_runtime_base_url,
+)
 from minusgateway.providers.adapters.cloudflare import CloudflareAIAdapter
 from minusgateway.providers.adapters.openai_compat import OpenAICompatAdapter
 from minusgateway.providers.base import ProviderAdapter
@@ -19,6 +23,7 @@ from minusgateway.security import SSRFBlockedError
 BUILTIN_ADAPTERS: dict[str, ProviderAdapter] = {
     "openai-compat": OpenAICompatAdapter(),
     "cloudflare-ai": CloudflareAIAdapter(),
+    "bedrock-openai": BedrockOpenAIAdapter(),
 }
 
 PROVIDER_ALIASES: dict[str, str] = {
@@ -175,6 +180,27 @@ BUILTIN_PROVIDER_SPECS: dict[str, ProviderSpec] = {
         defaults=ModelQuotaSpec(rpm=30, tpm=200000, rpd=5000, context_window=131072),
         priority=1,
     ),
+    "bedrock": ProviderSpec(
+        slug="bedrock",
+        protocol="bedrock-openai",
+        base_url=bedrock_runtime_base_url("us-east-1"),
+        url_env_var="BEDROCK_BASE_URL",
+        env_vars=("AWS_BEARER_TOKEN_BEDROCK", "BEDROCK_API_KEYS", "BEDROCK_API_KEY"),
+        infer_prefixes=(
+            "anthropic.",
+            "amazon.",
+            "us.anthropic.",
+            "eu.anthropic.",
+            "ap.anthropic.",
+            "us.amazon.",
+            "us.meta.",
+            "meta.llama",
+        ),
+        infer_priority=35,
+        supports_stream_options=False,
+        defaults=ModelQuotaSpec(rpm=30, tpm=200000, rpd=5000, context_window=200000),
+        priority=1,
+    ),
 }
 
 
@@ -216,6 +242,13 @@ class ServerConfigYaml(BaseModel):
     metrics_enabled: bool = True
     strict_admin_telemetry: bool = False
     http_max_connections: int = Field(default=512, ge=1)
+    routing_strategy: Literal["headroom", "strict_priority"] = "headroom"
+    response_cache_enabled: bool = False
+    response_cache_max_entries: int = Field(default=512, ge=1)
+    response_cache_ttl_seconds: float = Field(default=300.0, gt=0.0)
+    response_cache_max_entry_bytes: int = Field(default=262144, ge=1024)
+    dlp_enabled: bool = False
+    otel_otlp_traces_endpoint: str = ""
 
     @field_validator("allowed_local_cidrs")
     @classmethod
@@ -289,6 +322,27 @@ class ProviderSpecYaml(BaseModel):
         return self
 
 
+class ModelPriceYaml(BaseModel):
+    """Pydantic schema for per-model USD pricing rates per 1M tokens."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_per_1m: float = Field(default=0.0, ge=0.0)
+    output_per_1m: float = Field(default=0.0, ge=0.0)
+    cached_input_per_1m: float | None = Field(default=None, ge=0.0)
+
+
+class McpServerYaml(BaseModel):
+    """Pydantic schema for an HTTP/HTTPS-only remote MCP server entry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    auth_env_var: str = ""
+    allow_local: bool = False
+    allowed_tools: list[str] = Field(default_factory=list)
+
+
 class GatewayYamlSchema(BaseModel):
     """Top-level Pydantic schema validating gateway.yaml."""
 
@@ -297,7 +351,34 @@ class GatewayYamlSchema(BaseModel):
     server: ServerConfigYaml = Field(default_factory=ServerConfigYaml)
     provider_defaults: dict[str, QuotaSpecYaml] = Field(default_factory=dict)
     model_limits: dict[str, QuotaSpecYaml] = Field(default_factory=dict)
+    model_aliases: dict[str, list[str]] = Field(default_factory=dict)
+    model_pricing: dict[str, ModelPriceYaml] = Field(default_factory=dict)
+    mcp_servers: dict[str, McpServerYaml] = Field(default_factory=dict)
     providers: dict[str, ProviderSpecYaml] = Field(default_factory=dict)
+
+    @field_validator("model_aliases")
+    @classmethod
+    def _validate_model_aliases(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        cleaned: dict[str, list[str]] = {}
+        for alias, targets in value.items():
+            clean_alias = alias.strip()
+            if not clean_alias:
+                raise ValueError("Model alias name must not be blank.")
+            clean_targets = [t.strip() for t in targets if isinstance(t, str) and t.strip()]
+            if not clean_targets:
+                raise ValueError(f"Model alias '{clean_alias}' must list at least one target model.")
+            cleaned[clean_alias] = clean_targets
+        return cleaned
+
+    @field_validator("mcp_servers")
+    @classmethod
+    def _validate_mcp_slugs(cls, value: dict[str, McpServerYaml]) -> dict[str, McpServerYaml]:
+        for slug in value:
+            if not _SLUG_RE.match(slug):
+                raise ValueError(
+                    f"Invalid MCP server slug '{slug}'. Must match ^[a-z][a-z0-9_-]{{0,63}}$"
+                )
+        return value
 
     @field_validator("providers")
     @classmethod
@@ -480,6 +561,11 @@ class ProviderRegistry:
                 spec.url_template,
             )
             return rendered, ()
+
+        if spec.slug == "bedrock":
+            region = (env_map.get("AWS_REGION") or env_map.get("AWS_DEFAULT_REGION") or "").strip()
+            if region:
+                return bedrock_runtime_base_url(region), ()
 
         if spec.base_url:
             return spec.base_url, ()

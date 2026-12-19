@@ -100,6 +100,8 @@ class AccountSlotRow:
     cooldown_reason: str | None = None
     consecutive_failures: int = 0
     is_active: bool = False
+    last_status_code: int = 0
+    last_failure_reason: str = ""
 
 
 @dataclass(slots=True)
@@ -237,7 +239,7 @@ def format_quota_triplet(
 def format_cooldown(seconds: float, reason: str | None = None) -> str:
     """Format remaining cooldown duration and optional short reason."""
     if seconds <= 0:
-        return "-"
+        return reason if reason else "-"
     total = max(1, int(math.ceil(seconds)))
     if total >= 3600:
         dur = f"{total // 3600}h{(total % 3600) // 60:02d}m"
@@ -425,7 +427,10 @@ def snapshot_from_api(
             daily_tokens = int(mdata.get("daily_tokens_used", 0))
             in_flight = int(mdata.get("in_flight", 0))
             cooldown_seconds = float(mdata.get("cooldown_seconds", 0.0) or 0.0)
-            cooldown_reason = str(mdata["cooldown_reason"]) if mdata.get("cooldown_reason") else None
+            last_status_code = int(mdata.get("last_status_code") or 0)
+            last_failure_reason = str(mdata.get("last_failure_reason") or "")
+            raw_cooldown_reason = str(mdata["cooldown_reason"]) if mdata.get("cooldown_reason") else None
+            cooldown_reason = raw_cooldown_reason or (last_failure_reason or None)
             circuit_state = str(mdata.get("circuit_state") or "CLOSED")
             consecutive_failures = int(mdata.get("consecutive_failures", 0))
 
@@ -464,6 +469,8 @@ def snapshot_from_api(
                     cooldown_reason=cooldown_reason,
                     consecutive_failures=consecutive_failures,
                     is_active=is_active,
+                    last_status_code=last_status_code,
+                    last_failure_reason=last_failure_reason,
                 )
             )
 
@@ -1022,7 +1029,15 @@ def filter_account_slots(
         row
         for row in snapshot.account_slots
         if _matches_query(
-            [row.slot_id, row.provider, row.quota_group, row.model, row.circuit_state, row.cooldown_reason or ""],
+            [
+                row.slot_id,
+                row.provider,
+                row.quota_group,
+                row.model,
+                row.circuit_state,
+                row.cooldown_reason or "",
+                row.last_failure_reason,
+            ],
             cleaned_query,
         )
     ]
@@ -1143,6 +1158,8 @@ def snapshot_to_json_dict(snapshot: TuiSnapshot) -> dict[str, Any]:
                 "cooldown_reason": row.cooldown_reason,
                 "consecutive_failures": row.consecutive_failures,
                 "is_active": row.is_active,
+                "last_status_code": row.last_status_code,
+                "last_failure_reason": row.last_failure_reason,
             }
             for row in snapshot.account_slots
         ],

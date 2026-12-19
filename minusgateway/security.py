@@ -908,6 +908,9 @@ class ClientPrincipal:
     rpm_limit: int | None = None
     rpd_limit: int | None = None
     max_tokens_budget: int | None = None
+    max_usd_budget: float | None = None
+    allowed_mcp_tools: tuple[str, ...] | None = None
+    dlp_enabled: bool = False
 
 
 class ClientKeyStore:
@@ -979,6 +982,9 @@ class ClientKeyStore:
         rpm_limit: int | None = None,
         rpd_limit: int | None = None,
         max_tokens_budget: int | None = None,
+        max_usd_budget: float | None = None,
+        allowed_mcp_tools: Iterable[str] | None = None,
+        dlp_enabled: bool = False,
     ) -> dict[str, Any]:
         constraints = normalize_token_constraints(
             allowed_models=allowed_models,
@@ -987,6 +993,17 @@ class ClientKeyStore:
             rpd_limit=rpd_limit,
             max_tokens_budget=max_tokens_budget,
         )
+        normalized_tools = _normalize_constraint_strings(
+            allowed_mcp_tools,
+            field_name="allowed_mcp_tools",
+            lowercase=False,
+            max_len=128,
+        )
+        usd_val: float | None = None
+        if max_usd_budget is not None:
+            if isinstance(max_usd_budget, bool) or not isinstance(max_usd_budget, (int, float)) or float(max_usd_budget) <= 0:
+                raise ValueError("max_usd_budget must be a positive number or None.")
+            usd_val = float(max_usd_budget)
         return {
             "token_id": str(token_id),
             "role": str(role),
@@ -995,6 +1012,9 @@ class ClientKeyStore:
             "expires_at": float(expires_at) if expires_at is not None else None,
             "revoked_at": float(revoked_at) if revoked_at is not None else None,
             **constraints,
+            "max_usd_budget": usd_val,
+            "allowed_mcp_tools": normalized_tools,
+            "dlp_enabled": bool(dlp_enabled),
         }
 
     def register_dynamic_token(
@@ -1011,6 +1031,9 @@ class ClientKeyStore:
         rpm_limit: int | None = None,
         rpd_limit: int | None = None,
         max_tokens_budget: int | None = None,
+        max_usd_budget: float | None = None,
+        allowed_mcp_tools: Iterable[str] | None = None,
+        dlp_enabled: bool = False,
     ) -> None:
         """Register or update a dynamic API token verification record in memory."""
         record = self._normalize_dynamic_record(
@@ -1025,6 +1048,9 @@ class ClientKeyStore:
             rpm_limit=rpm_limit,
             rpd_limit=rpd_limit,
             max_tokens_budget=max_tokens_budget,
+            max_usd_budget=max_usd_budget,
+            allowed_mcp_tools=allowed_mcp_tools,
+            dlp_enabled=dlp_enabled,
         )
         with self._lock:
             self._dynamic_tokens[record["token_id"]] = record
@@ -1053,6 +1079,9 @@ class ClientKeyStore:
                 rpm_limit=rec.get("rpm_limit"),
                 rpd_limit=rec.get("rpd_limit"),
                 max_tokens_budget=rec.get("max_tokens_budget"),
+                max_usd_budget=rec.get("max_usd_budget"),
+                allowed_mcp_tools=rec.get("allowed_mcp_tools"),
+                dlp_enabled=bool(rec.get("dlp_enabled", False)),
             )
             loaded[record["token_id"]] = record
         with self._lock:
@@ -1125,6 +1154,9 @@ class ClientKeyStore:
                 rpm_limit=rec.get("rpm_limit"),
                 rpd_limit=rec.get("rpd_limit"),
                 max_tokens_budget=rec.get("max_tokens_budget"),
+                max_usd_budget=rec.get("max_usd_budget"),
+                allowed_mcp_tools=rec.get("allowed_mcp_tools"),
+                dlp_enabled=bool(rec.get("dlp_enabled", False)),
             )
 
         if lookup is not None:

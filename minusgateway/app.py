@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 import time
@@ -27,10 +28,22 @@ from minusgateway import __version__
 from minusgateway.auth import try_verify_gateway_key, verify_admin_key, verify_gateway_key
 from minusgateway.catalog import ModelCatalog
 from minusgateway.config import load_config
+from minusgateway.env_parser import merge_env
 from minusgateway.events import GatewayEventBus, GatewayMetrics
+from minusgateway.mcp_proxy import McpProxy
 from minusgateway.models import DegradedProvider, GatewayConfig
+from minusgateway.pricing import PricingTable
+from minusgateway.protocols import (
+    ChatToAnthropicStreamTranslator,
+    ChatToResponsesStreamTranslator,
+    anthropic_to_chat_request,
+    chat_to_anthropic_response,
+    chat_to_responses_response,
+    responses_to_chat_request,
+)
 from minusgateway.providers.registry import ProviderRegistry
 from minusgateway.quota_ledger import QuotaLedger
+from minusgateway.response_cache import ExactResponseCache
 from minusgateway.router import (
     GatewayRouter,
     SafeStreamingResponse,
@@ -178,6 +191,18 @@ def _parse_create_token_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if raw_metadata is not None and not isinstance(raw_metadata, dict):
         raise _validation_error("metadata must be a JSON object or null.")
 
+    max_usd_budget: float | None = None
+    if "max_usd_budget" in payload and payload["max_usd_budget"] is not None:
+        raw_usd = payload["max_usd_budget"]
+        if (
+            isinstance(raw_usd, bool)
+            or not isinstance(raw_usd, (int, float))
+            or not math.isfinite(float(raw_usd))
+            or float(raw_usd) <= 0
+        ):
+            raise _validation_error("max_usd_budget must be a positive number or null.")
+        max_usd_budget = float(raw_usd)
+
     return {
         "name": name,
         "lifetime": lifetime,
@@ -192,6 +217,7 @@ def _parse_create_token_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "rpm_limit": constraints["rpm_limit"],
         "rpd_limit": constraints["rpd_limit"],
         "max_tokens_budget": constraints["max_tokens_budget"],
+        "max_usd_budget": max_usd_budget,
         "metadata": dict(raw_metadata) if raw_metadata is not None else None,
     }
 
@@ -242,6 +268,11 @@ class GatewayRuntime:
     event_bus: GatewayEventBus
     metrics: GatewayMetrics
     key_store: ClientKeyStore
+    response_cache: ExactResponseCache | None = None
+    pricing_table: PricingTable | None = None
+    mcp_proxy: McpProxy | None = None
+    mcp_auth_tokens: dict[str, str] = field(default_factory=dict)
+    batch_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     shutting_down: bool = False
     active_requests: int = 0
     _drained: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
@@ -515,7 +546,31 @@ def create_app(
             allow_local=resolved_config.server.allow_local_providers,
             gateway_port=resolved_config.server.port,
             allowed_cidrs=resolved_config.server.allowed_local_cidrs,
+            otlp_traces_endpoint=resolved_config.server.otel_otlp_traces_endpoint,
         )
+        response_cache = ExactResponseCache(
+            max_entries=resolved_config.server.response_cache_max_entries,
+            ttl_seconds=resolved_config.server.response_cache_ttl_seconds,
+            max_entry_bytes=resolved_config.server.response_cache_max_entry_bytes,
+        )
+        pricing_table = PricingTable(resolved_config.model_pricing)
+        mcp_specs = list(resolved_config.mcp_servers.values())
+        mcp_proxy = McpProxy(
+            mcp_specs,
+            allowed_cidrs=resolved_config.server.allowed_local_cidrs,
+            gateway_port=resolved_config.server.port,
+        )
+        mcp_auth_tokens: dict[str, str] = {}
+        if mcp_specs:
+            auth_var_names = tuple(
+                dict.fromkeys(spec.auth_env_var for spec in mcp_specs if spec.auth_env_var)
+            )
+            if auth_var_names:
+                resolved_env_path = Path(env_path) if env_path is not None else None
+                mcp_env = merge_env(resolved_env_path, extra_runtime_vars=auth_var_names)
+                for spec in mcp_specs:
+                    if spec.auth_env_var and mcp_env.get(spec.auth_env_var):
+                        mcp_auth_tokens[spec.slug] = mcp_env[spec.auth_env_var]
         runtime: GatewayRuntime | None = None
         try:
             await catalog.ensure_fresh(resolved_config.accounts, http_client)
@@ -529,6 +584,8 @@ def create_app(
                 registry=registry,
                 event_bus=event_bus,
                 metrics=metrics,
+                response_cache=response_cache,
+                pricing_table=pricing_table,
             )
             key_store = ClientKeyStore(
                 client_keys=resolved_config.client_keys,
@@ -550,6 +607,10 @@ def create_app(
                 event_bus=event_bus,
                 metrics=metrics,
                 key_store=key_store,
+                response_cache=response_cache,
+                pricing_table=pricing_table,
+                mcp_proxy=mcp_proxy,
+                mcp_auth_tokens=mcp_auth_tokens,
             )
             _sync_app_state(app, runtime)
             try:
@@ -557,6 +618,11 @@ def create_app(
             finally:
                 runtime.shutting_down = True
                 _notify_sse_shutdown(event_bus)
+                for task in tuple(runtime.batch_tasks):
+                    if not task.done():
+                        task.cancel()
+                if runtime.batch_tasks:
+                    await asyncio.gather(*tuple(runtime.batch_tasks), return_exceptions=True)
                 await runtime.wait_drained(
                     timeout=min(25.0, resolved_config.server.request_timeout_seconds)
                 )
@@ -910,6 +976,7 @@ def create_app(
                 rpm_limit=parsed["rpm_limit"],
                 rpd_limit=parsed["rpd_limit"],
                 max_tokens_budget=parsed["max_tokens_budget"],
+                max_usd_budget=parsed["max_usd_budget"],
                 metadata=parsed["metadata"],
             )
         except ValueError as exc:
@@ -917,6 +984,13 @@ def create_app(
         auth_record = created.pop("_auth_record", None)
         if isinstance(auth_record, dict):
             runtime.key_store.register_dynamic_token(**auth_record)
+        await runtime.ledger.record_admin_audit(
+            actor=principal.key_id,
+            action="token.create",
+            target=str(created.get("token_id") or ""),
+            detail={"name": parsed["name"], "role": parsed["role"], "lifetime": parsed["lifetime"], "max_usd_budget": parsed["max_usd_budget"]},
+            known_secrets=_collect_known_secrets(runtime.config),
+        )
         created["warning"] = "Copy this token now; it will not be shown again."
         return created
 
@@ -948,6 +1022,13 @@ def create_app(
         runtime.key_store.revoke_dynamic_token(
             clean_token_id,
             revoked_at=revoked.get("revoked_at"),
+        )
+        await runtime.ledger.record_admin_audit(
+            actor=principal.key_id,
+            action="token.revoke",
+            target=clean_token_id,
+            detail={"revoked_at": revoked.get("revoked_at")},
+            known_secrets=_collect_known_secrets(runtime.config),
         )
         return {
             "revoked": True,
@@ -1013,8 +1094,12 @@ def create_app(
         finally:
             runtime.event_bus.unsubscribe(sub)
 
-    @app.patch("/v1/slots/{account_id}", dependencies=[Depends(verify_admin_key)])
-    async def patch_slot(account_id: str, request: Request) -> dict[str, Any]:
+    @app.patch("/v1/slots/{account_id}")
+    async def patch_slot(
+        account_id: str,
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_admin_key),
+    ) -> dict[str, Any]:
         payload = await _parse_json_object(request)
         runtime: GatewayRuntime = request.app.state.runtime
         raw_enabled = payload.get("enabled") if "enabled" in payload else None
@@ -1039,14 +1124,24 @@ def create_app(
                     }
                 },
             )
+        await runtime.ledger.record_admin_audit(
+            actor=principal.key_id,
+            action="slot.update",
+            target=account_id,
+            detail={"enabled": raw_enabled, "priority": raw_priority},
+            known_secrets=_collect_known_secrets(runtime.config),
+        )
         return updated
 
-    @app.put("/v1/limits", dependencies=[Depends(verify_admin_key)])
-    async def put_limits(request: Request) -> dict[str, Any]:
+    @app.put("/v1/limits")
+    async def put_limits(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_admin_key),
+    ) -> dict[str, Any]:
         payload = await _parse_json_object(request)
         runtime: GatewayRuntime = request.app.state.runtime
         try:
-            return await runtime.ledger.set_limit_override(
+            updated = await runtime.ledger.set_limit_override(
                 config=runtime.config,
                 provider=payload.get("provider"),
                 model=payload.get("model"),
@@ -1056,9 +1151,20 @@ def create_app(
             )
         except ValueError as exc:
             raise _validation_error(str(exc)) from exc
+        await runtime.ledger.record_admin_audit(
+            actor=principal.key_id,
+            action="limits.update",
+            target=f"{updated.get('provider')}:{updated.get('model') or '*'}",
+            detail={"rpm": updated.get("rpm"), "tpm": updated.get("tpm"), "rpd": updated.get("rpd")},
+            known_secrets=_collect_known_secrets(runtime.config),
+        )
+        return updated
 
-    @app.post("/v1/circuits/reset", dependencies=[Depends(verify_admin_key)])
-    async def reset_circuits(request: Request) -> dict[str, int]:
+    @app.post("/v1/circuits/reset")
+    async def reset_circuits(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_admin_key),
+    ) -> dict[str, int]:
         raw_body = await request.body()
         payload: dict[str, Any] = {}
         if raw_body.strip():
@@ -1067,12 +1173,355 @@ def create_app(
             if field_name in payload and payload[field_name] is not None and not isinstance(payload[field_name], str):
                 raise _validation_error(f"{field_name} must be a string or null.")
         runtime: GatewayRuntime = request.app.state.runtime
-        return await runtime.ledger.reset_circuit_breakers(
+        res = await runtime.ledger.reset_circuit_breakers(
             provider=payload.get("provider"),
             quota_group=payload.get("quota_group"),
             model=payload.get("model"),
             known_providers=runtime.config.providers.keys(),
         )
+        await runtime.ledger.record_admin_audit(
+            actor=principal.key_id,
+            action="circuits.reset",
+            target=str(payload.get("provider") or "all"),
+            detail={"quota_group": payload.get("quota_group"), "model": payload.get("model"), **res},
+            known_secrets=_collect_known_secrets(runtime.config),
+        )
+        return res
+
+    @app.get("/v1/audit", dependencies=[Depends(verify_admin_key)])
+    async def get_audit_log(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        entries = await runtime.ledger.list_admin_audit(limit=limit)
+        chain = await runtime.ledger.verify_admin_audit_chain()
+        return {"object": "list", "data": entries, "chain": chain}
+
+    @app.get("/v1/cache/stats", dependencies=[Depends(verify_admin_key)])
+    async def get_cache_stats(request: Request) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        stats = runtime.response_cache.stats() if runtime.response_cache is not None else {}
+        return {"enabled": runtime.config.server.response_cache_enabled, **stats}
+
+    @app.post("/v1/cache/clear")
+    async def clear_cache(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_admin_key),
+    ) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        if runtime.response_cache is not None:
+            runtime.response_cache.clear()
+        await runtime.ledger.record_admin_audit(
+            actor=principal.key_id,
+            action="cache.clear",
+            target="response_cache",
+            detail={},
+            known_secrets=_collect_known_secrets(runtime.config),
+        )
+        return {"cleared": True}
+
+    def _wrap_translated_stream(
+        upstream_resp: SafeStreamingResponse,
+        translator: Any,
+    ) -> SafeStreamingResponse:
+        async def _translated_iter() -> AsyncIterator[bytes]:
+            async for chunk in upstream_resp.body_iterator:
+                raw = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+                for event_bytes in translator.feed_sse_bytes(raw):
+                    yield event_bytes
+            for tail_bytes in translator.finish():
+                yield tail_bytes
+
+        headers = {
+            k: v
+            for k, v in upstream_resp.headers.items()
+            if k.lower() not in ("content-length", "content-encoding")
+        }
+        return SafeStreamingResponse(
+            _translated_iter(),
+            on_close=upstream_resp._on_close,
+            status_code=upstream_resp.status_code,
+            media_type="text/event-stream",
+            headers=headers,
+        )
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
+        _reject_forwarding_loop(request)
+        raw_payload = await _parse_json_object(request)
+        try:
+            chat_payload = anthropic_to_chat_request(raw_payload)
+        except ValueError as exc:
+            raise _validation_error(str(exc)) from exc
+        requested_model = str(raw_payload.get("model") or "")
+        runtime: GatewayRuntime = request.app.state.runtime
+        resp = await _execute_tracked_inference(
+            runtime,
+            lambda: runtime.router.handle_chat_completions(
+                chat_payload,
+                request=request,
+                principal=principal,
+            ),
+        )
+        if isinstance(resp, SafeStreamingResponse):
+            return _wrap_translated_stream(resp, ChatToAnthropicStreamTranslator(requested_model))
+        if isinstance(resp, JSONResponse) and resp.status_code == 200:
+            body_obj = json.loads(bytes(resp.body).decode("utf-8"))
+            translated = chat_to_anthropic_response(body_obj, requested_model)
+            return JSONResponse(
+                content=translated,
+                status_code=200,
+                headers={k: v for k, v in resp.headers.items() if k.lower() != "content-length"},
+            )
+        return resp
+
+    @app.post("/v1/responses")
+    async def openai_responses(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
+        _reject_forwarding_loop(request)
+        raw_payload = await _parse_json_object(request)
+        try:
+            chat_payload = responses_to_chat_request(raw_payload)
+        except ValueError as exc:
+            raise _validation_error(str(exc)) from exc
+        requested_model = str(raw_payload.get("model") or "")
+        runtime: GatewayRuntime = request.app.state.runtime
+        resp = await _execute_tracked_inference(
+            runtime,
+            lambda: runtime.router.handle_chat_completions(
+                chat_payload,
+                request=request,
+                principal=principal,
+            ),
+        )
+        if isinstance(resp, SafeStreamingResponse):
+            return _wrap_translated_stream(resp, ChatToResponsesStreamTranslator(requested_model))
+        if isinstance(resp, JSONResponse) and resp.status_code == 200:
+            body_obj = json.loads(bytes(resp.body).decode("utf-8"))
+            translated = chat_to_responses_response(body_obj, requested_model)
+            return JSONResponse(
+                content=translated,
+                status_code=200,
+                headers={k: v for k, v in resp.headers.items() if k.lower() != "content-length"},
+            )
+        return resp
+
+    @app.post("/v1/rerank")
+    async def rerank(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
+        _reject_forwarding_loop(request)
+        payload = await _parse_json_object(request)
+        runtime: GatewayRuntime = request.app.state.runtime
+        return await _execute_tracked_inference(
+            runtime,
+            lambda: runtime.router.handle_rerank(payload, request=request, principal=principal),
+        )
+
+    @app.post("/v1/images/generations")
+    async def images_generations(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
+        _reject_forwarding_loop(request)
+        payload = await _parse_json_object(request)
+        runtime: GatewayRuntime = request.app.state.runtime
+        return await _execute_tracked_inference(
+            runtime,
+            lambda: runtime.router.handle_images_generations(payload, request=request, principal=principal),
+        )
+
+    @app.post("/v1/audio/transcriptions")
+    async def audio_transcriptions(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
+        _reject_forwarding_loop(request)
+        form = await request.form()
+        raw_model = form.get("model")
+        upload = form.get("file")
+        if not isinstance(raw_model, str) or not raw_model.strip():
+            raise _validation_error("Missing required form field 'model'.")
+        if upload is None or not hasattr(upload, "read"):
+            raise _validation_error("Missing required multipart upload field 'file'.")
+        file_bytes = await upload.read()
+        if not file_bytes:
+            raise _validation_error("Uploaded audio file must not be empty.")
+        form_fields = {
+            str(k): str(v)
+            for k, v in form.items()
+            if k not in ("model", "file") and isinstance(v, str)
+        }
+        runtime: GatewayRuntime = request.app.state.runtime
+        return await _execute_tracked_inference(
+            runtime,
+            lambda: runtime.router.handle_audio_transcriptions(
+                model=raw_model,
+                file_bytes=file_bytes,
+                filename=str(getattr(upload, "filename", "audio.wav") or "audio.wav"),
+                content_type=str(getattr(upload, "content_type", "application/octet-stream") or "application/octet-stream"),
+                form_fields=form_fields,
+                request=request,
+                principal=principal,
+            ),
+        )
+
+    async def _run_batch_job(
+        runtime: GatewayRuntime,
+        batch_id: str,
+        endpoint: str,
+        model: str,
+        items: list[dict[str, Any]],
+        principal: ClientPrincipal,
+    ) -> None:
+        results: list[dict[str, Any]] = []
+        completed_count = 0
+        failed_count = 0
+        await runtime.ledger.update_batch_job(batch_id, status="in_progress")
+        try:
+            for idx, item in enumerate(items):
+                custom_id = str(item.get("custom_id") or f"req-{idx}")
+                body = item.get("body") if isinstance(item.get("body"), dict) else {}
+                req_payload = {**body, "model": str(body.get("model") or model), "stream": False}
+                try:
+                    if endpoint == "/v1/embeddings":
+                        resp = await runtime.router.handle_embeddings(req_payload, principal=principal)
+                    else:
+                        resp = await runtime.router.handle_chat_completions(req_payload, principal=principal)
+                    parsed = json.loads(bytes(resp.body).decode("utf-8"))
+                    results.append({"custom_id": custom_id, "status_code": resp.status_code, "response": parsed})
+                    if 200 <= resp.status_code < 300:
+                        completed_count += 1
+                    else:
+                        failed_count += 1
+                except HTTPException as exc:
+                    results.append({"custom_id": custom_id, "status_code": exc.status_code, "error": exc.detail})
+                    failed_count += 1
+                except Exception as exc:
+                    safe = scrub_secrets(str(exc), known_secrets=_collect_known_secrets(runtime.config))
+                    results.append({"custom_id": custom_id, "status_code": 500, "error": {"message": safe}})
+                    failed_count += 1
+            final_status = "completed" if failed_count < len(items) or not items else "failed"
+            await runtime.ledger.update_batch_job(
+                batch_id,
+                status=final_status,
+                results=results,
+                completed_requests=completed_count,
+                failed_requests=failed_count,
+                completed=True,
+            )
+        except asyncio.CancelledError:
+            await runtime.ledger.update_batch_job(
+                batch_id,
+                status="cancelled",
+                results=results,
+                completed_requests=completed_count,
+                failed_requests=failed_count,
+                completed=True,
+            )
+            raise
+
+    @app.post("/v1/batches", status_code=202)
+    async def create_batch(
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> dict[str, Any]:
+        _reject_forwarding_loop(request)
+        payload = await _parse_json_object(request)
+        endpoint = str(payload.get("endpoint") or "/v1/chat/completions").strip()
+        if endpoint not in ("/v1/chat/completions", "/v1/embeddings"):
+            raise _validation_error("endpoint must be '/v1/chat/completions' or '/v1/embeddings'.")
+        items = payload.get("requests")
+        if not isinstance(items, list) or not items or len(items) > 100:
+            raise _validation_error("requests must be a non-empty list of at most 100 items.")
+        if not all(isinstance(it, dict) for it in items):
+            raise _validation_error("Each batch request entry must be a JSON object.")
+        default_model = str(payload.get("model") or "").strip()
+        batch_id = f"batch_{uuid.uuid4().hex[:16]}"
+        runtime: GatewayRuntime = request.app.state.runtime
+        job = await runtime.ledger.create_batch_job(
+            batch_id=batch_id,
+            endpoint=endpoint,
+            model=default_model,
+            requests=items,
+            created_by=principal.key_id,
+        )
+        task = asyncio.create_task(
+            _run_batch_job(runtime, batch_id, endpoint, default_model, items, principal),
+            name=f"batch-{batch_id}",
+        )
+        runtime.batch_tasks.add(task)
+        task.add_done_callback(runtime.batch_tasks.discard)
+        return job
+
+    @app.get("/v1/batches", dependencies=[Depends(verify_gateway_key)])
+    async def list_batches(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        return {"object": "list", "data": await runtime.ledger.list_batch_jobs(limit=limit)}
+
+    @app.get("/v1/batches/{batch_id}", dependencies=[Depends(verify_gateway_key)])
+    async def get_batch(batch_id: str, request: Request) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        job = await runtime.ledger.get_batch_job(batch_id)
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": f"Batch job '{batch_id}' not found.",
+                        "type": "not_found_error",
+                        "code": "batch_not_found",
+                    }
+                },
+            )
+        return job
+
+    @app.post("/v1/mcp/{server_slug}")
+    async def mcp_json_rpc(
+        server_slug: str,
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> Response:
+        _reject_forwarding_loop(request)
+        runtime: GatewayRuntime = request.app.state.runtime
+        if runtime.mcp_proxy is None:
+            raise HTTPException(status_code=404, detail={"error": {"message": "MCP proxy not configured.", "type": "not_found_error", "code": "mcp_server_not_found"}})
+        payload = await _parse_json_object(request)
+        request_id = str(getattr(request.state, "request_id", "") or "")
+        try:
+            status_code, body, headers = await runtime.mcp_proxy.forward_json_rpc(
+                server_slug,
+                payload,
+                http_client=runtime.http_client,
+                auth_token=runtime.mcp_auth_tokens.get(server_slug),
+                token_allowed_tools=principal.allowed_mcp_tools,
+                request_id=request_id,
+                caller_headers=dict(request.headers),
+                known_secrets=_collect_known_secrets(runtime.config),
+            )
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"message": f"MCP server '{server_slug}' not found.", "type": "not_found_error", "code": "mcp_server_not_found"}},
+            ) from exc
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={"error": {"message": str(exc), "type": "permission_error", "code": "mcp_tool_forbidden"}},
+            ) from exc
+        except ValueError as exc:
+            raise _validation_error(str(exc)) from exc
+        return JSONResponse(content=body, status_code=status_code, headers=headers)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(

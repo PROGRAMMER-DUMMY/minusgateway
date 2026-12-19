@@ -1274,7 +1274,9 @@ function buildMergedModelRows() {
         inFlight: mdata.in_flight ?? 0,
         circuit: mdata.circuit_state || "CLOSED",
         cooldown: Number(mdata.cooldown_seconds || 0),
-        reason: mdata.cooldown_reason || "",
+        reason: mdata.cooldown_reason || mdata.last_failure_reason || "",
+        lastStatusCode: Number(mdata.last_status_code || 0),
+        lastFailureReason: mdata.last_failure_reason ? String(mdata.last_failure_reason) : "",
       });
 
       const gKey = `${acc.provider}::${acc.quota_group}`;
@@ -1781,6 +1783,8 @@ function renderInspector(row) {
       s.rpdLimit,
       s.dailyTokens,
       s.inFlight,
+      s.reason,
+      s.lastStatusCode,
     ]),
   ]);
 
@@ -1831,6 +1835,13 @@ function renderInspector(row) {
       metrics.appendChild(el("span", "", `Tokens: ${compactNumber(activeSlot.dailyTokens)}`));
       if (activeSlot.inFlight > 0) {
         metrics.appendChild(el("span", "", `InFlight: ${activeSlot.inFlight}`));
+      }
+      if (activeSlot.reason) {
+        const statusSuffix =
+          activeSlot.lastStatusCode && !String(activeSlot.reason).includes(String(activeSlot.lastStatusCode))
+            ? ` (${activeSlot.lastStatusCode})`
+            : "";
+        metrics.appendChild(el("span", "", `Reason: ${activeSlot.reason}${statusSuffix}`));
       }
       detail.appendChild(metrics);
 

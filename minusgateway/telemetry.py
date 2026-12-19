@@ -1,4 +1,4 @@
-"""Isolated, fail-open Langfuse v5 telemetry recorder with bounded async queueing."""
+"""Isolated, fail-open Langfuse v5 and OTLP GenAI telemetry recorder with bounded async queueing."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 import datetime
 import logging
+import math
 import os
 import time
 from typing import Any
@@ -20,7 +21,8 @@ from opentelemetry.exporter.http.transport._base import BaseHTTPResult, BaseHTTP
 from opentelemetry.exporter.otlp.proto.http import Compression
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.trace import Tracer
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.trace import Span, Status, StatusCode, Tracer
 
 from minusgateway.events import GatewayMetrics
 from minusgateway.models import LangfuseSettings
@@ -29,6 +31,7 @@ from minusgateway.security import build_hardened_sync_client, scrub_secrets, scr
 logger = logging.getLogger("minusgateway.telemetry")
 
 LANGFUSE_TRACER_NAME = "langfuse-sdk"
+GENAI_TRACER_NAME = "minusgateway.genai"
 TELEMETRY_QUEUE_MAXSIZE = 1024
 
 
@@ -129,6 +132,47 @@ def _build_langfuse_span_exporter(
     )
 
 
+def _build_generic_otlp_span_exporter(
+    endpoint: str,
+    *,
+    http_client: httpx.Client,
+) -> OTLPSpanExporter:
+    return OTLPSpanExporter(
+        endpoint=endpoint,
+        timeout=10.0,
+        compression=Compression.Gzip,
+        _transport=_HttpxOTLPTransport(http_client),
+    )
+
+
+def _apply_genai_attributes(
+    span: Span,
+    *,
+    operation_name: str,
+    provider: str,
+    requested_model: str,
+    resolved_model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    cost_usd: float | None,
+) -> None:
+    span.set_attribute("gen_ai.operation.name", operation_name)
+    span.set_attribute("gen_ai.system", provider)
+    span.set_attribute("gen_ai.request.model", requested_model)
+    span.set_attribute("gen_ai.response.model", resolved_model)
+    span.set_attribute("gen_ai.usage.input_tokens", int(prompt_tokens))
+    span.set_attribute("gen_ai.usage.output_tokens", int(completion_tokens))
+    span.set_attribute("gen_ai.usage.total_tokens", int(total_tokens))
+    if (
+        cost_usd is not None
+        and not isinstance(cost_usd, bool)
+        and math.isfinite(cost_usd)
+        and cost_usd >= 0
+    ):
+        span.set_attribute("gen_ai.usage.cost_usd", round(float(cost_usd), 8))
+
+
 def _resolve_ttft_wall(
     *,
     start_ns: int,
@@ -144,7 +188,7 @@ def _resolve_ttft_wall(
 
 
 class TelemetryRecorder:
-    """Async fail-open telemetry logger backed by an isolated Langfuse TracerProvider."""
+    """Async fail-open telemetry logger backed by an isolated Langfuse/OTLP TracerProvider."""
 
     def __init__(
         self,
@@ -156,6 +200,7 @@ class TelemetryRecorder:
         allow_local: bool = False,
         gateway_port: int | None = None,
         allowed_cidrs: Iterable[str] = (),
+        otlp_traces_endpoint: str = "",
     ) -> None:
         self._settings = settings
         self._known_secrets = tuple(
@@ -164,7 +209,9 @@ class TelemetryRecorder:
             if secret
         )
         self._metrics = metrics
+        self._otlp_traces_endpoint = otlp_traces_endpoint.strip()
         self._client: Langfuse | None = None
+        self._otlp_exporter: OTLPSpanExporter | None = None
         self._tracer_provider: TracerProvider | None = None
         self._tracer: Tracer | None = None
         self._http_client: httpx.Client | None = None
@@ -173,8 +220,9 @@ class TelemetryRecorder:
         self._worker_task: asyncio.Task[None] | None = None
         self._closed = False
 
-        if settings.enabled:
+        if settings.enabled or self._otlp_traces_endpoint:
             isolated_tp = TracerProvider()
+            effective_tp = isolated_tp
             chosen_http = http_client or build_hardened_sync_client(
                 httpx.Timeout(10.0),
                 allow_local=allow_local,
@@ -183,37 +231,59 @@ class TelemetryRecorder:
             )
             self._owns_http_client = http_client is None
             self._http_client = chosen_http
-            try:
-                lf_version = str(getattr(langfuse_pkg, "__version__", "5.0.0"))
-                span_exporter = _build_langfuse_span_exporter(
-                    settings,
-                    lf_version=lf_version,
-                    http_client=chosen_http,
-                )
-                self._client = Langfuse(
-                    public_key=settings.public_key,
-                    secret_key=settings.secret_key,
-                    base_url=settings.base_url,
-                    tracer_provider=isolated_tp,
-                    mask=self._mask_data,
-                    httpx_client=chosen_http,
-                    span_exporter=span_exporter,
-                )
-                effective_tp = isolated_tp
-                resources = getattr(self._client, "_resources", None)
-                if resources is not None and isinstance(getattr(resources, "tracer_provider", None), TracerProvider):
-                    effective_tp = resources.tracer_provider
 
+            if settings.enabled:
+                try:
+                    lf_version = str(getattr(langfuse_pkg, "__version__", "5.0.0"))
+                    span_exporter = _build_langfuse_span_exporter(
+                        settings,
+                        lf_version=lf_version,
+                        http_client=chosen_http,
+                    )
+                    self._client = Langfuse(
+                        public_key=settings.public_key,
+                        secret_key=settings.secret_key,
+                        base_url=settings.base_url,
+                        tracer_provider=isolated_tp,
+                        mask=self._mask_data,
+                        httpx_client=chosen_http,
+                        span_exporter=span_exporter,
+                    )
+                    resources = getattr(self._client, "_resources", None)
+                    if resources is not None and isinstance(
+                        getattr(resources, "tracer_provider", None), TracerProvider
+                    ):
+                        effective_tp = resources.tracer_provider
+
+                    self._tracer = effective_tp.get_tracer(
+                        LANGFUSE_TRACER_NAME,
+                        lf_version,
+                        attributes={"public_key": settings.public_key},
+                    )
+                except Exception as exc:
+                    safe_exc = scrub_secrets(str(exc), known_secrets=self._known_secrets)
+                    logger.warning("Langfuse initialization disabled due to error: %s", safe_exc)
+                    self._client = None
+                    self._tracer = None
+
+            if self._otlp_traces_endpoint:
+                try:
+                    generic_exporter = _build_generic_otlp_span_exporter(
+                        self._otlp_traces_endpoint,
+                        http_client=chosen_http,
+                    )
+                    effective_tp.add_span_processor(BatchSpanProcessor(generic_exporter))
+                    self._otlp_exporter = generic_exporter
+                    if self._tracer is None:
+                        self._tracer = effective_tp.get_tracer(GENAI_TRACER_NAME)
+                except Exception as exc:
+                    safe_exc = scrub_secrets(str(exc), known_secrets=self._known_secrets)
+                    logger.warning("OTLP trace exporter disabled due to error: %s", safe_exc)
+                    self._otlp_exporter = None
+
+            if self._client is not None or self._otlp_exporter is not None:
                 self._tracer_provider = effective_tp
-                self._tracer = effective_tp.get_tracer(
-                    LANGFUSE_TRACER_NAME,
-                    lf_version,
-                    attributes={"public_key": settings.public_key},
-                )
-            except Exception as exc:
-                safe_exc = scrub_secrets(str(exc), known_secrets=self._known_secrets)
-                logger.warning("Langfuse initialization disabled due to error: %s", safe_exc)
-                self._client = None
+            else:
                 self._tracer_provider = None
                 self._tracer = None
                 if self._owns_http_client and self._http_client is not None:
@@ -223,8 +293,8 @@ class TelemetryRecorder:
 
     @property
     def enabled(self) -> bool:
-        """Return True when the isolated Langfuse client is active."""
-        return self._client is not None
+        """Return True when the Langfuse client or generic OTLP exporter is active."""
+        return self._client is not None or self._otlp_exporter is not None
 
     @property
     def tracer_provider(self) -> TracerProvider | None:
@@ -236,7 +306,7 @@ class TelemetryRecorder:
 
     async def start(self) -> None:
         """Start the single bounded async telemetry worker task if enabled."""
-        if self._client is None or self._closed:
+        if not self.enabled or self._closed:
             return
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = asyncio.create_task(self._worker_loop(), name="langfuse-telemetry-worker")
@@ -280,8 +350,10 @@ class TelemetryRecorder:
         ttft_wall: datetime.datetime | None,
         request_id: str = "",
         key_fingerprint: str = "",
+        cost_usd: float | None = None,
+        operation_name: str = "chat",
     ) -> None:
-        if self._client is None or self._tracer is None:
+        if not self.enabled or self._tracer is None:
             return
         try:
             capture = bool(self._settings.capture_content)
@@ -313,26 +385,42 @@ class TelemetryRecorder:
                 context=otel_context.Context(),
                 start_time=start_ns,
             )
-            obs = LangfuseGeneration(
-                otel_span=otel_span,
-                langfuse_client=self._client,
-                model=resolved_model,
-                input=effective_input,
-                output=effective_output,
-                metadata=metadata,
-                completion_start_time=ttft_wall,
-                usage_details={
-                    "input": prompt_tokens,
-                    "output": completion_tokens,
-                    "total": total_tokens,
-                },
-                level="ERROR" if scrubbed_status else None,
-                status_message=scrubbed_status,
+            _apply_genai_attributes(
+                otel_span,
+                operation_name=operation_name,
+                provider=provider,
+                requested_model=requested_model,
+                resolved_model=resolved_model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cost_usd=cost_usd,
             )
-            obs.end(end_time=end_ns)
+            if self._client is not None:
+                obs = LangfuseGeneration(
+                    otel_span=otel_span,
+                    langfuse_client=self._client,
+                    model=resolved_model,
+                    input=effective_input,
+                    output=effective_output,
+                    metadata=metadata,
+                    completion_start_time=ttft_wall,
+                    usage_details={
+                        "input": prompt_tokens,
+                        "output": completion_tokens,
+                        "total": total_tokens,
+                    },
+                    level="ERROR" if scrubbed_status else None,
+                    status_message=scrubbed_status,
+                )
+                obs.end(end_time=end_ns)
+            else:
+                if scrubbed_status:
+                    otel_span.set_status(Status(StatusCode.ERROR, scrubbed_status))
+                otel_span.end(end_time=end_ns)
         except Exception as exc:
             safe_exc = scrub_secrets(str(exc), known_secrets=self._known_secrets)
-            logger.debug("Langfuse trace emission failed (ignored): %s", safe_exc)
+            logger.debug("Telemetry trace emission failed (ignored): %s", safe_exc)
 
     def record_generation(
         self,
@@ -358,9 +446,11 @@ class TelemetryRecorder:
         ttft_wall: datetime.datetime | None = None,
         request_id: str = "",
         key_fingerprint: str = "",
+        cost_usd: float | None = None,
+        operation_name: str = "chat",
     ) -> None:
         """Enqueue a generation span onto the bounded worker queue, dropping fail-open if full."""
-        if self._client is None or self._closed:
+        if not self.enabled or self._closed:
             return
 
         resolved_end_ns = end_ns if end_ns is not None else time.time_ns()
@@ -398,6 +488,8 @@ class TelemetryRecorder:
             "ttft_wall": resolved_ttft_wall,
             "request_id": request_id,
             "key_fingerprint": key_fingerprint,
+            "cost_usd": cost_usd,
+            "operation_name": operation_name,
         }
 
         try:
@@ -421,25 +513,36 @@ class TelemetryRecorder:
 
     def flush(self, *, final_exit: bool = False) -> None:
         """Flush buffered spans; reserve shutdown() strictly for process final_exit=True."""
-        if self._client is None:
+        if not self.enabled:
             return
         try:
             if self._worker_task is None or self._worker_task.done():
                 self._drain_queue_sync()
             if final_exit:
-                self._client.shutdown()
+                if self._client is not None:
+                    self._client.shutdown()
             else:
-                self._client.flush()
+                if self._client is not None:
+                    self._client.flush()
+                elif self._tracer_provider is not None:
+                    self._tracer_provider.force_flush()
         except Exception as exc:
             safe_exc = scrub_secrets(str(exc), known_secrets=self._known_secrets)
-            logger.debug("Langfuse flush failed (ignored): %s", safe_exc)
+            logger.debug("Telemetry flush failed (ignored): %s", safe_exc)
         finally:
-            if final_exit and self._owns_http_client and self._http_client is not None:
-                try:
-                    self._http_client.close()
-                except Exception:
-                    pass
-                self._http_client = None
+            if final_exit:
+                if self._tracer_provider is not None:
+                    try:
+                        self._tracer_provider.shutdown()
+                    except Exception as exc:
+                        safe_exc = scrub_secrets(str(exc), known_secrets=self._known_secrets)
+                        logger.debug("TracerProvider shutdown failed (ignored): %s", safe_exc)
+                if self._owns_http_client and self._http_client is not None:
+                    try:
+                        self._http_client.close()
+                    except Exception:
+                        pass
+                    self._http_client = None
 
     def flush_and_shutdown(self) -> None:
         """Synchronous compatibility alias calling flush() without killing the singleton."""

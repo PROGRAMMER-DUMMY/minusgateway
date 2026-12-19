@@ -18,8 +18,10 @@ from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
 from minusgateway.catalog import ModelCatalog, filter_targets_for_acl
+from minusgateway.dlp import redact_payload
 from minusgateway.events import GatewayEventBus, GatewayMetrics
 from minusgateway.models import GatewayConfig, ProviderSpec
+from minusgateway.pricing import PricingTable
 from minusgateway.providers.registry import ProviderRegistry
 from minusgateway.quota_ledger import (
     DEFAULT_LEASE_TTL_SECONDS,
@@ -29,6 +31,11 @@ from minusgateway.quota_ledger import (
     is_model_scoped_403,
     is_per_account_model_404,
     parse_retry_after,
+)
+from minusgateway.response_cache import (
+    ExactResponseCache,
+    build_cache_key,
+    should_use_cache,
 )
 from minusgateway.security import ClientPrincipal, scrub_secrets
 from minusgateway.sse import (
@@ -238,6 +245,8 @@ class GatewayRouter:
         registry: ProviderRegistry | None = None,
         event_bus: GatewayEventBus | None = None,
         metrics: GatewayMetrics | None = None,
+        response_cache: ExactResponseCache | None = None,
+        pricing_table: PricingTable | None = None,
     ) -> None:
         self._config = config
         self._catalog = catalog
@@ -252,16 +261,23 @@ class GatewayRouter:
             self._registry = ProviderRegistry.builtin()
         self._event_bus = event_bus
         self._metrics = metrics
+        self._response_cache = response_cache
+        self._pricing = (
+            pricing_table
+            if pricing_table is not None
+            else PricingTable(config.model_pricing)
+        )
         self._known_secrets = _collect_known_secrets(config)
         self._stream_options_unsupported: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._stream_keepalive_seconds = STREAM_KEEPALIVE_INTERVAL_SECONDS
 
     def resolve_targets(self, requested_model: str) -> list[tuple[str, str]]:
-        """Resolve a user-chosen model ID into [(provider, canonical_model_id), ...]."""
+        """Resolve a user-chosen model ID or virtual alias into [(provider, canonical_model_id), ...]."""
         return self._catalog.resolve(
             requested_model,
             self._config.accounts,
             providers=self._config.providers or None,
+            aliases=self._config.model_aliases or None,
         )
 
     def _supports_stream_options_cached(self, provider: str, model: str) -> bool:
@@ -394,6 +410,7 @@ class GatewayRouter:
         status_code: int,
         outcome: str,
         error: str | None,
+        cost_usd: float | None = None,
     ) -> None:
         provider = lease.account.provider if lease is not None else ""
         resolved_model = lease.model if lease is not None else requested_model
@@ -437,6 +454,7 @@ class GatewayRouter:
             )
 
         if lease is not None:
+            op_name = "embeddings" if endpoint == "embeddings" else ("rerank" if endpoint == "rerank" else ("images" if endpoint == "images.generations" else ("audio" if endpoint == "audio.transcriptions" else "chat")))
             self._telemetry.record_generation(
                 name=telemetry_name,
                 requested_model=requested_model,
@@ -459,6 +477,8 @@ class GatewayRouter:
                 ttft_wall=ttft_wall,
                 request_id=request_id,
                 key_fingerprint=key_fp,
+                cost_usd=cost_usd,
+                operation_name=op_name,
             )
 
     def _raise_exhausted(
@@ -575,15 +595,17 @@ class GatewayRouter:
         total_tokens: int,
         *,
         reservation_id: str | None = None,
+        cost_usd: float = 0.0,
     ) -> None:
         if principal is None:
             return
-        if total_tokens <= 0 and not reservation_id:
+        if total_tokens <= 0 and cost_usd <= 0.0 and not reservation_id:
             return
         await self._ledger.record_client_token_usage(
             token_id=principal.key_id,
             total_tokens=total_tokens,
             reservation_id=reservation_id,
+            cost_usd=cost_usd,
         )
 
     async def _release_principal_reservation(
@@ -626,6 +648,34 @@ class GatewayRouter:
             )
 
         is_stream = bool(payload.get("stream", False))
+        if self._config.server.dlp_enabled or bool(principal and principal.dlp_enabled):
+            payload, _ = redact_payload(payload, known_secrets=self._known_secrets)
+
+        cache_header = request.headers.get("x-minusgateway-cache") if request is not None else None
+        cache_key: str | None = None
+        if (
+            not is_stream
+            and self._response_cache is not None
+            and should_use_cache(
+                payload,
+                cache_header=cache_header,
+                enabled=self._config.server.response_cache_enabled,
+            )
+        ):
+            cache_key = build_cache_key(
+                targets[0][1],
+                payload,
+                namespace=(principal.key_id if principal is not None else ""),
+            )
+            cached = self._response_cache.get(cache_key)
+            if cached is not None:
+                cached_body, cached_status = cached
+                return JSONResponse(
+                    content=cached_body,
+                    status_code=cached_status,
+                    headers={"x-gateway-cache": "HIT"},
+                )
+
         if _is_heavy_token_estimation_payload(payload):
             est_tokens = await asyncio.to_thread(estimate_request_tokens, payload)
             prompt_tokens_est = (
@@ -662,6 +712,7 @@ class GatewayRouter:
                     config=self._config,
                     estimated_tokens=est_tokens,
                     excluded_pairs=excluded,
+                    routing_strategy=self._config.server.routing_strategy,
                 )
                 if lease is None:
                     break
@@ -682,6 +733,15 @@ class GatewayRouter:
                         reservation_id=reservation_id,
                     )
                     if result is not None:
+                        if cache_key is not None and self._response_cache is not None:
+                            if result.status_code == 200:
+                                try:
+                                    body_obj = json.loads(bytes(result.body).decode("utf-8"))
+                                    if isinstance(body_obj, dict):
+                                        self._response_cache.set(cache_key, body_obj, status_code=200)
+                                except (ValueError, UnicodeDecodeError):
+                                    pass
+                            result.headers["x-gateway-cache"] = "MISS"
                         reservation_settled = True
                         return result
                     continue
@@ -820,19 +880,29 @@ class GatewayRouter:
                     return None, 502, safe_err
 
                 prompt_tok, comp_tok, total_tok = _extract_usage_tokens(data)
+                cached_tok, _, _ = _extract_usage_details(data)
                 if not track_completion_tokens:
                     comp_tok = 0
+                cost_usd = self._pricing.compute_cost_usd(
+                    lease.account.provider,
+                    lease.model,
+                    prompt_tokens=prompt_tok,
+                    completion_tokens=comp_tok,
+                    cached_tokens=cached_tok,
+                )
                 dt_ms = (time.perf_counter() - t_start) * 1000.0
                 with anyio.CancelScope(shield=True):
                     await self._ledger.commit_success(
                         lease,
                         actual_tokens=total_tok or None,
                         latency_ms=dt_ms,
+                        cost_usd=cost_usd,
                     )
                     await self._record_principal_tokens(
                         principal,
                         total_tok,
                         reservation_id=reservation_id,
+                        cost_usd=cost_usd,
                     )
                     lease_settled = True
                 self._record_outcome(
@@ -856,6 +926,7 @@ class GatewayRouter:
                     status_code=200,
                     outcome="success",
                     error=None,
+                    cost_usd=cost_usd,
                 )
                 return (
                     JSONResponse(
@@ -1258,11 +1329,20 @@ class GatewayRouter:
                 else:
                     billed_tokens = 0
 
+                stream_cost_usd = 0.0
                 if clean_eof and err_msg is None and not is_disconnected:
+                    stream_cost_usd = self._pricing.compute_cost_usd(
+                        lease.account.provider,
+                        lease.model,
+                        prompt_tokens=state.prompt_tokens,
+                        completion_tokens=state.completion_tokens,
+                        cached_tokens=state.cached_tokens,
+                    )
                     await self._ledger.commit_success(
                         lease,
                         actual_tokens=(observed_tokens or billed_tokens) or None,
                         ttft_ms=state.ttft_ms,
+                        cost_usd=stream_cost_usd,
                     )
                     outcome = "success"
                     status_code = 200
@@ -1286,6 +1366,7 @@ class GatewayRouter:
                     principal,
                     billed_tokens,
                     reservation_id=reservation_id,
+                    cost_usd=stream_cost_usd,
                 )
 
                 dt_ms = (time.perf_counter() - t_start) * 1000.0
@@ -1310,6 +1391,7 @@ class GatewayRouter:
                     status_code=status_code,
                     outcome=outcome,
                     error=err_msg,
+                    cost_usd=stream_cost_usd,
                 )
 
         async def _stream_body() -> AsyncIterator[bytes]:
@@ -1472,6 +1554,7 @@ class GatewayRouter:
                     config=self._config,
                     estimated_tokens=est_tokens,
                     excluded_pairs=excluded,
+                    routing_strategy=self._config.server.routing_strategy,
                 )
                 if lease is None:
                     break
@@ -1551,6 +1634,328 @@ class GatewayRouter:
             outcome="error",
             error=last_error or "keys_exhausted",
         )
+        self._raise_exhausted(
+            requested_model=requested_model,
+            targets=targets,
+            last_status=last_status,
+            last_error=last_error,
+            last_lease=last_lease,
+            attempts_made=attempts_made,
+        )
+        raise AssertionError("unreachable")
+
+    async def _handle_generic_json_endpoint(
+        self,
+        payload: dict[str, Any],
+        *,
+        endpoint: str,
+        request_builder_name: str,
+        input_field: str,
+        output_extractor: Callable[[dict[str, Any]], Any],
+        track_completion_tokens: bool,
+        request: Request | None = None,
+        principal: ClientPrincipal | None = None,
+    ) -> JSONResponse:
+        requested_model = _validate_inference_payload(payload, require_model=True)
+        await self._catalog.ensure_fresh(self._config.accounts, self._client)
+        targets = self.resolve_targets(requested_model)
+        if not targets:
+            self._raise_exhausted(
+                requested_model=requested_model,
+                targets=[],
+                last_status=400,
+                last_error="No provider configured",
+            )
+        if self._config.server.dlp_enabled or bool(principal and principal.dlp_enabled):
+            payload, _ = redact_payload(payload, known_secrets=self._known_secrets)
+        est_tokens = max(1, estimate_request_tokens(payload, include_output=track_completion_tokens))
+        targets, reserved_pt_date, reservation_id = await self._enforce_principal_access_and_limits(
+            principal=principal,
+            targets=targets,
+            requested_model=requested_model,
+            estimated_tokens=est_tokens,
+        )
+        request_id = _request_id_from(request)
+        max_attempts = max(1, self._config.server.max_failover_attempts)
+        excluded: set[tuple[str, str]] = set()
+        last_status: int | None = None
+        last_error = ""
+        last_lease: CandidateLease | None = None
+        attempts_made = 0
+        t_start = time.perf_counter()
+        start_ns = time.time_ns()
+        reservation_settled = False
+
+        try:
+            for attempt in range(1, max_attempts + 1):
+                lease = await self._ledger.acquire_next_lease(
+                    targets=targets,
+                    config=self._config,
+                    estimated_tokens=est_tokens,
+                    excluded_pairs=excluded,
+                    routing_strategy=self._config.server.routing_strategy,
+                )
+                if lease is None:
+                    break
+                attempts_made = attempt
+                last_lease = lease
+                excluded.add((lease.account.id, lease.model))
+                try:
+                    adapter = self._registry.get_adapter(lease.account.protocol)
+                    builder = getattr(adapter, request_builder_name, None)
+                    if builder is None:
+                        raise HTTPException(
+                            status_code=501,
+                            detail={
+                                "error": {
+                                    "message": f"Provider protocol '{lease.account.protocol}' does not support {endpoint}.",
+                                    "type": "invalid_request_error",
+                                    "code": "unsupported_endpoint",
+                                }
+                            },
+                        )
+                    spec = self._spec_for_lease(lease)
+                    upstream_req = builder(payload, lease.account, spec, lease.model)
+                except BaseException:
+                    with anyio.CancelScope(shield=True):
+                        await self._ledger.release_without_commit(lease)
+                    raise
+                result, last_status, last_error = await self._execute_non_streaming_attempt(
+                    endpoint=endpoint,
+                    telemetry_name=endpoint,
+                    upstream_req=upstream_req,
+                    lease=lease,
+                    requested_model=requested_model,
+                    request_id=request_id,
+                    attempt=attempt,
+                    t_start=t_start,
+                    start_ns=start_ns,
+                    input_payload=payload.get(input_field),
+                    output_extractor=output_extractor,
+                    track_completion_tokens=track_completion_tokens,
+                    principal=principal,
+                    reservation_id=reservation_id,
+                )
+                if result is not None:
+                    reservation_settled = True
+                    return result
+
+            await self._release_principal_reservation(
+                principal,
+                pt_date=reserved_pt_date,
+                reservation_id=reservation_id,
+                rollback_request_count=(attempts_made == 0),
+            )
+            reservation_settled = True
+        except BaseException:
+            if not reservation_settled:
+                with anyio.CancelScope(shield=True):
+                    await self._release_principal_reservation(
+                        principal,
+                        pt_date=reserved_pt_date,
+                        reservation_id=reservation_id,
+                        rollback_request_count=(attempts_made == 0),
+                    )
+                    reservation_settled = True
+            raise
+
+        self._raise_exhausted(
+            requested_model=requested_model,
+            targets=targets,
+            last_status=last_status,
+            last_error=last_error,
+            last_lease=last_lease,
+            attempts_made=attempts_made,
+        )
+        raise AssertionError("unreachable")
+
+    async def handle_rerank(
+        self,
+        payload: dict[str, Any],
+        request: Request | None = None,
+        *,
+        principal: ClientPrincipal | None = None,
+    ) -> JSONResponse:
+        """Route a /v1/rerank request across eligible keys."""
+        return await self._handle_generic_json_endpoint(
+            payload,
+            endpoint="rerank",
+            request_builder_name="build_rerank_request",
+            input_field="query",
+            output_extractor=lambda data: {
+                "result_count": len(data["results"]) if isinstance(data.get("results"), list) else 0
+            },
+            track_completion_tokens=False,
+            request=request,
+            principal=principal,
+        )
+
+    async def handle_images_generations(
+        self,
+        payload: dict[str, Any],
+        request: Request | None = None,
+        *,
+        principal: ClientPrincipal | None = None,
+    ) -> JSONResponse:
+        """Route a /v1/images/generations request across eligible keys."""
+        return await self._handle_generic_json_endpoint(
+            payload,
+            endpoint="images.generations",
+            request_builder_name="build_images_request",
+            input_field="prompt",
+            output_extractor=lambda data: {
+                "image_count": len(data["data"]) if isinstance(data.get("data"), list) else 0
+            },
+            track_completion_tokens=False,
+            request=request,
+            principal=principal,
+        )
+
+    async def handle_audio_transcriptions(
+        self,
+        *,
+        model: str,
+        file_bytes: bytes,
+        filename: str,
+        content_type: str,
+        form_fields: dict[str, str],
+        request: Request | None = None,
+        principal: ClientPrincipal | None = None,
+    ) -> JSONResponse:
+        """Route a multipart /v1/audio/transcriptions upload across eligible keys."""
+        requested_model = model.strip()
+        if not requested_model:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": "Missing required form field 'model'.",
+                        "type": "invalid_request_error",
+                        "code": "invalid_request_body",
+                    }
+                },
+            )
+        await self._catalog.ensure_fresh(self._config.accounts, self._client)
+        targets = self.resolve_targets(requested_model)
+        if not targets:
+            self._raise_exhausted(
+                requested_model=requested_model,
+                targets=[],
+                last_status=400,
+                last_error="No provider configured",
+            )
+        est_tokens = max(64, int((len(file_bytes) / 16000.0) * 32.0))
+        targets, reserved_pt_date, reservation_id = await self._enforce_principal_access_and_limits(
+            principal=principal,
+            targets=targets,
+            requested_model=requested_model,
+            estimated_tokens=est_tokens,
+        )
+        request_id = _request_id_from(request)
+        max_attempts = max(1, self._config.server.max_failover_attempts)
+        excluded: set[tuple[str, str]] = set()
+        last_status: int | None = None
+        last_error = ""
+        last_lease: CandidateLease | None = None
+        attempts_made = 0
+        t_start = time.perf_counter()
+        start_ns = time.time_ns()
+        reservation_settled = False
+
+        try:
+            for attempt in range(1, max_attempts + 1):
+                lease = await self._ledger.acquire_next_lease(
+                    targets=targets,
+                    config=self._config,
+                    estimated_tokens=est_tokens,
+                    excluded_pairs=excluded,
+                    routing_strategy=self._config.server.routing_strategy,
+                )
+                if lease is None:
+                    break
+                attempts_made = attempt
+                last_lease = lease
+                excluded.add((lease.account.id, lease.model))
+                lease_settled = False
+                try:
+                    adapter = self._registry.get_adapter(lease.account.protocol)
+                    builder = getattr(adapter, "build_audio_transcription_request", None)
+                    if builder is None:
+                        await self._ledger.release_without_commit(lease)
+                        lease_settled = True
+                        raise HTTPException(
+                            status_code=501,
+                            detail={
+                                "error": {
+                                    "message": f"Protocol '{lease.account.protocol}' does not support audio transcriptions.",
+                                    "type": "invalid_request_error",
+                                    "code": "unsupported_endpoint",
+                                }
+                            },
+                        )
+                    spec = self._spec_for_lease(lease)
+                    upstream_req = builder(lease.account, spec)
+                    outbound_data = {**form_fields, "model": lease.model}
+                    outbound_files = {"file": (filename or "audio.wav", file_bytes, content_type or "application/octet-stream")}
+                    resp = await self._client.post(
+                        upstream_req.url,
+                        headers=upstream_req.headers,
+                        data=outbound_data,
+                        files=outbound_files,
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        dt_ms = (time.perf_counter() - t_start) * 1000.0
+                        with anyio.CancelScope(shield=True):
+                            await self._ledger.commit_success(lease, actual_tokens=est_tokens, latency_ms=dt_ms)
+                            await self._record_principal_tokens(principal, est_tokens, reservation_id=reservation_id)
+                            lease_settled = True
+                            reservation_settled = True
+                        return JSONResponse(content=data, status_code=200, headers=self._response_headers(lease, attempt))
+                    safe_err = self._scrub(resp.text[:500])
+                    should_retry, is_acct_wide, fail_reason = _classify_retryable_failure(resp.status_code, safe_err)
+                    if should_retry:
+                        with anyio.CancelScope(shield=True):
+                            cd = await self._ledger.mark_failure(lease, status_code=resp.status_code, error_text=safe_err, account_wide=is_acct_wide)
+                            lease_settled = True
+                        self._emit_failover(request_id=request_id, lease=lease, status_code=resp.status_code, reason=fail_reason, attempt=attempt, stream=False, cooldown_seconds=cd)
+                        last_status, last_error = resp.status_code, safe_err
+                        continue
+                    with anyio.CancelScope(shield=True):
+                        await self._ledger.release_without_commit(lease)
+                        await self._record_principal_tokens(principal, 0, reservation_id=reservation_id)
+                        lease_settled = True
+                        reservation_settled = True
+                    return JSONResponse(content=self._safe_error_json(resp), status_code=resp.status_code, headers=self._response_headers(lease, attempt))
+                except httpx.HTTPError as exc:
+                    safe_err = self._scrub(str(exc))
+                    with anyio.CancelScope(shield=True):
+                        cd = await self._ledger.mark_failure(lease, status_code=0, error_text=safe_err)
+                        lease_settled = True
+                    self._emit_failover(request_id=request_id, lease=lease, status_code=0, reason="http_error", attempt=attempt, stream=False, cooldown_seconds=cd)
+                    last_status, last_error = 503, safe_err
+                except BaseException:
+                    if not lease_settled:
+                        with anyio.CancelScope(shield=True):
+                            await self._ledger.release_without_commit(lease)
+                    raise
+            await self._release_principal_reservation(
+                principal,
+                pt_date=reserved_pt_date,
+                reservation_id=reservation_id,
+                rollback_request_count=(attempts_made == 0),
+            )
+            reservation_settled = True
+        except BaseException:
+            if not reservation_settled:
+                with anyio.CancelScope(shield=True):
+                    await self._release_principal_reservation(
+                        principal,
+                        pt_date=reserved_pt_date,
+                        reservation_id=reservation_id,
+                        rollback_request_count=(attempts_made == 0),
+                    )
+            raise
         self._raise_exhausted(
             requested_model=requested_model,
             targets=targets,

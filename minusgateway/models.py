@@ -111,6 +111,13 @@ class ServerSettings:
     metrics_enabled: bool = True
     strict_admin_telemetry: bool = False
     http_max_connections: int = 512
+    routing_strategy: str = "headroom"
+    response_cache_enabled: bool = False
+    response_cache_max_entries: int = 512
+    response_cache_ttl_seconds: float = 300.0
+    response_cache_max_entry_bytes: int = 262144
+    dlp_enabled: bool = False
+    otel_otlp_traces_endpoint: str = ""
 
 
 @dataclass(slots=True)
@@ -138,6 +145,9 @@ class GatewayConfig:
     degraded_providers: list[DegradedProvider] = field(default_factory=list)
     admin_keys: set[str] = field(default_factory=set)
     provider_model_limits: dict[tuple[str, str], ModelQuotaSpec] = field(default_factory=dict)
+    model_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    model_pricing: dict[str, Any] = field(default_factory=dict)
+    mcp_servers: dict[str, Any] = field(default_factory=dict)
 
     def spec_for(self, provider: str, model: str) -> ModelQuotaSpec:
         """Return rate-limit spec for a model or fall back to provider defaults."""

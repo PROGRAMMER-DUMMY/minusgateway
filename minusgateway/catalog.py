@@ -355,8 +355,21 @@ class ModelCatalog:
         requested_model: str,
         accounts: list[AccountSlot],
         providers: dict[str, ProviderSpec] | None = None,
+        aliases: dict[str, tuple[str, ...]] | None = None,
     ) -> list[tuple[str, str]]:
-        """Resolve a user-chosen model ID into [(provider, canonical_model_id), ...]."""
+        """Resolve a user-chosen model ID or virtual alias into [(provider, canonical_model_id), ...]."""
+        if aliases and requested_model in aliases:
+            expanded: list[tuple[str, str]] = []
+            seen_pairs: set[tuple[str, str]] = set()
+            for target_model in aliases[requested_model]:
+                if target_model == requested_model:
+                    continue
+                for pair in self.resolve(target_model, accounts, providers=providers, aliases=None):
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        expanded.append(pair)
+            return expanded
+
         available_providers = {acc.provider for acc in accounts if acc.enabled}
         if not available_providers:
             return []
@@ -489,6 +502,33 @@ class ModelCatalog:
                     spec = config.spec_for(provider, model_id)
                     fallback_entry["context_window"] = spec.context_window
                 data.append(fallback_entry)
+        if config is not None and config.model_aliases:
+            existing_ids = {str(item.get("id") or "") for item in data}
+            for alias_name, target_chain in config.model_aliases.items():
+                if alias_name in existing_ids:
+                    continue
+                resolved = self.resolve(alias_name, accounts, providers=config.providers, aliases=config.model_aliases)
+                if not resolved:
+                    continue
+                filtered_pairs, _ = filter_targets_for_acl(
+                    resolved,
+                    allowed_models=allowed_models,
+                    allowed_providers=allowed_providers,
+                    registry=self._registry,
+                )
+                if not filtered_pairs:
+                    continue
+                alias_providers = list(dict.fromkeys(p for p, _ in filtered_pairs))
+                data.append(
+                    {
+                        "id": alias_name,
+                        "object": "model",
+                        "created": 1700000000,
+                        "owned_by": "alias",
+                        "providers": alias_providers,
+                        "alias_targets": list(target_chain),
+                    }
+                )
         return {"object": "list", "data": data}
 
     def tracked_pairs(

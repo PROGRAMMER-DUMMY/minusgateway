@@ -10,6 +10,7 @@ import sqlite3
 import struct
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -952,7 +953,7 @@ async def test_v3_to_v4_migration_preserves_rows_and_adds_reservations_schema(tm
 
         ro = sqlite3.connect(db_path)
         try:
-            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == 4
+            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == quota_ledger_mod.SCHEMA_VERSION
             api_cols = {row[1] for row in ro.execute("PRAGMA table_info(api_tokens)").fetchall()}
             assert "tokens_reserved_total" in api_cols
             res_table = ro.execute(
@@ -1550,5 +1551,343 @@ async def test_cross_provider_acquire_and_peak_ewma_cold_baseline() -> None:
             assert explicit_targets == [("gemini", "models/gemini-3.5-flash-lite")]
         finally:
             ledger_cold.close()
+    finally:
+        ledger.close()
+
+
+async def test_v4_to_v5_migration_preserves_rows_and_creates_strict_tables(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "migrate_v4.db")
+    pt_date = quota_ledger_mod._pacific_date_str(time.time())
+    conn = sqlite3.connect(db_path)
+    try:
+        quota_ledger_mod.create_v2_tables_sync(conn)
+        quota_ledger_mod.create_v3_tables_and_columns_sync(conn)
+        quota_ledger_mod.create_v4_tables_and_columns_sync(conn)
+        conn.execute(
+            """
+            INSERT INTO daily_usage (provider, quota_group, model, pt_date, requests, tokens)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("gemini", "gemini-proj-0", "models/gemini-2.5-flash", pt_date, 3, 900),
+        )
+        conn.execute(
+            """
+            INSERT INTO api_tokens (
+                token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
+                ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by,
+                tokens_used_total, tokens_reserved_total, requests_used_total
+            ) VALUES (
+                'tok_v4existing', 'v4-tok', 'inference', 'long', 'mgw_live_tok_...v400',
+                'saltv4', 'hashv4', NULL, 300.0, NULL, NULL, NULL, 'bootstrap',
+                120, 10, 2
+            )
+            """
+        )
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
+    finally:
+        conn.close()
+
+    ledger = QuotaLedger(sqlite_path=db_path)
+    try:
+        tokens = await ledger.list_api_tokens()
+        assert len(tokens) == 1
+        tok = tokens[0]
+        assert tok["token_id"] == "tok_v4existing"
+        assert tok["tokens_used_total"] == 120
+        assert tok["tokens_reserved_total"] == 10
+        assert tok["requests_used_total"] == 2
+        assert tok["max_usd_budget"] is None
+        assert tok["cost_usd_used_total"] == 0.0
+        assert tok["cost_usd_reserved_total"] == 0.0
+
+        snap = await ledger.snapshot(_make_config(_make_gemini_accounts(1), sqlite_path=db_path))
+        assert snap["accounts"][0]["models"]["models/gemini-2.5-flash"]["rpd_used"] == 3
+        assert snap["accounts"][0]["models"]["models/gemini-2.5-flash"]["daily_tokens_used"] == 900
+
+        ro = sqlite3.connect(db_path)
+        try:
+            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == 5
+            assert quota_ledger_mod.SCHEMA_VERSION == 5
+            api_cols = {row[1] for row in ro.execute("PRAGMA table_info(api_tokens)").fetchall()}
+            assert {"max_usd_budget", "cost_usd_used_total", "cost_usd_reserved_total"} <= api_cols
+            daily_cols = {row[1] for row in ro.execute("PRAGMA table_info(daily_usage)").fetchall()}
+            assert "cost_usd" in daily_cols
+            daily_row = ro.execute(
+                "SELECT cost_usd FROM daily_usage WHERE quota_group = 'gemini-proj-0'"
+            ).fetchone()
+            assert float(daily_row[0]) == 0.0
+            for tbl in ("admin_audit_log", "batch_jobs"):
+                row = ro.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                    (tbl,),
+                ).fetchone()
+                assert row is not None
+                assert "STRICT" in str(row[0])
+        finally:
+            ro.close()
+    finally:
+        ledger.close()
+
+
+async def test_strict_priority_vs_headroom_routing_strategy() -> None:
+    accounts = [
+        AccountSlot(
+            id="gemini-p1",
+            provider="gemini",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            api_key="AIzaPrioOneKey",
+            quota_group="gemini-proj-p1",
+            priority=1,
+        ),
+        AccountSlot(
+            id="gemini-p5",
+            provider="gemini",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+            api_key="AIzaPrioFiveKey",
+            quota_group="gemini-proj-p5",
+            priority=5,
+        ),
+    ]
+    cfg = _make_config(accounts)
+    targets = [("gemini", "models/gemini-3.5-flash-lite")]
+    ledger = QuotaLedger(sqlite_path=":memory:")
+    try:
+        first = await ledger.acquire_next_lease(
+            targets=targets, config=cfg, estimated_tokens=100, routing_strategy="strict_priority"
+        )
+        assert first is not None and first.account.id == "gemini-p1"
+
+        # Under strict_priority, priority=1 still beats idle priority=5 despite in_flight=1.
+        second_strict = await ledger.acquire_next_lease(
+            targets=targets, config=cfg, estimated_tokens=100, routing_strategy="strict_priority"
+        )
+        assert second_strict is not None and second_strict.account.id == "gemini-p1"
+
+        # Under default headroom, idle priority=5 beats busy priority=1.
+        third_headroom = await ledger.acquire_next_lease(
+            targets=targets, config=cfg, estimated_tokens=100
+        )
+        assert third_headroom is not None and third_headroom.account.id == "gemini-p5"
+
+        with pytest.raises(ValueError, match="routing_strategy"):
+            await ledger.acquire_next_lease(
+                targets=targets, config=cfg, estimated_tokens=100, routing_strategy="random"
+            )
+    finally:
+        ledger.close()
+
+
+async def test_cost_usd_tracking_and_max_usd_budget_enforcement() -> None:
+    cfg = _make_config(_make_gemini_accounts(1))
+    ledger = QuotaLedger(sqlite_path=":memory:")
+    try:
+        lease = await ledger.acquire_next_lease(
+            targets=[("gemini", "models/gemini-3.5-flash-lite")],
+            config=cfg,
+            estimated_tokens=100,
+        )
+        assert lease is not None
+        await ledger.commit_success(lease, actual_tokens=120, cost_usd=0.0125)
+        cost_row = ledger._executor.submit(
+            lambda: ledger._conn.execute(
+                "SELECT cost_usd FROM daily_usage WHERE quota_group = 'gemini-proj-0'"
+            ).fetchone()
+        ).result()
+        assert abs(float(cost_row[0]) - 0.0125) < 1e-9
+
+        with pytest.raises(ValueError, match="max_usd_budget"):
+            await ledger.create_api_token(
+                name="bad-budget",
+                role="inference",
+                lifetime_kind="short",
+                ttl_seconds=300,
+                max_usd_budget=-0.5,
+            )
+
+        tok = await ledger.create_api_token(
+            name="usd-capped",
+            role="inference",
+            lifetime_kind="short",
+            ttl_seconds=300,
+            max_usd_budget=0.05,
+        )
+        assert tok["max_usd_budget"] == 0.05
+        assert tok["cost_usd_used_total"] == 0.0
+        assert tok["cost_usd_reserved_total"] == 0.0
+        assert "max_usd_budget" not in tok["_auth_record"]
+
+        # Standard ClientPrincipal without max_usd_budget attribute still enforces DB column.
+        principal = ClientPrincipal(key_id=tok["token_id"], role="inference")
+        ok1, info1 = await ledger.check_and_reserve_client_token(principal=principal, estimated_tokens=10)
+        assert ok1 is True and info1 is not None
+
+        await ledger.record_client_token_usage(
+            token_id=tok["token_id"],
+            total_tokens=0,
+            cost_usd=0.05,
+        )
+        rows = {r["token_id"]: r for r in await ledger.list_api_tokens()}
+        assert abs(rows[tok["token_id"]]["cost_usd_used_total"] - 0.05) < 1e-9
+
+        ok2, err2 = await ledger.check_and_reserve_client_token(principal=principal, estimated_tokens=10)
+        assert ok2 is False
+        assert err2 is not None
+        assert err2["code"] == "budget_exhausted"
+        assert err2["status"] == 429
+
+        # Principal carrying max_usd_budget attribute directly also enforces when DB column is NULL.
+        tok_no_db_cap = await ledger.create_api_token(
+            name="usd-principal-cap",
+            role="inference",
+            lifetime_kind="short",
+            ttl_seconds=300,
+        )
+        await ledger.record_client_token_usage(
+            token_id=tok_no_db_cap["token_id"],
+            total_tokens=50,
+            cost_usd=0.02,
+        )
+        principal_with_attr = SimpleNamespace(
+            key_id=tok_no_db_cap["token_id"],
+            role="inference",
+            rpm_limit=None,
+            rpd_limit=None,
+            max_tokens_budget=None,
+            max_usd_budget=0.02,
+        )
+        ok3, err3 = await ledger.check_and_reserve_client_token(
+            principal=principal_with_attr, estimated_tokens=10
+        )
+        assert ok3 is False
+        assert err3 is not None and err3["code"] == "budget_exhausted"
+    finally:
+        ledger.close()
+
+
+async def test_admin_audit_log_chain_scrubbing_and_tamper_detection() -> None:
+    hmac_key = b"test-audit-hmac-key"
+    ledger = QuotaLedger(sqlite_path=":memory:")
+    try:
+        e1 = await ledger.record_admin_audit(
+            actor="admin-1",
+            action="token.create",
+            target="tok_abc",
+            detail={"api_key": "sk-secret-value-123456", "note": "AIzaSecretLeak99999"},
+            known_secrets=("custom-super-secret",),
+            hmac_key=hmac_key,
+        )
+        e2 = await ledger.record_admin_audit(
+            actor="admin-1",
+            action="slot.disable",
+            target="gemini-0",
+            detail={"enabled": False, "raw": "custom-super-secret"},
+            known_secrets=("custom-super-secret",),
+            hmac_key=hmac_key,
+        )
+        assert e1["prev_hash"] == quota_ledger_mod.GENESIS_HASH
+        assert e2["prev_hash"] == e1["entry_hash"]
+        assert "sk-secret-value-123456" not in e1["detail_json"]
+        assert "AIzaSecretLeak99999" not in e1["detail_json"]
+        assert "custom-super-secret" not in e2["detail_json"]
+
+        listed = await ledger.list_admin_audit(limit=10)
+        assert [row["id"] for row in listed] == [e2["id"], e1["id"]]
+
+        verified = await ledger.verify_admin_audit_chain(hmac_key=hmac_key)
+        assert verified == {"valid": True, "checked": 2, "failing_index": None}
+
+        wrong_key = await ledger.verify_admin_audit_chain(hmac_key=b"wrong-key")
+        assert wrong_key["valid"] is False
+        assert wrong_key["failing_index"] == 0
+
+        # Tamper with second entry directly in SQLite and verify detection at index 1.
+        ledger._executor.submit(
+            lambda: ledger._conn.execute(
+                "UPDATE admin_audit_log SET target = 'gemini-tampered' WHERE id = ?",
+                (e2["id"],),
+            )
+        ).result()
+        tampered = await ledger.verify_admin_audit_chain(hmac_key=hmac_key)
+        assert tampered == {"valid": False, "checked": 2, "failing_index": 1}
+    finally:
+        ledger.close()
+
+
+async def test_batch_jobs_crud_and_snapshot_failure_reason() -> None:
+    ledger = QuotaLedger(sqlite_path=":memory:")
+    try:
+        assert await ledger.get_batch_job("batch_missing") is None
+        assert (
+            await ledger.update_batch_job("batch_missing", status="failed", error_text="nope")
+        ) is None
+
+        created = await ledger.create_batch_job(
+            batch_id="batch_001",
+            endpoint="/v1/chat/completions",
+            model="models/gemini-3.5-flash-lite",
+            requests=[{"custom_id": "r1"}, {"custom_id": "r2"}],
+            created_by="tok_admin01",
+        )
+        assert created["status"] == "queued"
+        assert created["total_requests"] == 2
+        assert created["completed_requests"] == 0
+        assert created["failed_requests"] == 0
+        assert created["completed_at"] is None
+
+        updated = await ledger.update_batch_job(
+            "batch_001",
+            status="completed",
+            results=[{"custom_id": "r1", "status": 200}, {"custom_id": "r2", "status": 500}],
+            completed_requests=1,
+            failed_requests=1,
+            error_text="1 failed",
+            completed=True,
+        )
+        assert updated is not None
+        assert updated["status"] == "completed"
+        assert updated["completed_requests"] == 1
+        assert updated["failed_requests"] == 1
+        assert updated["error_text"] == "1 failed"
+        assert updated["completed_at"] is not None
+        assert len(updated["results"]) == 2
+
+        fetched = await ledger.get_batch_job("batch_001")
+        assert fetched is not None and fetched["batch_id"] == "batch_001"
+        listed = await ledger.list_batch_jobs(limit=10)
+        assert [item["batch_id"] for item in listed] == ["batch_001"]
+
+        # Verify snapshot exposes last_status_code and last_failure_reason for degraded 403/404 buckets.
+        cfg = _make_config(_make_gemini_accounts(1))
+        lease_403 = await ledger.acquire_next_lease(
+            targets=[("gemini", "models/gemini-3.5-flash-lite")],
+            config=cfg,
+            estimated_tokens=50,
+        )
+        assert lease_403 is not None
+        await ledger.mark_failure(
+            lease_403,
+            status_code=403,
+            error_text="Please accept the community license model agreement.",
+        )
+        lease_404 = await ledger.acquire_next_lease(
+            targets=[("gemini", "models/gemini-4-hydrogen")],
+            config=cfg,
+            estimated_tokens=50,
+        )
+        assert lease_404 is not None
+        await ledger.mark_failure(
+            lease_404,
+            status_code=404,
+            error_text="This model is no longer available to new users.",
+        )
+
+        snap = await ledger.snapshot(cfg)
+        m403 = snap["accounts"][0]["models"]["models/gemini-3.5-flash-lite"]
+        assert m403["last_status_code"] == 403
+        assert m403["last_failure_reason"] == "model_access_403"
+        m404 = snap["accounts"][0]["models"]["models/gemini-4-hydrogen"]
+        assert m404["last_status_code"] == 404
+        assert m404["last_failure_reason"] == "model_unavailable_404"
     finally:
         ledger.close()

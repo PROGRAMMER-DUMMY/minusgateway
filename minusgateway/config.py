@@ -10,12 +10,14 @@ from typing import Any
 import yaml
 
 from minusgateway.env_parser import extract_admin_keys, extract_client_keys, merge_env, resolve_accounts
+from minusgateway.mcp_proxy import McpProxy, McpServerSpec
 from minusgateway.models import (
     GatewayConfig,
     LangfuseSettings,
     ModelQuotaSpec,
     ServerSettings,
 )
+from minusgateway.pricing import ModelPriceSpec
 from minusgateway.providers.registry import (
     NVIDIA_MODEL_PREFIXES,
     ProviderRegistry,
@@ -116,6 +118,16 @@ def _parse_optional_bool(raw: str | None) -> bool | None:
 
 def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str]) -> ServerSettings:
     strict_env = _parse_optional_bool(env_map.get("GATEWAY_STRICT_ADMIN_TELEMETRY"))
+    cache_env = _parse_optional_bool(env_map.get("GATEWAY_RESPONSE_CACHE_ENABLED"))
+    dlp_env = _parse_optional_bool(env_map.get("GATEWAY_DLP_ENABLED"))
+    strategy_raw = (env_map.get("GATEWAY_ROUTING_STRATEGY") or "").strip().lower()
+    if strategy_raw and strategy_raw not in ("headroom", "strict_priority"):
+        raise ValueError(
+            f"Invalid GATEWAY_ROUTING_STRATEGY '{strategy_raw}'; expected 'headroom' or 'strict_priority'."
+        )
+    otlp_endpoint = (
+        env_map.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or server_yaml.otel_otlp_traces_endpoint or ""
+    ).strip()
     max_conn_raw = env_map.get("GATEWAY_HTTP_MAX_CONNECTIONS")
     if max_conn_raw is not None and max_conn_raw.strip():
         http_max_connections = int(max_conn_raw.strip())
@@ -123,9 +135,18 @@ def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str
             raise ValueError("GATEWAY_HTTP_MAX_CONNECTIONS must be at least 1.")
     else:
         http_max_connections = server_yaml.http_max_connections
+    port = int(env_map.get("GATEWAY_PORT") or server_yaml.port)
+    allowed_cidrs = tuple(server_yaml.allowed_local_cidrs)
+    if otlp_endpoint:
+        otlp_endpoint = validate_provider_url(
+            otlp_endpoint,
+            allow_local=server_yaml.allow_local_providers,
+            gateway_port=port,
+            allowed_cidrs=allowed_cidrs,
+        )
     return ServerSettings(
         host=env_map.get("GATEWAY_HOST") or server_yaml.host,
-        port=int(env_map.get("GATEWAY_PORT") or server_yaml.port),
+        port=port,
         sqlite_path=env_map.get("GATEWAY_SQLITE_PATH") or server_yaml.sqlite_path,
         request_timeout_seconds=server_yaml.request_timeout_seconds,
         stream_total_timeout_seconds=server_yaml.stream_total_timeout_seconds,
@@ -135,12 +156,21 @@ def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str
         max_request_body_bytes=server_yaml.max_request_body_bytes,
         cors_origins=tuple(server_yaml.cors_origins),
         allow_local_providers=server_yaml.allow_local_providers,
-        allowed_local_cidrs=tuple(server_yaml.allowed_local_cidrs),
+        allowed_local_cidrs=allowed_cidrs,
         metrics_enabled=server_yaml.metrics_enabled,
         strict_admin_telemetry=(
             strict_env if strict_env is not None else server_yaml.strict_admin_telemetry
         ),
         http_max_connections=http_max_connections,
+        routing_strategy=strategy_raw or server_yaml.routing_strategy,
+        response_cache_enabled=(
+            cache_env if cache_env is not None else server_yaml.response_cache_enabled
+        ),
+        response_cache_max_entries=server_yaml.response_cache_max_entries,
+        response_cache_ttl_seconds=server_yaml.response_cache_ttl_seconds,
+        response_cache_max_entry_bytes=server_yaml.response_cache_max_entry_bytes,
+        dlp_enabled=dlp_env if dlp_env is not None else server_yaml.dlp_enabled,
+        otel_otlp_traces_endpoint=otlp_endpoint,
     )
 
 
@@ -223,6 +253,33 @@ def load_config(
     accounts, degraded_providers = resolve_accounts(env_map, registry=registry, server=server)
     provider_defaults = build_provider_defaults(raw_yaml.get("provider_defaults"), registry=registry)
     model_limits = build_model_limits(raw_yaml.get("model_limits"))
+    model_aliases = {
+        alias: tuple(targets)
+        for alias, targets in yaml_schema.model_aliases.items()
+    }
+    model_pricing = {
+        key: ModelPriceSpec(
+            input_per_1m=spec.input_per_1m,
+            output_per_1m=spec.output_per_1m,
+            cached_input_per_1m=spec.cached_input_per_1m,
+        )
+        for key, spec in yaml_schema.model_pricing.items()
+    }
+    mcp_servers: dict[str, McpServerSpec] = {}
+    if yaml_schema.mcp_servers:
+        for slug, item in yaml_schema.mcp_servers.items():
+            mcp_servers[slug] = McpServerSpec(
+                slug=slug,
+                url=item.url,
+                auth_env_var=item.auth_env_var,
+                allow_local=item.allow_local or server.allow_local_providers,
+                allowed_tools=tuple(item.allowed_tools),
+            )
+        McpProxy(
+            list(mcp_servers.values()),
+            allowed_cidrs=server.allowed_local_cidrs,
+            gateway_port=server.port,
+        )
 
     return GatewayConfig(
         server=server,
@@ -234,4 +291,7 @@ def load_config(
         langfuse=langfuse,
         providers=registry.specs_dict(),
         degraded_providers=degraded_providers,
+        model_aliases=model_aliases,
+        model_pricing=model_pricing,
+        mcp_servers=mcp_servers,
     )

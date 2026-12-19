@@ -162,3 +162,45 @@ class OpenAICompatAdapter:
         headers.setdefault("Content-Type", "application/json")
         url = f"{slot.base_url.rstrip('/')}/embeddings"
         return UpstreamRequest(method="POST", url=url, headers=headers, json_body=out)
+
+    def build_rerank_request(
+        self,
+        payload: dict[str, Any],
+        slot: AccountSlot,
+        spec: ProviderSpec,
+        canonical_model: str,
+    ) -> UpstreamRequest:
+        """Construct POST /rerank request with payload sanitization."""
+        out = _sanitize_payload(payload, spec)
+        out["model"] = canonical_model
+
+        headers = self.build_headers(slot, spec)
+        headers.setdefault("Content-Type", "application/json")
+        url = f"{slot.base_url.rstrip('/')}/rerank"
+        return UpstreamRequest(method="POST", url=url, headers=headers, json_body=out)
+
+    def build_images_request(
+        self,
+        payload: dict[str, Any],
+        slot: AccountSlot,
+        spec: ProviderSpec,
+        canonical_model: str,
+    ) -> UpstreamRequest:
+        """Construct POST /images/generations request with payload sanitization."""
+        out = _sanitize_payload(payload, spec)
+        out["model"] = canonical_model
+
+        headers = self.build_headers(slot, spec)
+        headers.setdefault("Content-Type", "application/json")
+        url = f"{slot.base_url.rstrip('/')}/images/generations"
+        return UpstreamRequest(method="POST", url=url, headers=headers, json_body=out)
+
+    def build_audio_transcription_request(
+        self,
+        slot: AccountSlot,
+        spec: ProviderSpec,
+    ) -> UpstreamRequest:
+        """Construct POST /audio/transcriptions metadata/headers for multipart upload forwarding."""
+        headers = self.build_headers(slot, spec)
+        url = f"{slot.base_url.rstrip('/')}/audio/transcriptions"
+        return UpstreamRequest(method="POST", url=url, headers=headers, json_body=None)

@@ -48,6 +48,9 @@ providers:
       tpm: 250000
       rpd: 1000
       context_window: 131072
+  bedrock:
+    # Disabled because Bedrock is not in active use; prevents AWS_BEARER_TOKEN_BEDROCK auto-activation.
+    env_vars: []
 
 # Default per-key rate limits when a catalog model has no explicit entry below.
 provider_defaults:

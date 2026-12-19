@@ -10,7 +10,6 @@ import json
 import math
 import os
 import random
-import re
 import secrets
 import socket
 import sqlite3
@@ -27,11 +26,23 @@ from typing import Any, TypeVar
 from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from minusgateway.audit_log import (
+    GENESIS_HASH,
+    prepare_audit_record,
+    verify_audit_chain,
+)
+from minusgateway.db_schema import (
+    SCHEMA_VERSION as SCHEMA_VERSION,
+    create_v2_tables_sync as create_v2_tables_sync,
+    create_v3_tables_and_columns_sync as create_v3_tables_and_columns_sync,
+    create_v4_tables_and_columns_sync as create_v4_tables_and_columns_sync,
+    create_v5_tables_and_columns_sync as create_v5_tables_and_columns_sync,
+    migrate_and_create_schema_sync as migrate_and_create_schema_sync,
+)
 from minusgateway.events import GatewayEventBus
 from minusgateway.models import AccountSlot, GatewayConfig, ModelQuotaSpec
 from minusgateway.providers.registry import (
     BUILTIN_PROVIDER_SPECS,
-    NVIDIA_MODEL_PREFIXES,
     ProviderRegistry,
     resolve_provider_alias,
 )
@@ -60,7 +71,6 @@ from minusgateway.token_estimation import (
 
 _T = TypeVar("_T")
 
-SCHEMA_VERSION = 4
 GCRA_PERIOD_SECONDS = 60.0
 GCRA_BURST_TOLERANCE_SECONDS = 60.0
 GCRA_EPSILON_SECONDS = 1e-6
@@ -87,8 +97,6 @@ _PER_ACCOUNT_MODEL_404_MARKERS = (
     "not found for account",
     "specified function in account",
 )
-
-_PROJECT_GROUP_RE = re.compile(r"^([a-z0-9_-]+?)-proj-\d+$", re.IGNORECASE)
 
 
 def is_model_scoped_403(error_text: str) -> bool:
@@ -194,39 +202,24 @@ def parse_retry_after(
     return max(0.0, delta)
 
 
-def _infer_legacy_provider(quota_group: str, model: str) -> str:
-    lower_model = model.lower()
-    lower_group = quota_group.lower()
-    if lower_model.startswith("models/") or lower_model.startswith(("gemini-", "gemma-")):
-        return "gemini"
-    if lower_model.startswith(NVIDIA_MODEL_PREFIXES):
-        return "nvidia"
-    if lower_model.endswith(":free"):
-        return "openrouter"
-    match = _PROJECT_GROUP_RE.match(lower_group)
-    if match:
-        return match.group(1)
-    if lower_group.startswith("gemini"):
-        return "gemini"
-    if lower_group.startswith("nvidia"):
-        return "nvidia"
-    if lower_group.startswith("opencode"):
-        return "opencode"
-    if lower_group.startswith("openrouter"):
-        return "openrouter"
-    return "unknown"
+def _safe_nonneg_cost(value: float | int | None) -> float:
+    if value is None or isinstance(value, bool):
+        return 0.0
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return val
 
 
-def _parse_legacy_cooldown_status(reason: str) -> int:
-    if reason.startswith("auth_"):
-        suffix = reason[5:]
-        if suffix.isdigit():
-            return int(suffix)
-    if reason.startswith("upstream_"):
-        suffix = reason[9:]
-        if suffix.isdigit():
-            return int(suffix)
-    return 429
+def _validate_max_usd_budget(value: float | int | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("max_usd_budget must be a non-negative finite number or None.")
+    budget = float(value)
+    if not math.isfinite(budget) or budget < 0.0:
+        raise ValueError("max_usd_budget must be a non-negative finite number or None.")
+    return budget
 
 
 def _full_jitter_backoff_seconds(
@@ -278,6 +271,9 @@ _API_TOKEN_PUBLIC_COLUMN_NAMES: tuple[str, ...] = (
     "rpm_limit",
     "rpd_limit",
     "max_tokens_budget",
+    "max_usd_budget",
+    "cost_usd_used_total",
+    "cost_usd_reserved_total",
     "tokens_used_total",
     "tokens_reserved_total",
     "requests_used_total",
@@ -330,6 +326,39 @@ def _decode_json_dict(raw: Any) -> dict[str, Any] | None:
     return None
 
 
+def _decode_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return list(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            loaded = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(loaded, list):
+            return loaded
+    return []
+
+
+def _serialize_batch_job_row(row: sqlite3.Row) -> dict[str, Any]:
+    completed_at_raw = row["completed_at"]
+    return {
+        "batch_id": str(row["batch_id"]),
+        "endpoint": str(row["endpoint"]),
+        "model": str(row["model"]),
+        "status": str(row["status"]),
+        "requests": _decode_json_list(row["requests_json"]),
+        "results": _decode_json_list(row["results_json"]),
+        "error_text": str(row["error_text"] or ""),
+        "created_by": str(row["created_by"] or ""),
+        "created_at": float(row["created_at"]),
+        "updated_at": float(row["updated_at"]),
+        "completed_at": float(completed_at_raw) if completed_at_raw is not None else None,
+        "total_requests": int(row["total_requests"] or 0),
+        "completed_requests": int(row["completed_requests"] or 0),
+        "failed_requests": int(row["failed_requests"] or 0),
+    }
+
+
 def _row_value(row: sqlite3.Row | dict[str, Any], key: str, default: Any = None) -> Any:
     if isinstance(row, dict):
         return row.get(key, default)
@@ -363,6 +392,9 @@ def serialize_token_row(
     rpm_raw = _row_value(row, "rpm_limit")
     rpd_raw = _row_value(row, "rpd_limit")
     budget_raw = _row_value(row, "max_tokens_budget")
+    max_usd_raw = _row_value(row, "max_usd_budget")
+    cost_used_raw = _row_value(row, "cost_usd_used_total", 0.0)
+    cost_reserved_raw = _row_value(row, "cost_usd_reserved_total", 0.0)
     tokens_used_raw = _row_value(row, "tokens_used_total", 0)
     tokens_reserved_raw = _row_value(row, "tokens_reserved_total", 0)
     reqs_used_raw = _row_value(row, "requests_used_total", 0)
@@ -387,6 +419,9 @@ def serialize_token_row(
         "rpm_limit": int(rpm_raw) if rpm_raw is not None else None,
         "rpd_limit": int(rpd_raw) if rpd_raw is not None else None,
         "max_tokens_budget": int(budget_raw) if budget_raw is not None else None,
+        "max_usd_budget": float(max_usd_raw) if max_usd_raw is not None else None,
+        "cost_usd_used_total": float(cost_used_raw or 0.0),
+        "cost_usd_reserved_total": float(cost_reserved_raw or 0.0),
         "tokens_used_total": int(tokens_used_raw or 0),
         "tokens_reserved_total": int(tokens_reserved_raw or 0),
         "requests_used_total": int(reqs_used_raw or 0),
@@ -508,349 +543,9 @@ class QuotaLedger:
             conn.execute("PRAGMA journal_size_limit = 67108864")
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA temp_store = MEMORY")
-        self._migrate_and_create_schema_sync(conn)
+        migrate_and_create_schema_sync(conn)
         self._refresh_reap_watermarks_sync(conn)
         return conn
-
-    def _create_v2_tables_sync(self, conn: sqlite3.Connection) -> None:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS gcra_state (
-                provider TEXT NOT NULL,
-                quota_group TEXT NOT NULL,
-                model TEXT NOT NULL,
-                rpm_tat REAL NOT NULL DEFAULT 0.0,
-                tpm_tat REAL NOT NULL DEFAULT 0.0,
-                last_used_at REAL NOT NULL DEFAULT 0.0,
-                updated_at REAL NOT NULL DEFAULT 0.0,
-                PRIMARY KEY (provider, quota_group, model)
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS daily_usage (
-                provider TEXT NOT NULL,
-                quota_group TEXT NOT NULL,
-                model TEXT NOT NULL,
-                pt_date TEXT NOT NULL,
-                requests INTEGER NOT NULL DEFAULT 0,
-                tokens INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (provider, quota_group, model, pt_date)
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS inflight_leases (
-                lease_id TEXT PRIMARY KEY,
-                provider TEXT NOT NULL,
-                quota_group TEXT NOT NULL,
-                model TEXT NOT NULL,
-                account_id TEXT NOT NULL,
-                worker_id TEXT NOT NULL,
-                pid INTEGER NOT NULL,
-                estimated_tokens INTEGER NOT NULL,
-                acquired_at REAL NOT NULL,
-                heartbeat_at REAL NOT NULL,
-                expires_at REAL NOT NULL
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_inflight_bucket
-            ON inflight_leases (provider, quota_group, model)
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_inflight_expires
-            ON inflight_leases (expires_at)
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS circuit_breakers (
-                provider TEXT NOT NULL,
-                quota_group TEXT NOT NULL,
-                model TEXT NOT NULL,
-                state TEXT NOT NULL CHECK(state IN ('CLOSED', 'OPEN', 'HALF_OPEN')),
-                consecutive_failures INTEGER NOT NULL DEFAULT 0,
-                open_until REAL NOT NULL DEFAULT 0.0,
-                opened_at REAL NOT NULL DEFAULT 0.0,
-                last_failure_at REAL NOT NULL DEFAULT 0.0,
-                last_status_code INTEGER NOT NULL DEFAULT 0,
-                reason TEXT NOT NULL DEFAULT '',
-                probe_lease_id TEXT,
-                probe_expires_at REAL,
-                half_open_successes INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (provider, quota_group, model)
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_circuit_breakers_half_open
-            ON circuit_breakers (probe_expires_at)
-            WHERE state = 'HALF_OPEN'
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS account_cooldowns (
-                provider TEXT NOT NULL,
-                quota_group TEXT NOT NULL,
-                open_until REAL NOT NULL,
-                reason TEXT NOT NULL,
-                PRIMARY KEY (provider, quota_group)
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS api_tokens (
-                token_id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                role TEXT NOT NULL CHECK(role IN ('inference', 'admin')),
-                lifetime_kind TEXT NOT NULL CHECK(lifetime_kind IN ('short', 'long')),
-                token_prefix TEXT NOT NULL,
-                salt TEXT NOT NULL,
-                token_hash TEXT NOT NULL,
-                ttl_seconds INTEGER,
-                created_at REAL NOT NULL,
-                expires_at REAL,
-                revoked_at REAL,
-                last_used_at REAL,
-                created_by TEXT NOT NULL,
-                allowed_models_json TEXT,
-                allowed_providers_json TEXT,
-                rpm_limit INTEGER,
-                rpd_limit INTEGER,
-                max_tokens_budget INTEGER,
-                tokens_used_total INTEGER NOT NULL DEFAULT 0,
-                tokens_reserved_total INTEGER NOT NULL DEFAULT 0,
-                requests_used_total INTEGER NOT NULL DEFAULT 0,
-                metadata_json TEXT
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_api_tokens_created
-            ON api_tokens (created_at DESC)
-            """
-        )
-
-    def _create_v3_tables_and_columns_sync(self, conn: sqlite3.Connection) -> None:
-        token_cols = self._table_columns(conn, "api_tokens")
-        alter_defs = (
-            ("allowed_models_json", "TEXT"),
-            ("allowed_providers_json", "TEXT"),
-            ("rpm_limit", "INTEGER"),
-            ("rpd_limit", "INTEGER"),
-            ("max_tokens_budget", "INTEGER"),
-            ("tokens_used_total", "INTEGER NOT NULL DEFAULT 0"),
-            ("requests_used_total", "INTEGER NOT NULL DEFAULT 0"),
-            ("metadata_json", "TEXT"),
-        )
-        for col_name, col_def in alter_defs:
-            if col_name not in token_cols:
-                conn.execute(f"ALTER TABLE api_tokens ADD COLUMN {col_name} {col_def}")
-
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS client_token_usage (
-                token_id TEXT NOT NULL,
-                pt_date TEXT NOT NULL,
-                requests INTEGER NOT NULL DEFAULT 0,
-                tokens INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY (token_id, pt_date)
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS client_token_gcra (
-                token_id TEXT PRIMARY KEY,
-                rpm_tat REAL NOT NULL DEFAULT 0.0,
-                updated_at REAL NOT NULL DEFAULT 0.0
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS slot_overrides (
-                account_id TEXT PRIMARY KEY,
-                enabled INTEGER,
-                priority INTEGER,
-                updated_at REAL NOT NULL DEFAULT 0.0
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS limit_overrides (
-                scope_key TEXT PRIMARY KEY,
-                provider TEXT NOT NULL,
-                model TEXT NOT NULL DEFAULT '',
-                rpm INTEGER,
-                tpm INTEGER,
-                rpd INTEGER,
-                updated_at REAL NOT NULL DEFAULT 0.0
-            ) STRICT
-            """
-        )
-
-    def _create_v4_tables_and_columns_sync(self, conn: sqlite3.Connection) -> None:
-        token_cols = self._table_columns(conn, "api_tokens")
-        if "tokens_reserved_total" not in token_cols:
-            conn.execute(
-                "ALTER TABLE api_tokens ADD COLUMN tokens_reserved_total INTEGER NOT NULL DEFAULT 0"
-            )
-
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS client_token_reservations (
-                reservation_id TEXT PRIMARY KEY,
-                token_id TEXT NOT NULL,
-                estimated_tokens INTEGER NOT NULL,
-                expires_at REAL NOT NULL
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_client_token_res_expires
-            ON client_token_reservations (expires_at)
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS reaped_leases (
-                lease_id TEXT PRIMARY KEY,
-                reaped_at REAL NOT NULL
-            ) STRICT
-            """
-        )
-        conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_reaped_leases_at
-            ON reaped_leases (reaped_at)
-            """
-        )
-
-    def _table_exists(self, conn: sqlite3.Connection, table_name: str) -> bool:
-        row = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-            (table_name,),
-        ).fetchone()
-        return row is not None
-
-    def _table_columns(self, conn: sqlite3.Connection, table_name: str) -> set[str]:
-        rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
-        return {str(row["name"]) for row in rows}
-
-    def _migrate_and_create_schema_sync(self, conn: sqlite3.Connection) -> None:
-        user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if user_version >= SCHEMA_VERSION:
-            self._create_v2_tables_sync(conn)
-            self._create_v3_tables_and_columns_sync(conn)
-            self._create_v4_tables_and_columns_sync(conn)
-            return
-
-        now_ts = time.time()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            legacy_daily_rows: list[tuple[str, str, str, str, int, int]] = []
-            legacy_cooldowns: list[tuple[str, str, str, float, str]] = []
-            if user_version < 2:
-                if self._table_exists(conn, "daily_usage"):
-                    cols = self._table_columns(conn, "daily_usage")
-                    has_provider = "provider" in cols
-                    rows = conn.execute("SELECT * FROM daily_usage").fetchall()
-                    for row in rows:
-                        qgroup = str(row["quota_group"])
-                        model = str(row["model"])
-                        prov = str(row["provider"]) if has_provider else _infer_legacy_provider(qgroup, model)
-                        legacy_daily_rows.append(
-                            (
-                                prov,
-                                qgroup,
-                                model,
-                                str(row["pt_date"]),
-                                int(row["requests"] or 0),
-                                int(row["tokens"] or 0),
-                            )
-                        )
-                    conn.execute("DROP TABLE daily_usage")
-
-                if self._table_exists(conn, "cooldowns"):
-                    cols = self._table_columns(conn, "cooldowns")
-                    has_provider = "provider" in cols
-                    rows = conn.execute("SELECT * FROM cooldowns").fetchall()
-                    for row in rows:
-                        qgroup = str(row["quota_group"])
-                        model = str(row["model"])
-                        prov = str(row["provider"]) if has_provider else _infer_legacy_provider(qgroup, model)
-                        until = float(row["cooldown_until"])
-                        if until > now_ts:
-                            legacy_cooldowns.append((prov, qgroup, model, until, str(row["reason"])))
-                    conn.execute("DROP TABLE cooldowns")
-
-            self._create_v2_tables_sync(conn)
-            self._create_v3_tables_and_columns_sync(conn)
-            self._create_v4_tables_and_columns_sync(conn)
-
-            for prov, qgroup, model, pt_date, reqs, toks in legacy_daily_rows:
-                conn.execute(
-                    """
-                    INSERT INTO daily_usage (provider, quota_group, model, pt_date, requests, tokens)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(provider, quota_group, model, pt_date)
-                    DO UPDATE SET
-                        requests = requests + excluded.requests,
-                        tokens = tokens + excluded.tokens
-                    """,
-                    (prov, qgroup, model, pt_date, reqs, toks),
-                )
-
-            for prov, qgroup, model, until, reason in legacy_cooldowns:
-                status_code = _parse_legacy_cooldown_status(reason)
-                conn.execute(
-                    """
-                    INSERT INTO circuit_breakers (
-                        provider, quota_group, model, state, consecutive_failures,
-                        open_until, opened_at, last_failure_at, last_status_code,
-                        reason, probe_lease_id, probe_expires_at, half_open_successes
-                    )
-                    VALUES (?, ?, ?, 'OPEN', 1, ?, ?, ?, ?, ?, NULL, NULL, 0)
-                    ON CONFLICT(provider, quota_group, model)
-                    DO UPDATE SET
-                        state = 'OPEN',
-                        open_until = MAX(open_until, excluded.open_until),
-                        reason = excluded.reason
-                    """,
-                    (prov, qgroup, model, until, now_ts, now_ts, status_code, reason),
-                )
-                if reason.startswith("auth_"):
-                    conn.execute(
-                        """
-                        INSERT INTO account_cooldowns (provider, quota_group, open_until, reason)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(provider, quota_group)
-                        DO UPDATE SET open_until = MAX(open_until, excluded.open_until), reason = excluded.reason
-                        """,
-                        (prov, qgroup, until, reason),
-                    )
-
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        if conn.in_transaction:
-            conn.execute("COMMIT")
 
     def close(self) -> None:
         """Flush pending token touches and close SQLite connections and executors."""
@@ -1447,8 +1142,14 @@ class QuotaLedger:
         estimated_tokens: int,
         excluded_pairs: set[tuple[str, str]] | None = None,
         lease_ttl_seconds: float | None = None,
+        routing_strategy: str = "headroom",
     ) -> CandidateLease | None:
         """Select and atomically persist the highest-headroom eligible (account, model) lease."""
+        normalized_strategy = (routing_strategy or "headroom").strip().lower()
+        if normalized_strategy not in ("headroom", "strict_priority"):
+            raise ValueError(
+                f"Unsupported routing_strategy {routing_strategy!r}; expected 'headroom' or 'strict_priority'."
+            )
         excluded = excluded_pairs or set()
         effective_ttl = max(0.01, float(lease_ttl_seconds)) if lease_ttl_seconds is not None else self._lease_ttl_seconds
 
@@ -1528,15 +1229,26 @@ class QuotaLedger:
                         bucket_scores[account.quota_group]
                     )
                     if ok:
-                        score = (
-                            1.0 if is_probe else 0.0,
-                            float(inflight_val),
-                            rpm_r,
-                            rpd_r,
-                            float(account.priority),
-                            ttft_p,
-                            last_used,
-                        )
+                        if normalized_strategy == "strict_priority":
+                            score = (
+                                1.0 if is_probe else 0.0,
+                                float(account.priority),
+                                float(inflight_val),
+                                rpm_r,
+                                rpd_r,
+                                ttft_p,
+                                last_used,
+                            )
+                        else:
+                            score = (
+                                1.0 if is_probe else 0.0,
+                                float(inflight_val),
+                                rpm_r,
+                                rpd_r,
+                                float(account.priority),
+                                ttft_p,
+                                last_used,
+                            )
                         all_candidates.append((score, account, is_probe, new_rpm_tat, new_tpm_tat, provider, model, spec))
 
             if not all_candidates:
@@ -1704,9 +1416,11 @@ class QuotaLedger:
         *,
         ttft_ms: float | None = None,
         latency_ms: float | None = None,
+        cost_usd: float = 0.0,
     ) -> None:
-        """Idempotently release lease, reconcile TPM TAT, update RPD, and close circuit breaker."""
+        """Idempotently release lease, reconcile TPM TAT, update RPD/cost, and close circuit breaker."""
         tokens = lease.estimated_tokens if actual_tokens is None or actual_tokens <= 0 else int(actual_tokens)
+        safe_cost_usd = _safe_nonneg_cost(cost_usd)
 
         def _op() -> tuple[None, list[tuple[str, dict[str, Any]]]]:
             now_ts = time.time()
@@ -1790,14 +1504,15 @@ class QuotaLedger:
 
             self._conn.execute(
                 """
-                INSERT INTO daily_usage (provider, quota_group, model, pt_date, requests, tokens)
-                VALUES (?, ?, ?, ?, 1, ?)
+                INSERT INTO daily_usage (provider, quota_group, model, pt_date, requests, tokens, cost_usd)
+                VALUES (?, ?, ?, ?, 1, ?, ?)
                 ON CONFLICT(provider, quota_group, model, pt_date)
                 DO UPDATE SET
                     requests = requests + 1,
-                    tokens = tokens + excluded.tokens
+                    tokens = tokens + excluded.tokens,
+                    cost_usd = cost_usd + excluded.cost_usd
                 """,
-                (provider, qgroup, model, pt_date, tokens),
+                (provider, qgroup, model, pt_date, tokens, safe_cost_usd),
             )
 
             cb_row = self._conn.execute(
@@ -2256,6 +1971,7 @@ class QuotaLedger:
             "state": "CLOSED",
             "consecutive_failures": 0,
             "open_until": 0.0,
+            "last_status_code": 0,
             "reason": "",
         }
 
@@ -2296,7 +2012,8 @@ class QuotaLedger:
 
             for row in conn.execute(
                 """
-                SELECT provider, quota_group, model, state, consecutive_failures, open_until, reason
+                SELECT provider, quota_group, model, state, consecutive_failures,
+                       open_until, last_status_code, reason
                 FROM circuit_breakers
                 """
             ).fetchall():
@@ -2306,7 +2023,8 @@ class QuotaLedger:
                     "state": str(row["state"]),
                     "consecutive_failures": int(row["consecutive_failures"]),
                     "open_until": float(row["open_until"]),
-                    "reason": str(row["reason"]),
+                    "last_status_code": int(row["last_status_code"] or 0),
+                    "reason": str(row["reason"] or ""),
                 }
                 if prov in available_providers:
                     tracked_pairs.add((prov, model))
@@ -2402,6 +2120,8 @@ class QuotaLedger:
                         "cooldown_reason": cooldown_reason,
                         "circuit_state": cb["state"],
                         "consecutive_failures": cb["consecutive_failures"],
+                        "last_status_code": int(cb["last_status_code"]),
+                        "last_failure_reason": str(cb["reason"]),
                     }
 
                     if (provider, acc.quota_group) in enabled_groups and bucket_key not in seen_pool_buckets:
@@ -2460,6 +2180,7 @@ class QuotaLedger:
         rpm_limit: int | None = None,
         rpd_limit: int | None = None,
         max_tokens_budget: int | None = None,
+        max_usd_budget: float | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist a salted SHA-256 dynamic API token and return public metadata, plaintext, and auth record."""
@@ -2476,6 +2197,7 @@ class QuotaLedger:
             rpd_limit=rpd_limit,
             max_tokens_budget=max_tokens_budget,
         )
+        clean_max_usd_budget = _validate_max_usd_budget(max_usd_budget)
         clean_metadata: dict[str, Any] | None = None
         if metadata is not None:
             if not isinstance(metadata, dict):
@@ -2511,9 +2233,10 @@ class QuotaLedger:
                     token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
                     ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by,
                     allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit,
-                    max_tokens_budget, tokens_used_total, tokens_reserved_total, requests_used_total, metadata_json
+                    max_tokens_budget, max_usd_budget, cost_usd_used_total, cost_usd_reserved_total,
+                    tokens_used_total, tokens_reserved_total, requests_used_total, metadata_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 0, 0, 0, ?)
                 """,
                 (
                     token_id,
@@ -2532,6 +2255,7 @@ class QuotaLedger:
                     constraints["rpm_limit"],
                     constraints["rpd_limit"],
                     constraints["max_tokens_budget"],
+                    clean_max_usd_budget,
                     metadata_json,
                 ),
             )
@@ -2552,6 +2276,9 @@ class QuotaLedger:
                 "rpm_limit": constraints["rpm_limit"],
                 "rpd_limit": constraints["rpd_limit"],
                 "max_tokens_budget": constraints["max_tokens_budget"],
+                "max_usd_budget": clean_max_usd_budget,
+                "cost_usd_used_total": 0.0,
+                "cost_usd_reserved_total": 0.0,
                 "tokens_used_total": 0,
                 "tokens_reserved_total": 0,
                 "requests_used_total": 0,
@@ -2784,11 +2511,16 @@ class QuotaLedger:
         estimated_tokens: int = 0,
         reservation_ttl_seconds: float | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Atomically enforce per-token RPM, RPD, and pre-debited cumulative token budget limits."""
+        """Atomically enforce per-token RPM, RPD, token budget, and USD budget limits."""
         if not principal.key_id.startswith("tok_"):
             return True, None
-        if principal.rpm_limit is None and principal.rpd_limit is None and principal.max_tokens_budget is None:
-            return True, None
+        principal_max_usd_budget = getattr(principal, "max_usd_budget", None)
+        all_principal_limits_none = (
+            principal.rpm_limit is None
+            and principal.rpd_limit is None
+            and principal.max_tokens_budget is None
+            and principal_max_usd_budget is None
+        )
 
         effective_res_ttl = (
             max(0.01, float(reservation_ttl_seconds))
@@ -2802,14 +2534,22 @@ class QuotaLedger:
             self._reap_client_token_reservations_sync(now_ts)
             tok_row = self._conn.execute(
                 """
-                SELECT rpm_limit, rpd_limit, max_tokens_budget,
-                       tokens_used_total, tokens_reserved_total, revoked_at, expires_at
+                SELECT rpm_limit, rpd_limit, max_tokens_budget, max_usd_budget,
+                       cost_usd_used_total, tokens_used_total, tokens_reserved_total,
+                       revoked_at, expires_at
                 FROM api_tokens
                 WHERE token_id = ?
                 """,
                 (principal.key_id,),
             ).fetchone()
-            if tok_row is None or tok_row["revoked_at"] is not None:
+            if tok_row is None:
+                if all_principal_limits_none:
+                    return (True, None), []
+                return (
+                    False,
+                    {"code": "invalid_api_key", "message": "Token has been revoked.", "status": 401},
+                ), []
+            if tok_row["revoked_at"] is not None:
                 res: tuple[bool, dict[str, Any] | None] = (
                     False,
                     {"code": "invalid_api_key", "message": "Token has been revoked.", "status": 401},
@@ -2830,6 +2570,33 @@ class QuotaLedger:
                 if tok_row["max_tokens_budget"] is not None
                 else principal.max_tokens_budget
             )
+            usd_budget_limit = (
+                float(tok_row["max_usd_budget"])
+                if tok_row["max_usd_budget"] is not None
+                else (float(principal_max_usd_budget) if principal_max_usd_budget is not None else None)
+            )
+            if (
+                rpm_limit is None
+                and rpd_limit is None
+                and budget_limit is None
+                and usd_budget_limit is None
+            ):
+                return (True, None), []
+
+            cost_usd_used_total = float(tok_row["cost_usd_used_total"] or 0.0)
+            if usd_budget_limit is not None and cost_usd_used_total >= usd_budget_limit:
+                err_info: dict[str, Any] = {
+                    "code": "budget_exhausted",
+                    "message": (
+                        f"API token USD budget exhausted "
+                        f"(${cost_usd_used_total:.6f}/${usd_budget_limit:.6f} used)."
+                    ),
+                    "status": 429,
+                }
+                return (False, err_info), [
+                    ("token.rate_limited", {"reason": f"id={principal.key_id} code=budget_exhausted"})
+                ]
+
             tokens_used_total = int(tok_row["tokens_used_total"] or 0)
             tokens_reserved_total = max(0, int(tok_row["tokens_reserved_total"] or 0))
             effective_used = tokens_used_total + tokens_reserved_total
@@ -2841,7 +2608,7 @@ class QuotaLedger:
                     if tokens_reserved_total > 0
                     else f"API token budget exhausted ({tokens_used_total}/{budget_limit} tokens used)."
                 )
-                err_info: dict[str, Any] = {
+                err_info = {
                     "code": "token_budget_exceeded",
                     "message": msg,
                     "status": 429,
@@ -3003,12 +2770,14 @@ class QuotaLedger:
         token_id: str,
         total_tokens: int,
         reservation_id: str | None = None,
+        cost_usd: float = 0.0,
     ) -> None:
-        """Atomically release any pre-debit reservation and record actual tokens against a dynamic API token."""
+        """Atomically release any pre-debit reservation and record actual tokens and USD cost."""
         if not token_id.startswith("tok_"):
             return
         safe_tokens = max(0, int(total_tokens))
-        if safe_tokens == 0 and not reservation_id:
+        safe_cost_usd = _safe_nonneg_cost(cost_usd)
+        if safe_tokens == 0 and safe_cost_usd == 0.0 and not reservation_id:
             return
 
         def _op() -> tuple[None, list[tuple[str, dict[str, Any]]]]:
@@ -3016,20 +2785,26 @@ class QuotaLedger:
                 token_id=token_id,
                 reservation_id=reservation_id,
             )
-            if safe_tokens > 0:
-                pt_date = _pacific_date_str(time.time())
+            if safe_tokens > 0 or safe_cost_usd > 0.0:
+                if safe_tokens > 0:
+                    pt_date = _pacific_date_str(time.time())
+                    self._conn.execute(
+                        """
+                        INSERT INTO client_token_usage (token_id, pt_date, requests, tokens)
+                        VALUES (?, ?, 0, ?)
+                        ON CONFLICT(token_id, pt_date) DO UPDATE SET
+                            tokens = tokens + excluded.tokens
+                        """,
+                        (token_id, pt_date, safe_tokens),
+                    )
                 self._conn.execute(
                     """
-                    INSERT INTO client_token_usage (token_id, pt_date, requests, tokens)
-                    VALUES (?, ?, 0, ?)
-                    ON CONFLICT(token_id, pt_date) DO UPDATE SET
-                        tokens = tokens + excluded.tokens
+                    UPDATE api_tokens
+                    SET tokens_used_total = tokens_used_total + ?,
+                        cost_usd_used_total = cost_usd_used_total + ?
+                    WHERE token_id = ?
                     """,
-                    (token_id, pt_date, safe_tokens),
-                )
-                self._conn.execute(
-                    "UPDATE api_tokens SET tokens_used_total = tokens_used_total + ? WHERE token_id = ?",
-                    (safe_tokens, token_id),
+                    (safe_tokens, safe_cost_usd, token_id),
                 )
             return None, []
 
@@ -3363,3 +3138,275 @@ class QuotaLedger:
                 self._last_touch_future = fut
         except RuntimeError:
             pass
+
+    async def record_admin_audit(
+        self,
+        *,
+        actor: str,
+        action: str,
+        target: str,
+        detail: dict[str, Any] | None = None,
+        known_secrets: Iterable[str] = (),
+        hmac_key: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Append a secret-scrubbed, hash-chained entry to admin_audit_log."""
+        secrets_tuple = tuple(known_secrets)
+
+        def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+            last_row = self._conn.execute(
+                "SELECT entry_hash FROM admin_audit_log ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = str(last_row["entry_hash"]) if last_row is not None else GENESIS_HASH
+            record = prepare_audit_record(
+                prev_hash=prev_hash,
+                actor=actor,
+                action=action,
+                target=target,
+                detail=detail,
+                known_secrets=secrets_tuple,
+                hmac_key=hmac_key,
+            )
+            cursor = self._conn.execute(
+                """
+                INSERT INTO admin_audit_log (
+                    ts, actor, action, target, detail_json, prev_hash, entry_hash
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record["ts"],
+                    record["actor"],
+                    record["action"],
+                    record["target"],
+                    record["detail_json"],
+                    record["prev_hash"],
+                    record["entry_hash"],
+                ),
+            )
+            entry_id = int(cursor.lastrowid) if cursor.lastrowid is not None else 0
+            return (
+                {
+                    "id": entry_id,
+                    "ts": record["ts"],
+                    "actor": record["actor"],
+                    "action": record["action"],
+                    "target": record["target"],
+                    "detail_json": record["detail_json"],
+                    "detail": _decode_json_dict(record["detail_json"]) or {},
+                    "prev_hash": record["prev_hash"],
+                    "entry_hash": record["entry_hash"],
+                },
+                [],
+            )
+
+        return await self._run_db(_op)
+
+    async def list_admin_audit(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Return recent admin_audit_log entries ordered newest first."""
+        safe_limit = max(1, min(1000, int(limit)))
+
+        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT id, ts, actor, action, target, detail_json, prev_hash, entry_hash
+                FROM admin_audit_log
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(row["id"]),
+                    "ts": float(row["ts"]),
+                    "actor": str(row["actor"]),
+                    "action": str(row["action"]),
+                    "target": str(row["target"]),
+                    "detail_json": str(row["detail_json"]),
+                    "detail": _decode_json_dict(row["detail_json"]) or {},
+                    "prev_hash": str(row["prev_hash"]),
+                    "entry_hash": str(row["entry_hash"]),
+                }
+                for row in rows
+            ]
+
+        return await self._run_read(_op)
+
+    async def verify_admin_audit_chain(self, *, hmac_key: bytes | None = None) -> dict[str, Any]:
+        """Verify hash-chain continuity across admin_audit_log in ascending id order."""
+
+        def _op(conn: sqlite3.Connection) -> dict[str, Any]:
+            rows = conn.execute(
+                """
+                SELECT id, ts, actor, action, target, detail_json, prev_hash, entry_hash
+                FROM admin_audit_log
+                ORDER BY id ASC
+                """
+            ).fetchall()
+            entries = [
+                {
+                    "id": int(row["id"]),
+                    "ts": float(row["ts"]),
+                    "actor": str(row["actor"]),
+                    "action": str(row["action"]),
+                    "target": str(row["target"]),
+                    "detail_json": str(row["detail_json"]),
+                    "prev_hash": str(row["prev_hash"]),
+                    "entry_hash": str(row["entry_hash"]),
+                }
+                for row in rows
+            ]
+            valid, failing_index = verify_audit_chain(entries, hmac_key=hmac_key)
+            return {
+                "valid": valid,
+                "checked": len(entries),
+                "failing_index": failing_index,
+            }
+
+        return await self._run_read(_op)
+
+    async def create_batch_job(
+        self,
+        *,
+        batch_id: str,
+        endpoint: str,
+        model: str,
+        requests: list[dict[str, Any]],
+        created_by: str = "",
+    ) -> dict[str, Any]:
+        """Persist a new queued batch job row and return its serialized representation."""
+        clean_batch_id = batch_id.strip() if isinstance(batch_id, str) else ""
+        clean_endpoint = endpoint.strip() if isinstance(endpoint, str) else ""
+        clean_model = model.strip() if isinstance(model, str) else ""
+        if not clean_batch_id:
+            raise ValueError("batch_id must be a non-empty string.")
+        if not clean_endpoint:
+            raise ValueError("endpoint must be a non-empty string.")
+        if not clean_model:
+            raise ValueError("model must be a non-empty string.")
+        requests_json = json.dumps(requests)
+        total_requests = len(requests)
+        clean_created_by = created_by.strip() if isinstance(created_by, str) else ""
+
+        def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
+            now_ts = time.time()
+            self._conn.execute(
+                """
+                INSERT INTO batch_jobs (
+                    batch_id, endpoint, model, status, requests_json, results_json,
+                    error_text, created_by, created_at, updated_at, completed_at,
+                    total_requests, completed_requests, failed_requests
+                )
+                VALUES (?, ?, ?, 'queued', ?, '[]', '', ?, ?, ?, NULL, ?, 0, 0)
+                """,
+                (
+                    clean_batch_id,
+                    clean_endpoint,
+                    clean_model,
+                    requests_json,
+                    clean_created_by,
+                    now_ts,
+                    now_ts,
+                    total_requests,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM batch_jobs WHERE batch_id = ?",
+                (clean_batch_id,),
+            ).fetchone()
+            assert row is not None
+            return _serialize_batch_job_row(row), []
+
+        return await self._run_db(_op)
+
+    async def get_batch_job(self, batch_id: str) -> dict[str, Any] | None:
+        """Fetch a single batch job by batch_id, or None when absent."""
+        clean_batch_id = batch_id.strip() if isinstance(batch_id, str) else ""
+        if not clean_batch_id:
+            return None
+
+        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                "SELECT * FROM batch_jobs WHERE batch_id = ?",
+                (clean_batch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return _serialize_batch_job_row(row)
+
+        return await self._run_read(_op)
+
+    async def list_batch_jobs(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        """List recent batch jobs ordered newest first."""
+        safe_limit = max(1, min(500, int(limit)))
+
+        def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT * FROM batch_jobs
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            return [_serialize_batch_job_row(row) for row in rows]
+
+        return await self._run_read(_op)
+
+    async def update_batch_job(
+        self,
+        batch_id: str,
+        *,
+        status: str,
+        results: list[dict[str, Any]] | None = None,
+        completed_requests: int | None = None,
+        failed_requests: int | None = None,
+        error_text: str | None = None,
+        completed: bool = False,
+    ) -> dict[str, Any] | None:
+        """Update a batch job's status, progress counters, results, and optional completion time."""
+        clean_batch_id = batch_id.strip() if isinstance(batch_id, str) else ""
+        clean_status = status.strip() if isinstance(status, str) else ""
+        if not clean_batch_id:
+            return None
+        if not clean_status:
+            raise ValueError("status must be a non-empty string.")
+        results_json = json.dumps(results) if results is not None else None
+
+        def _op() -> tuple[dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
+            existing = self._conn.execute(
+                "SELECT batch_id FROM batch_jobs WHERE batch_id = ?",
+                (clean_batch_id,),
+            ).fetchone()
+            if existing is None:
+                return None, []
+            now_ts = time.time()
+            assignments = ["status = ?", "updated_at = ?"]
+            params: list[Any] = [clean_status, now_ts]
+            if results_json is not None:
+                assignments.append("results_json = ?")
+                params.append(results_json)
+            if completed_requests is not None:
+                assignments.append("completed_requests = ?")
+                params.append(max(0, int(completed_requests)))
+            if failed_requests is not None:
+                assignments.append("failed_requests = ?")
+                params.append(max(0, int(failed_requests)))
+            if error_text is not None:
+                assignments.append("error_text = ?")
+                params.append(str(error_text))
+            if completed:
+                assignments.append("completed_at = ?")
+                params.append(now_ts)
+            params.append(clean_batch_id)
+            self._conn.execute(
+                f"UPDATE batch_jobs SET {', '.join(assignments)} WHERE batch_id = ?",
+                tuple(params),
+            )
+            updated = self._conn.execute(
+                "SELECT * FROM batch_jobs WHERE batch_id = ?",
+                (clean_batch_id,),
+            ).fetchone()
+            return (_serialize_batch_job_row(updated) if updated is not None else None), []
+
+        return await self._run_db(_op)
