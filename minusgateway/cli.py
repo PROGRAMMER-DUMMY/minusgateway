@@ -1516,6 +1516,8 @@ async def _offline_create_token(
     ttl_seconds: int | None,
     allowed_models: list[str] | None = None,
     allowed_providers: list[str] | None = None,
+    allowed_mcp_tools: list[str] | None = None,
+    dlp_enabled: bool = False,
     rpm_limit: int | None = None,
     rpd_limit: int | None = None,
     max_tokens_budget: int | None = None,
@@ -1530,6 +1532,8 @@ async def _offline_create_token(
             created_by="cli-offline",
             allowed_models=allowed_models,
             allowed_providers=allowed_providers,
+            allowed_mcp_tools=allowed_mcp_tools,
+            dlp_enabled=dlp_enabled,
             rpm_limit=rpm_limit,
             rpd_limit=rpd_limit,
             max_tokens_budget=max_tokens_budget,
@@ -1623,6 +1627,12 @@ def tokens_create(
     allowed_provider: list[str] | None = typer.Option(
         None, "--allowed-provider", help="Optional allowed provider slug (repeatable or comma-separated)."
     ),
+    allowed_mcp_tool: list[str] | None = typer.Option(
+        None, "--allowed-mcp-tool", help="Optional allowed MCP tool name (repeatable or comma-separated)."
+    ),
+    dlp_enabled: bool = typer.Option(
+        False, "--dlp-enabled/--no-dlp-enabled", help="Enable per-token DLP/PII redaction."
+    ),
     rpm: int | None = typer.Option(
         None, "--rpm", min=1, help="Optional per-token requests per minute limit."
     ),
@@ -1673,6 +1683,7 @@ def tokens_create(
     ttl_seconds = _parse_token_ttl(ttl, lifetime=clean_lifetime)
     clean_allowed_models = _normalize_cli_csv_flag(allowed_model)
     clean_allowed_providers = _normalize_cli_csv_flag(allowed_provider)
+    clean_allowed_mcp_tools = _normalize_cli_csv_flag(allowed_mcp_tool)
 
     cfg = load_config(config_path=config_path, env_path=env_path)
     base_url = _resolve_tui_base_url(cfg, url)
@@ -1690,6 +1701,8 @@ def tokens_create(
                     ttl_seconds=ttl_seconds,
                     allowed_models=clean_allowed_models,
                     allowed_providers=clean_allowed_providers,
+                    allowed_mcp_tools=clean_allowed_mcp_tools,
+                    dlp_enabled=dlp_enabled,
                     rpm_limit=rpm,
                     rpd_limit=rpd,
                     max_tokens_budget=budget_tokens,
@@ -1706,6 +1719,10 @@ def tokens_create(
                 request_payload["allowed_models"] = clean_allowed_models
             if clean_allowed_providers is not None:
                 request_payload["allowed_providers"] = clean_allowed_providers
+            if clean_allowed_mcp_tools is not None:
+                request_payload["allowed_mcp_tools"] = clean_allowed_mcp_tools
+            if dlp_enabled:
+                request_payload["dlp_enabled"] = True
             if rpm is not None:
                 request_payload["rpm_limit"] = rpm
             if rpd is not None:

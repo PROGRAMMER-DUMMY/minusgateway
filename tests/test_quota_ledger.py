@@ -1164,7 +1164,9 @@ async def test_client_token_reservation_ttl_reaping_and_unrestricted_compatibili
             principal=p_unrestricted,
             estimated_tokens=10000,
         )
-        assert res_ok is True and res_info is None
+        assert res_ok is True and res_info is not None
+        assert res_info["reservation_id"] is None
+        assert res_info["reserved_tokens"] == 0
         res_count = ledger._executor.submit(
             lambda: ledger._conn.execute("SELECT COUNT(*) FROM client_token_reservations").fetchone()[0]
         ).result()
@@ -1607,8 +1609,8 @@ async def test_v4_to_v5_migration_preserves_rows_and_creates_strict_tables(tmp_p
 
         ro = sqlite3.connect(db_path)
         try:
-            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == 5
-            assert quota_ledger_mod.SCHEMA_VERSION == 5
+            assert int(ro.execute("PRAGMA user_version").fetchone()[0]) == quota_ledger_mod.SCHEMA_VERSION
+            assert quota_ledger_mod.SCHEMA_VERSION == 6
             api_cols = {row[1] for row in ro.execute("PRAGMA table_info(api_tokens)").fetchall()}
             assert {"max_usd_budget", "cost_usd_used_total", "cost_usd_reserved_total"} <= api_cols
             daily_cols = {row[1] for row in ro.execute("PRAGMA table_info(daily_usage)").fetchall()}

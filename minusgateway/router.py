@@ -41,6 +41,7 @@ from minusgateway.security import ClientPrincipal, scrub_secrets
 from minusgateway.sse import (
     MAX_CAPTURED_OUTPUT_CHARS,
     MAX_SSE_LINE_BYTES,
+    SSEDoneSplitter,
     SafeStreamingResponse,
     _MEANINGFUL_DELTA_FIELDS,
     _SSELineTooLongError,
@@ -1398,6 +1399,36 @@ class GatewayRouter:
             byte_iter = upstream_resp.aiter_bytes().__aiter__()
             next_task: asyncio.Task[bytes] | None = None
             deadline = t_start + max(0.01, float(self._config.server.stream_total_timeout_seconds))
+            done_splitter = SSEDoneSplitter()
+            emitted_usage_chunk = False
+            tail_bytes = b"\n\n"
+
+            def _record_tail(data: bytes) -> None:
+                nonlocal tail_bytes
+                if data:
+                    tail_bytes = (tail_bytes + data)[-4:]
+
+            def _usage_chunk_separator() -> bytes:
+                if tail_bytes.endswith((b"\n\n", b"\r\n\r\n", b"\r\r")):
+                    return b""
+                if tail_bytes.endswith((b"\n", b"\r")):
+                    return b"\n"
+                return b"\n\n"
+
+            def _build_usage_chunk() -> bytes:
+                state.flush_pending()
+                chunk_cost_usd = self._pricing.compute_cost_usd(
+                    lease.account.provider,
+                    lease.model,
+                    prompt_tokens=state.prompt_tokens,
+                    completion_tokens=state.completion_tokens,
+                    cached_tokens=state.cached_tokens,
+                )
+                return _usage_chunk_separator() + state.build_final_usage_chunk_bytes(
+                    fallback_id=request_id,
+                    fallback_model=lease.model,
+                    cost_usd=chunk_cost_usd,
+                )
             lease_ttl = (
                 (lease.expires_at - lease.acquired_at)
                 if lease.expires_at > lease.acquired_at
@@ -1460,15 +1491,59 @@ class GatewayRouter:
                     try:
                         chunk = task.result()
                     except StopAsyncIteration:
-                        state.finish_eof()
+                        eof_before, eof_done, eof_tail = done_splitter.flush_eof()
+                        if eof_before:
+                            state.feed_chunk(eof_before)
+                            _record_tail(eof_before)
+                            yield eof_before
+                        if eof_done:
+                            if not emitted_usage_chunk and state.stream_error is None:
+                                emitted_usage_chunk = True
+                                usage_chunk = _build_usage_chunk()
+                                _record_tail(usage_chunk)
+                                yield usage_chunk
+                            if eof_tail:
+                                state.feed_chunk(eof_tail)
+                                _record_tail(eof_tail)
+                                yield eof_tail
+                            state.finish_eof()
+                        else:
+                            state.finish_eof()
+                            if (
+                                not emitted_usage_chunk
+                                and state.stream_error is None
+                                and (
+                                    state.prompt_tokens > 0
+                                    or state.completion_tokens > 0
+                                    or state.total_tokens > 0
+                                )
+                            ):
+                                emitted_usage_chunk = True
+                                usage_chunk = _build_usage_chunk()
+                                _record_tail(usage_chunk)
+                                yield usage_chunk
                         cleanup_state["clean_eof"] = True
                         break
 
                     if not chunk:
                         continue
-                    state.feed_chunk(chunk)
-                    await _maybe_heartbeat()
-                    yield chunk
+                    before, saw_done, done_tail = done_splitter.feed(chunk)
+                    if before:
+                        state.feed_chunk(before)
+                        _record_tail(before)
+                        await _maybe_heartbeat()
+                        yield before
+                    if saw_done:
+                        if not emitted_usage_chunk and state.stream_error is None:
+                            emitted_usage_chunk = True
+                            usage_chunk = _build_usage_chunk()
+                            _record_tail(usage_chunk)
+                            yield usage_chunk
+                        if done_tail:
+                            state.feed_chunk(done_tail)
+                            _record_tail(done_tail)
+                            await _maybe_heartbeat()
+                            yield done_tail
             except (asyncio.CancelledError, GeneratorExit, ClientDisconnect):
                 cleanup_state["client_disconnected"] = True
                 raise

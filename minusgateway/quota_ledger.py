@@ -37,6 +37,7 @@ from minusgateway.db_schema import (
     create_v3_tables_and_columns_sync as create_v3_tables_and_columns_sync,
     create_v4_tables_and_columns_sync as create_v4_tables_and_columns_sync,
     create_v5_tables_and_columns_sync as create_v5_tables_and_columns_sync,
+    create_v6_tables_and_columns_sync as create_v6_tables_and_columns_sync,
     migrate_and_create_schema_sync as migrate_and_create_schema_sync,
 )
 from minusgateway.events import GatewayEventBus
@@ -51,6 +52,7 @@ from minusgateway.security import (
     SHORT_TOKEN_MAX_TTL_SECONDS,
     SHORT_TOKEN_MIN_TTL_SECONDS,
     ClientPrincipal,
+    _normalize_constraint_strings,
     extract_dynamic_token_id,
     generate_gateway_token_secret,
     hash_dynamic_token,
@@ -268,6 +270,8 @@ _API_TOKEN_PUBLIC_COLUMN_NAMES: tuple[str, ...] = (
     "created_by",
     "allowed_models_json",
     "allowed_providers_json",
+    "allowed_mcp_tools_json",
+    "dlp_enabled",
     "rpm_limit",
     "rpd_limit",
     "max_tokens_budget",
@@ -389,6 +393,8 @@ def serialize_token_row(
 
     allowed_models = _decode_json_str_list(_row_value(row, "allowed_models_json"))
     allowed_providers = _decode_json_str_list(_row_value(row, "allowed_providers_json"))
+    allowed_mcp_tools = _decode_json_str_list(_row_value(row, "allowed_mcp_tools_json"))
+    dlp_enabled_raw = _row_value(row, "dlp_enabled", 0)
     rpm_raw = _row_value(row, "rpm_limit")
     rpd_raw = _row_value(row, "rpd_limit")
     budget_raw = _row_value(row, "max_tokens_budget")
@@ -416,6 +422,8 @@ def serialize_token_row(
         "remaining_seconds": remaining_seconds,
         "allowed_models": allowed_models,
         "allowed_providers": allowed_providers,
+        "allowed_mcp_tools": allowed_mcp_tools,
+        "dlp_enabled": bool(dlp_enabled_raw),
         "rpm_limit": int(rpm_raw) if rpm_raw is not None else None,
         "rpd_limit": int(rpd_raw) if rpd_raw is not None else None,
         "max_tokens_budget": int(budget_raw) if budget_raw is not None else None,
@@ -2177,6 +2185,8 @@ class QuotaLedger:
         created_by: str = "admin",
         allowed_models: list[str] | tuple[str, ...] | None = None,
         allowed_providers: list[str] | tuple[str, ...] | None = None,
+        allowed_mcp_tools: list[str] | tuple[str, ...] | None = None,
+        dlp_enabled: bool = False,
         rpm_limit: int | None = None,
         rpd_limit: int | None = None,
         max_tokens_budget: int | None = None,
@@ -2197,6 +2207,14 @@ class QuotaLedger:
             rpd_limit=rpd_limit,
             max_tokens_budget=max_tokens_budget,
         )
+        normalized_mcp_tools = _normalize_constraint_strings(
+            allowed_mcp_tools,
+            field_name="allowed_mcp_tools",
+            lowercase=False,
+            max_len=128,
+        )
+        if not isinstance(dlp_enabled, bool):
+            raise ValueError("dlp_enabled must be a boolean.")
         clean_max_usd_budget = _validate_max_usd_budget(max_usd_budget)
         clean_metadata: dict[str, Any] | None = None
         if metadata is not None:
@@ -2218,6 +2236,11 @@ class QuotaLedger:
             if constraints["allowed_providers"] is not None
             else None
         )
+        allowed_mcp_tools_json = (
+            json.dumps(list(normalized_mcp_tools))
+            if normalized_mcp_tools is not None
+            else None
+        )
         metadata_json = json.dumps(clean_metadata) if clean_metadata is not None else None
 
         token_id = f"tok_{secrets.token_hex(6)}"
@@ -2232,11 +2255,12 @@ class QuotaLedger:
                 INSERT INTO api_tokens (
                     token_id, name, role, lifetime_kind, token_prefix, salt, token_hash,
                     ttl_seconds, created_at, expires_at, revoked_at, last_used_at, created_by,
-                    allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit,
+                    allowed_models_json, allowed_providers_json, allowed_mcp_tools_json, dlp_enabled,
+                    rpm_limit, rpd_limit,
                     max_tokens_budget, max_usd_budget, cost_usd_used_total, cost_usd_reserved_total,
                     tokens_used_total, tokens_reserved_total, requests_used_total, metadata_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 0, 0, 0, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, 0, 0, 0, ?)
                 """,
                 (
                     token_id,
@@ -2252,6 +2276,8 @@ class QuotaLedger:
                     clean_created_by,
                     allowed_models_json,
                     allowed_providers_json,
+                    allowed_mcp_tools_json,
+                    1 if dlp_enabled else 0,
                     constraints["rpm_limit"],
                     constraints["rpd_limit"],
                     constraints["max_tokens_budget"],
@@ -2263,6 +2289,7 @@ class QuotaLedger:
                 "token_id": token_id,
                 "name": valid_name,
                 "role": valid_role,
+                "lifetime": valid_lifetime,
                 "lifetime_kind": valid_lifetime,
                 "token_prefix": token_prefix,
                 "ttl_seconds": valid_ttl,
@@ -2273,6 +2300,8 @@ class QuotaLedger:
                 "created_by": clean_created_by,
                 "allowed_models_json": allowed_models_json,
                 "allowed_providers_json": allowed_providers_json,
+                "allowed_mcp_tools_json": allowed_mcp_tools_json,
+                "dlp_enabled": 1 if dlp_enabled else 0,
                 "rpm_limit": constraints["rpm_limit"],
                 "rpd_limit": constraints["rpd_limit"],
                 "max_tokens_budget": constraints["max_tokens_budget"],
@@ -2294,6 +2323,8 @@ class QuotaLedger:
                 "expires_at": expires_at,
                 "revoked_at": None,
                 **constraints,
+                "allowed_mcp_tools": normalized_mcp_tools,
+                "dlp_enabled": dlp_enabled,
             }
             events = [
                 (
@@ -2390,7 +2421,8 @@ class QuotaLedger:
             rows = self._conn.execute(
                 """
                 SELECT token_id, role, salt, token_hash, expires_at, revoked_at,
-                       allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit, max_tokens_budget
+                       allowed_models_json, allowed_providers_json, allowed_mcp_tools_json,
+                       dlp_enabled, rpm_limit, rpd_limit, max_tokens_budget
                 FROM api_tokens
                 WHERE revoked_at IS NULL
                 ORDER BY created_at DESC, rowid DESC
@@ -2400,6 +2432,7 @@ class QuotaLedger:
             for row in rows:
                 allowed_models = _decode_json_str_list(row["allowed_models_json"])
                 allowed_providers = _decode_json_str_list(row["allowed_providers_json"])
+                allowed_mcp_tools = _decode_json_str_list(row["allowed_mcp_tools_json"])
                 records.append(
                     {
                         "token_id": str(row["token_id"]),
@@ -2410,6 +2443,8 @@ class QuotaLedger:
                         "revoked_at": float(row["revoked_at"]) if row["revoked_at"] is not None else None,
                         "allowed_models": tuple(allowed_models) if allowed_models is not None else None,
                         "allowed_providers": tuple(allowed_providers) if allowed_providers is not None else None,
+                        "allowed_mcp_tools": tuple(allowed_mcp_tools) if allowed_mcp_tools is not None else None,
+                        "dlp_enabled": bool(row["dlp_enabled"]),
                         "rpm_limit": int(row["rpm_limit"]) if row["rpm_limit"] is not None else None,
                         "rpd_limit": int(row["rpd_limit"]) if row["rpd_limit"] is not None else None,
                         "max_tokens_budget": (
@@ -2437,7 +2472,8 @@ class QuotaLedger:
             row = self._conn.execute(
                 """
                 SELECT token_id, role, salt, token_hash, expires_at, revoked_at,
-                       allowed_models_json, allowed_providers_json, rpm_limit, rpd_limit, max_tokens_budget
+                       allowed_models_json, allowed_providers_json, allowed_mcp_tools_json,
+                       dlp_enabled, rpm_limit, rpd_limit, max_tokens_budget
                 FROM api_tokens
                 WHERE token_id = ?
                 """,
@@ -2463,12 +2499,15 @@ class QuotaLedger:
                 self._pending_token_touches.pop(token_id, None)
             allowed_models = _decode_json_str_list(row["allowed_models_json"])
             allowed_providers = _decode_json_str_list(row["allowed_providers_json"])
+            allowed_mcp_tools = _decode_json_str_list(row["allowed_mcp_tools_json"])
             return ClientPrincipal(
                 key_id=token_id,
                 role=str(row["role"]),
                 expires_at=expires_at,
                 allowed_models=tuple(allowed_models) if allowed_models is not None else None,
                 allowed_providers=tuple(allowed_providers) if allowed_providers is not None else None,
+                allowed_mcp_tools=tuple(allowed_mcp_tools) if allowed_mcp_tools is not None else None,
+                dlp_enabled=bool(row["dlp_enabled"]),
                 rpm_limit=int(row["rpm_limit"]) if row["rpm_limit"] is not None else None,
                 rpd_limit=int(row["rpd_limit"]) if row["rpd_limit"] is not None else None,
                 max_tokens_budget=(
@@ -2575,14 +2614,6 @@ class QuotaLedger:
                 if tok_row["max_usd_budget"] is not None
                 else (float(principal_max_usd_budget) if principal_max_usd_budget is not None else None)
             )
-            if (
-                rpm_limit is None
-                and rpd_limit is None
-                and budget_limit is None
-                and usd_budget_limit is None
-            ):
-                return (True, None), []
-
             cost_usd_used_total = float(tok_row["cost_usd_used_total"] or 0.0)
             if usd_budget_limit is not None and cost_usd_used_total >= usd_budget_limit:
                 err_info: dict[str, Any] = {

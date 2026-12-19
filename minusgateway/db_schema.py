@@ -8,7 +8,7 @@ import time
 
 from minusgateway.providers.registry import NVIDIA_MODEL_PREFIXES
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _PROJECT_GROUP_RE = re.compile(r"^([a-z0-9_-]+?)-proj-\d+$", re.IGNORECASE)
 
@@ -183,6 +183,8 @@ def create_v2_tables_sync(conn: sqlite3.Connection) -> None:
             created_by TEXT NOT NULL,
             allowed_models_json TEXT,
             allowed_providers_json TEXT,
+            allowed_mcp_tools_json TEXT,
+            dlp_enabled INTEGER NOT NULL DEFAULT 0,
             rpm_limit INTEGER,
             rpd_limit INTEGER,
             max_tokens_budget INTEGER,
@@ -361,6 +363,18 @@ def create_v5_tables_and_columns_sync(conn: sqlite3.Connection) -> None:
     )
 
 
+def create_v6_tables_and_columns_sync(conn: sqlite3.Connection) -> None:
+    """Add schema v6 per-token MCP tool ACL and DLP policy columns if missing."""
+    token_cols = table_columns(conn, "api_tokens")
+    token_alter_defs = (
+        ("allowed_mcp_tools_json", "TEXT"),
+        ("dlp_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    )
+    for col_name, col_def in token_alter_defs:
+        if col_name not in token_cols:
+            conn.execute(f"ALTER TABLE api_tokens ADD COLUMN {col_name} {col_def}")
+
+
 def migrate_and_create_schema_sync(conn: sqlite3.Connection) -> None:
     """Create missing tables and atomically migrate schema through SCHEMA_VERSION."""
     user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -369,6 +383,7 @@ def migrate_and_create_schema_sync(conn: sqlite3.Connection) -> None:
         create_v3_tables_and_columns_sync(conn)
         create_v4_tables_and_columns_sync(conn)
         create_v5_tables_and_columns_sync(conn)
+        create_v6_tables_and_columns_sync(conn)
         return
 
     now_ts = time.time()
@@ -422,6 +437,7 @@ def migrate_and_create_schema_sync(conn: sqlite3.Connection) -> None:
         create_v3_tables_and_columns_sync(conn)
         create_v4_tables_and_columns_sync(conn)
         create_v5_tables_and_columns_sync(conn)
+        create_v6_tables_and_columns_sync(conn)
 
         for prov, qgroup, model, pt_date, reqs, toks in legacy_daily_rows:
             conn.execute(

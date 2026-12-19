@@ -249,6 +249,43 @@ class _SSEState:
         self.stream_error: str | None = None
         self.stream_error_status = 502
         self.saw_done = False
+        self.last_chunk_id: str | None = None
+        self.last_chunk_model: str | None = None
+        self.last_chunk_created: int | None = None
+
+    def flush_pending(self) -> None:
+        """Flush any buffered event lines without closing the incremental UTF-8 decoder."""
+        self._flush_pending_event()
+
+    def build_final_usage_chunk_bytes(
+        self,
+        *,
+        fallback_id: str,
+        fallback_model: str,
+        cost_usd: float,
+    ) -> bytes:
+        """Format a trailing OpenAI-compatible usage chunk with cached_tokens and USD cost."""
+        total_tokens = self.total_tokens or (self.prompt_tokens + self.completion_tokens)
+        created_ts = (
+            self.last_chunk_created if self.last_chunk_created is not None else int(time.time())
+        )
+        payload = {
+            "id": self.last_chunk_id or fallback_id,
+            "object": "chat.completion.chunk",
+            "created": created_ts,
+            "model": self.last_chunk_model or fallback_model,
+            "choices": [],
+            "usage": {
+                "prompt_tokens": int(self.prompt_tokens),
+                "completion_tokens": int(self.completion_tokens),
+                "total_tokens": int(total_tokens),
+                "prompt_tokens_details": {
+                    "cached_tokens": int(self.cached_tokens),
+                },
+                "cost": float(cost_usd),
+            },
+        }
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
     def feed_chunk(self, chunk: bytes) -> None:
         """Append incoming bytes, enforce 1 MiB line cap, and process complete lines."""
@@ -388,6 +425,16 @@ class _SSEState:
         if not isinstance(event, dict):
             return
 
+        chunk_id = event.get("id")
+        if isinstance(chunk_id, str) and chunk_id:
+            self.last_chunk_id = chunk_id
+        chunk_model = event.get("model")
+        if isinstance(chunk_model, str) and chunk_model:
+            self.last_chunk_model = chunk_model
+        chunk_created = event.get("created")
+        if isinstance(chunk_created, int) and not isinstance(chunk_created, bool):
+            self.last_chunk_created = chunk_created
+
         if event.get("error") is not None:
             err_obj = event["error"]
             if isinstance(err_obj, dict):
@@ -477,3 +524,100 @@ class _SSEState:
         except json.JSONDecodeError:
             pass
         return data_str[:500]
+
+
+_SSE_DONE_DATA_PREFIX = b"data:"
+_SSE_DONE_TOKEN = b"[DONE]"
+_SSE_DONE_MAX_BUF_BYTES = 128
+
+
+def _is_done_prefix(raw: bytes) -> bool:
+    if len(raw) <= len(_SSE_DONE_DATA_PREFIX):
+        return _SSE_DONE_DATA_PREFIX.startswith(raw)
+    if not raw.startswith(_SSE_DONE_DATA_PREFIX):
+        return False
+    rest = raw[len(_SSE_DONE_DATA_PREFIX) :].lstrip(b" \t")
+    if not rest:
+        return True
+    if len(rest) <= len(_SSE_DONE_TOKEN):
+        return _SSE_DONE_TOKEN.startswith(rest)
+    return rest.startswith(_SSE_DONE_TOKEN) and rest[len(_SSE_DONE_TOKEN) :].strip(b" \t") == b""
+
+
+def _is_done_line(raw: bytes) -> bool:
+    if not raw.startswith(_SSE_DONE_DATA_PREFIX):
+        return False
+    return raw[len(_SSE_DONE_DATA_PREFIX) :].strip(b" \t") == _SSE_DONE_TOKEN
+
+
+class SSEDoneSplitter:
+    """Split an SSE byte stream right before the line-start `data: [DONE]` sentinel."""
+
+    def __init__(self) -> None:
+        self._at_line_start = True
+        self._buf = bytearray()
+        self._done_seen = False
+
+    def feed(self, chunk: bytes) -> tuple[bytes, bool, bytes]:
+        """Return (before_done, saw_done_now, done_and_after) while buffering only potential [DONE] prefixes."""
+        if not chunk or self._done_seen:
+            return chunk, False, b""
+
+        before = bytearray()
+        idx = 0
+        length = len(chunk)
+
+        while idx < length:
+            if not self._at_line_start:
+                lf = chunk.find(b"\n", idx)
+                cr = chunk.find(b"\r", idx)
+                if lf == -1 and cr == -1:
+                    before.extend(chunk[idx:])
+                    break
+                nl = lf if (cr == -1 or (lf != -1 and lf < cr)) else cr
+                before.extend(chunk[idx : nl + 1])
+                self._at_line_start = True
+                idx = nl + 1
+                continue
+
+            if not self._buf and chunk[idx] in (0x0A, 0x0D):
+                before.append(chunk[idx])
+                idx += 1
+                continue
+
+            lf = chunk.find(b"\n", idx)
+            cr = chunk.find(b"\r", idx)
+            if lf == -1 and cr == -1:
+                self._buf.extend(chunk[idx:])
+                if len(self._buf) <= _SSE_DONE_MAX_BUF_BYTES and _is_done_prefix(bytes(self._buf)):
+                    return bytes(before), False, b""
+                before.extend(self._buf)
+                self._buf.clear()
+                self._at_line_start = False
+                break
+
+            nl = lf if (cr == -1 or (lf != -1 and lf < cr)) else cr
+            self._buf.extend(chunk[idx:nl])
+            if _is_done_line(bytes(self._buf)):
+                after = bytes(self._buf) + chunk[nl:]
+                self._buf.clear()
+                self._done_seen = True
+                return bytes(before), True, after
+            before.extend(self._buf)
+            before.append(chunk[nl])
+            self._buf.clear()
+            self._at_line_start = True
+            idx = nl + 1
+
+        return bytes(before), False, b""
+
+    def flush_eof(self) -> tuple[bytes, bool, bytes]:
+        """Flush any buffered bytes at clean stream EOF."""
+        if not self._buf:
+            return b"", False, b""
+        pending = bytes(self._buf)
+        self._buf.clear()
+        if not self._done_seen and _is_done_line(pending):
+            self._done_seen = True
+            return b"", True, pending
+        return pending, False, b""

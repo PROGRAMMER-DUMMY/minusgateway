@@ -57,6 +57,7 @@ from minusgateway.security import (
     ClientKeyStore,
     ClientPrincipal,
     MaxBodySizeMiddleware,
+    _normalize_constraint_strings,
     build_hardened_async_client,
     is_loopback_bind_host,
     normalize_token_constraints,
@@ -184,8 +185,22 @@ def _parse_create_token_payload(payload: dict[str, Any]) -> dict[str, Any]:
             rpd_limit=payload.get("rpd_limit"),
             max_tokens_budget=payload.get("max_tokens_budget"),
         )
+        allowed_mcp_tools = _normalize_constraint_strings(
+            payload.get("allowed_mcp_tools"),
+            field_name="allowed_mcp_tools",
+            lowercase=False,
+            max_len=128,
+        )
     except ValueError as exc:
         raise _validation_error(str(exc)) from exc
+
+    raw_dlp_enabled = payload.get("dlp_enabled", False)
+    if raw_dlp_enabled is None:
+        dlp_enabled = False
+    elif isinstance(raw_dlp_enabled, bool):
+        dlp_enabled = raw_dlp_enabled
+    else:
+        raise _validation_error("dlp_enabled must be a boolean or null.")
 
     raw_metadata = payload.get("metadata")
     if raw_metadata is not None and not isinstance(raw_metadata, dict):
@@ -214,6 +229,10 @@ def _parse_create_token_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "allowed_providers": (
             list(constraints["allowed_providers"]) if constraints["allowed_providers"] is not None else None
         ),
+        "allowed_mcp_tools": (
+            list(allowed_mcp_tools) if allowed_mcp_tools is not None else None
+        ),
+        "dlp_enabled": dlp_enabled,
         "rpm_limit": constraints["rpm_limit"],
         "rpd_limit": constraints["rpd_limit"],
         "max_tokens_budget": constraints["max_tokens_budget"],
@@ -973,6 +992,8 @@ def create_app(
                 created_by=principal.key_id,
                 allowed_models=parsed["allowed_models"],
                 allowed_providers=parsed["allowed_providers"],
+                allowed_mcp_tools=parsed["allowed_mcp_tools"],
+                dlp_enabled=parsed["dlp_enabled"],
                 rpm_limit=parsed["rpm_limit"],
                 rpd_limit=parsed["rpd_limit"],
                 max_tokens_budget=parsed["max_tokens_budget"],
@@ -988,7 +1009,14 @@ def create_app(
             actor=principal.key_id,
             action="token.create",
             target=str(created.get("token_id") or ""),
-            detail={"name": parsed["name"], "role": parsed["role"], "lifetime": parsed["lifetime"], "max_usd_budget": parsed["max_usd_budget"]},
+            detail={
+                "name": parsed["name"],
+                "role": parsed["role"],
+                "lifetime": parsed["lifetime"],
+                "max_usd_budget": parsed["max_usd_budget"],
+                "allowed_mcp_tools": parsed["allowed_mcp_tools"],
+                "dlp_enabled": parsed["dlp_enabled"],
+            },
             known_secrets=_collect_known_secrets(runtime.config),
         )
         created["warning"] = "Copy this token now; it will not be shown again."
