@@ -43,21 +43,34 @@ def build_cache_key(
     payload: dict[str, Any],
     *,
     namespace: str = "",
+    tenant_id: str = "",
+    compliance_key: str = "",
+    include_user_in_key: bool | None = None,
 ) -> str:
-    """Return a SHA-256 hex digest over namespace, canonical model, and request parameters.
+    """Return a SHA-256 hex digest over tenant/namespace, model, compliance, and request params.
 
-    Transient fields (user, stream, stream_options, request_id, idempotency_key, metadata)
-    are excluded. Namespace is encoded outside the payload mapping so tenant keys cannot
-    collide or be spoofed via request fields.
+    Transient fields (stream, stream_options, request_id, idempotency_key, metadata)
+    are excluded. When a caller shares a static client-* namespace without an explicit
+    tenant_id, user is included in the key by default to reduce cross-tenant collisions.
     """
+    use_user = (
+        include_user_in_key
+        if include_user_in_key is not None
+        else (not tenant_id and namespace.startswith("client-"))
+    )
+    excluded = _EXCLUDED_KEY_FIELDS - {"user"} if use_user else _EXCLUDED_KEY_FIELDS
     filtered_payload = {
-        key: value for key, value in payload.items() if key not in _EXCLUDED_KEY_FIELDS
+        key: value for key, value in payload.items() if key not in excluded
     }
-    envelope = {
+    envelope: dict[str, Any] = {
         "model": canonical_model.strip(),
         "namespace": namespace,
         "payload": filtered_payload,
     }
+    if tenant_id:
+        envelope["tenant_id"] = tenant_id.strip()
+    if compliance_key:
+        envelope["compliance"] = compliance_key.strip()
     serialized = json.dumps(
         envelope,
         sort_keys=True,

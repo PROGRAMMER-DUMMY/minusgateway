@@ -84,7 +84,7 @@ async def test_startup_recovers_interrupted_batch_and_cancel_endpoint_works(tmp_
 
     app = create_app(config=cfg, transport=httpx.MockTransport(handler))
     with TestClient(app) as client:
-        h = {"Authorization": "Bearer client-key-w2"}
+        h = {"Authorization": "Bearer admin-key-w2"}
         recovered = client.get(f"/v1/batches/{stuck['batch_id']}", headers=h)
         assert recovered.status_code == 200
         assert recovered.json()["status"] == "failed"
@@ -93,6 +93,11 @@ async def test_startup_recovers_interrupted_batch_and_cancel_endpoint_works(tmp_
         cancelled = client.post(f"/v1/batches/{cancel_target['batch_id']}/cancel", headers=h)
         assert cancelled.status_code == 200
         assert cancelled.json()["status"] == "cancelled"
+
+        # Non-owner inference key cannot access seed-owned batches (uniform 404).
+        member_h = {"Authorization": "Bearer client-key-w2"}
+        assert client.get(f"/v1/batches/{stuck['batch_id']}", headers=member_h).status_code == 404
+        assert client.post(f"/v1/batches/{stuck['batch_id']}/cancel", headers=member_h).status_code == 404
 
         missing = client.post("/v1/batches/does-not-exist/cancel", headers=h)
         assert missing.status_code == 404

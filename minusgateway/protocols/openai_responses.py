@@ -41,6 +41,68 @@ def _extract_reasoning_text(obj: dict[str, Any]) -> str | None:
     return None
 
 
+_FAILED_FINISH_REASONS = frozenset({"error", "abort", "client_disconnected"})
+
+
+def _extract_usage_details(usage: dict[str, Any]) -> tuple[int, int]:
+    """Return (cached_tokens, reasoning_tokens) from Chat or Responses usage dicts."""
+    prompt_details = usage.get("prompt_tokens_details")
+    input_details = usage.get("input_tokens_details")
+    if isinstance(prompt_details, dict) and prompt_details.get("cached_tokens") is not None:
+        cached = _safe_nonneg_int(prompt_details.get("cached_tokens"))
+    elif isinstance(input_details, dict) and input_details.get("cached_tokens") is not None:
+        cached = _safe_nonneg_int(input_details.get("cached_tokens"))
+    else:
+        cached = _safe_nonneg_int(usage.get("cache_read_input_tokens"))
+
+    comp_details = usage.get("completion_tokens_details")
+    output_details = usage.get("output_tokens_details")
+    if isinstance(comp_details, dict) and comp_details.get("reasoning_tokens") is not None:
+        reasoning = _safe_nonneg_int(comp_details.get("reasoning_tokens"))
+    elif isinstance(output_details, dict) and output_details.get("reasoning_tokens") is not None:
+        reasoning = _safe_nonneg_int(output_details.get("reasoning_tokens"))
+    else:
+        reasoning = 0
+    return cached, reasoning
+
+
+def _build_responses_usage(
+    *,
+    input_tokens: int,
+    output_tokens: int,
+    total_tokens: int,
+    cached_tokens: int,
+    reasoning_tokens: int,
+) -> dict[str, Any]:
+    usage_out: dict[str, Any] = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+    }
+    if cached_tokens > 0:
+        usage_out["input_tokens_details"] = {"cached_tokens": cached_tokens}
+    if reasoning_tokens > 0:
+        usage_out["output_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    return usage_out
+
+
+def _resolve_responses_status(
+    finish_reason: str | None,
+    *,
+    default_missing: str,
+) -> tuple[str, str, dict[str, str] | None]:
+    """Return (sse_event_name, status, incomplete_details) for a Chat finish_reason."""
+    if finish_reason in _FAILED_FINISH_REASONS:
+        return "response.failed", "failed", None
+    if finish_reason == "length":
+        return "response.completed", "incomplete", {"reason": "max_output_tokens"}
+    if finish_reason == "content_filter":
+        return "response.completed", "incomplete", {"reason": "content_filter"}
+    if finish_reason in ("stop", "tool_calls", "function_call"):
+        return "response.completed", "completed", None
+    return "response.completed", default_missing, None
+
+
 def _format_sse_event(event_name: str, payload: dict[str, Any]) -> bytes:
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return f"event: {event_name}\ndata: {encoded}\n\n".encode("utf-8")
@@ -360,23 +422,36 @@ def chat_to_responses_response(chat_resp: dict[str, Any], requested_model: str) 
         usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens")
     )
     total_tokens = _safe_nonneg_int(usage.get("total_tokens")) or (input_tokens + output_tokens)
+    cached_tokens, reasoning_tokens = _extract_usage_details(usage)
+
+    raw_finish = first_choice.get("finish_reason")
+    finish_reason = raw_finish if isinstance(raw_finish, str) and raw_finish else None
+    _, status, incomplete_details = _resolve_responses_status(
+        finish_reason,
+        default_missing="completed",
+    )
 
     created_at = _safe_nonneg_int(chat_resp.get("created")) or int(time.time())
     model = requested_model or (chat_resp.get("model") if isinstance(chat_resp.get("model"), str) else "")
 
-    return {
+    resp_obj: dict[str, Any] = {
         "id": _normalize_response_id(chat_resp.get("id")),
         "object": "response",
         "created_at": created_at,
-        "status": "completed",
+        "status": status,
         "model": model,
         "output": output,
-        "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": total_tokens,
-        },
+        "usage": _build_responses_usage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            cached_tokens=cached_tokens,
+            reasoning_tokens=reasoning_tokens,
+        ),
     }
+    if incomplete_details is not None:
+        resp_obj["incomplete_details"] = incomplete_details
+    return resp_obj
 
 
 class ChatToResponsesStreamTranslator:
@@ -401,9 +476,12 @@ class ChatToResponsesStreamTranslator:
         self._active_tool_name: str | None = None
         self._active_chunks: list[str] = []
         self._completed_items: list[dict[str, Any]] = []
+        self._finish_reason: str | None = None
         self._input_tokens = 0
         self._output_tokens = 0
         self._total_tokens = 0
+        self._cached_tokens = 0
+        self._reasoning_tokens = 0
 
     def feed_sse_bytes(self, chunk: bytes) -> list[bytes]:
         """Feed raw upstream OpenAI SSE bytes and return translated Responses SSE event bytes."""
@@ -659,6 +737,8 @@ class ChatToResponsesStreamTranslator:
     def _process_chunk(self, chunk: dict[str, Any], *, out: list[bytes]) -> None:
         if self._finished:
             return
+        if chunk.get("error") is not None:
+            self._finish_reason = "error"
         usage = chunk.get("usage")
         if isinstance(usage, dict):
             prompt_tok = _safe_nonneg_int(
@@ -668,10 +748,15 @@ class ChatToResponsesStreamTranslator:
                 usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens")
             )
             total_tok = _safe_nonneg_int(usage.get("total_tokens"))
+            cached_tok, reasoning_tok = _extract_usage_details(usage)
             if prompt_tok > 0:
                 self._input_tokens = prompt_tok
             if comp_tok > 0:
                 self._output_tokens = comp_tok
+            if cached_tok > 0:
+                self._cached_tokens = max(self._cached_tokens, cached_tok)
+            if reasoning_tok > 0:
+                self._reasoning_tokens = max(self._reasoning_tokens, reasoning_tok)
             self._total_tokens = max(self._total_tokens, total_tok, self._input_tokens + self._output_tokens)
 
         self._ensure_started(out, chunk=chunk)
@@ -682,6 +767,9 @@ class ChatToResponsesStreamTranslator:
         for choice in choices:
             if not isinstance(choice, dict):
                 continue
+            finish_reason = choice.get("finish_reason")
+            if isinstance(finish_reason, str) and finish_reason:
+                self._finish_reason = finish_reason
             delta = choice.get("delta")
             if not isinstance(delta, dict):
                 continue
@@ -820,25 +908,34 @@ class ChatToResponsesStreamTranslator:
         self._ensure_started(out)
         self._close_active_item(out)
         total_tokens = max(self._total_tokens, self._input_tokens + self._output_tokens)
+        event_name, status, incomplete_details = _resolve_responses_status(
+            self._finish_reason,
+            default_missing="incomplete",
+        )
+        resp_obj: dict[str, Any] = {
+            "id": self._response_id,
+            "object": "response",
+            "created_at": self._created_at,
+            "status": status,
+            "model": self._requested_model,
+            "output": self._completed_items,
+            "usage": _build_responses_usage(
+                input_tokens=self._input_tokens,
+                output_tokens=self._output_tokens,
+                total_tokens=total_tokens,
+                cached_tokens=self._cached_tokens,
+                reasoning_tokens=self._reasoning_tokens,
+            ),
+        }
+        if incomplete_details is not None:
+            resp_obj["incomplete_details"] = incomplete_details
         out.append(
             _format_sse_event(
-                "response.completed",
+                event_name,
                 {
-                    "type": "response.completed",
+                    "type": event_name,
                     "sequence_number": self._next_seq(),
-                    "response": {
-                        "id": self._response_id,
-                        "object": "response",
-                        "created_at": self._created_at,
-                        "status": "completed",
-                        "model": self._requested_model,
-                        "output": self._completed_items,
-                        "usage": {
-                            "input_tokens": self._input_tokens,
-                            "output_tokens": self._output_tokens,
-                            "total_tokens": total_tokens,
-                        },
-                    },
+                    "response": resp_obj,
                 },
             )
         )

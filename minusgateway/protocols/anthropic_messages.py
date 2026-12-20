@@ -19,8 +19,28 @@ _STOP_REASON_MAP: dict[str, str] = {
     "length": "max_tokens",
     "tool_calls": "tool_use",
     "function_call": "tool_use",
-    "content_filter": "end_turn",
+    "content_filter": "refusal",
+    "abort": "error",
+    "client_disconnected": "error",
+    "error": "error",
 }
+
+
+def _extract_usage_fields(usage: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Return (input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens)."""
+    input_tokens = _safe_nonneg_int(
+        usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None else usage.get("input_tokens")
+    )
+    output_tokens = _safe_nonneg_int(
+        usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens")
+    )
+    prompt_details = usage.get("prompt_tokens_details")
+    if isinstance(prompt_details, dict) and prompt_details.get("cached_tokens") is not None:
+        cache_read = _safe_nonneg_int(prompt_details.get("cached_tokens"))
+    else:
+        cache_read = _safe_nonneg_int(usage.get("cache_read_input_tokens"))
+    cache_creation = _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
+    return input_tokens, output_tokens, cache_read, cache_creation
 
 
 def _safe_nonneg_int(val: Any) -> int:
@@ -319,9 +339,19 @@ def anthropic_to_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
         out["stream"] = payload["stream"]
 
     if "thinking" in payload and payload["thinking"] is not None:
-        effort = _thinking_to_reasoning_effort(payload["thinking"])
+        thinking_obj = payload["thinking"]
+        effort = _thinking_to_reasoning_effort(thinking_obj)
         if effort is not None:
             out["reasoning_effort"] = effort
+        if (
+            isinstance(thinking_obj, dict)
+            and thinking_obj.get("type") == "enabled"
+            and thinking_obj.get("budget_tokens") is not None
+        ):
+            out["thinking"] = {
+                "type": "enabled",
+                "budget_tokens": thinking_obj["budget_tokens"],
+            }
 
     if "tools" in payload and payload["tools"] is not None:
         out["tools"] = _translate_tools(payload["tools"])
@@ -334,7 +364,10 @@ def anthropic_to_chat_request(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _map_stop_reason(finish_reason: Any, *, has_tool_calls: bool) -> str | None:
     if isinstance(finish_reason, str) and finish_reason:
-        return _STOP_REASON_MAP.get(finish_reason, "tool_use" if has_tool_calls else "end_turn")
+        mapped = _STOP_REASON_MAP.get(finish_reason)
+        if mapped is not None:
+            return mapped
+        return "tool_use" if has_tool_calls else None
     if has_tool_calls:
         return "tool_use"
     return None
@@ -404,12 +437,15 @@ def chat_to_anthropic_response(chat_resp: dict[str, Any], requested_model: str) 
 
     raw_usage = chat_resp.get("usage")
     usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-    input_tokens = _safe_nonneg_int(
-        usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None else usage.get("input_tokens")
-    )
-    output_tokens = _safe_nonneg_int(
-        usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens")
-    )
+    input_tokens, output_tokens, cache_read, cache_creation = _extract_usage_fields(usage)
+    usage_out: dict[str, int] = {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+    }
+    if cache_read > 0:
+        usage_out["cache_read_input_tokens"] = cache_read
+    if cache_creation > 0:
+        usage_out["cache_creation_input_tokens"] = cache_creation
 
     model = requested_model or (chat_resp.get("model") if isinstance(chat_resp.get("model"), str) else "")
 
@@ -421,10 +457,7 @@ def chat_to_anthropic_response(chat_resp: dict[str, Any], requested_model: str) 
         "content": content,
         "stop_reason": _map_stop_reason(first_choice.get("finish_reason"), has_tool_calls=has_tool_calls),
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-        },
+        "usage": usage_out,
     }
 
 
@@ -447,6 +480,9 @@ class ChatToAnthropicStreamTranslator:
         self._finish_reason: str | None = None
         self._input_tokens = 0
         self._output_tokens = 0
+        self._cache_read_tokens = 0
+        self._cache_creation_tokens = 0
+        self._sent_input_tokens_in_start = False
 
     def feed_sse_bytes(self, chunk: bytes) -> list[bytes]:
         """Feed raw upstream OpenAI SSE bytes and return translated Anthropic SSE event bytes."""
@@ -582,8 +618,17 @@ class ChatToAnthropicStreamTranslator:
         if self._started:
             return
         self._started = True
+        self._sent_input_tokens_in_start = self._input_tokens > 0
         if self._message_id is None:
             self._message_id = _normalize_message_id(raw_id)
+        start_usage: dict[str, int] = {
+            "input_tokens": self._input_tokens,
+            "output_tokens": self._output_tokens,
+        }
+        if self._cache_read_tokens > 0:
+            start_usage["cache_read_input_tokens"] = self._cache_read_tokens
+        if self._cache_creation_tokens > 0:
+            start_usage["cache_creation_input_tokens"] = self._cache_creation_tokens
         out.append(
             _format_sse_event(
                 "message_start",
@@ -597,10 +642,7 @@ class ChatToAnthropicStreamTranslator:
                         "content": [],
                         "stop_reason": None,
                         "stop_sequence": None,
-                        "usage": {
-                            "input_tokens": self._input_tokens,
-                            "output_tokens": self._output_tokens,
-                        },
+                        "usage": start_usage,
                     },
                 },
             )
@@ -644,18 +686,19 @@ class ChatToAnthropicStreamTranslator:
     def _process_chunk(self, chunk: dict[str, Any], *, out: list[bytes]) -> None:
         if self._finished:
             return
+        if chunk.get("error") is not None:
+            self._finish_reason = "error"
         usage = chunk.get("usage")
         if isinstance(usage, dict):
-            prompt_tok = _safe_nonneg_int(
-                usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None else usage.get("input_tokens")
-            )
-            comp_tok = _safe_nonneg_int(
-                usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens")
-            )
+            prompt_tok, comp_tok, cache_read, cache_creation = _extract_usage_fields(usage)
             if prompt_tok > 0:
                 self._input_tokens = prompt_tok
             if comp_tok > 0:
                 self._output_tokens = comp_tok
+            if cache_read > 0:
+                self._cache_read_tokens = max(self._cache_read_tokens, cache_read)
+            if cache_creation > 0:
+                self._cache_creation_tokens = max(self._cache_creation_tokens, cache_creation)
 
         self._ensure_started(out, raw_id=chunk.get("id"))
 
@@ -751,7 +794,18 @@ class ChatToAnthropicStreamTranslator:
         self._finished = True
         self._ensure_started(out)
         self._close_active_block(out)
-        stop_reason = _map_stop_reason(self._finish_reason, has_tool_calls=self._emitted_tool_use) or "end_turn"
+        stop_reason = _map_stop_reason(self._finish_reason, has_tool_calls=self._emitted_tool_use)
+        delta_usage: dict[str, int] = {
+            "output_tokens": self._output_tokens,
+        }
+        # Rationale: Avoid overwriting message_start input_tokens with 0 or repeating
+        # it on message_delta when already emitted in message_start.
+        if self._input_tokens > 0 and not self._sent_input_tokens_in_start:
+            delta_usage["input_tokens"] = self._input_tokens
+        if self._cache_read_tokens > 0:
+            delta_usage["cache_read_input_tokens"] = self._cache_read_tokens
+        if self._cache_creation_tokens > 0:
+            delta_usage["cache_creation_input_tokens"] = self._cache_creation_tokens
         out.append(
             _format_sse_event(
                 "message_delta",
@@ -761,10 +815,7 @@ class ChatToAnthropicStreamTranslator:
                         "stop_reason": stop_reason,
                         "stop_sequence": None,
                     },
-                    "usage": {
-                        "input_tokens": self._input_tokens,
-                        "output_tokens": self._output_tokens,
-                    },
+                    "usage": delta_usage,
                 },
             )
         )

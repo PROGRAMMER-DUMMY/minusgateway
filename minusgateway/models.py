@@ -128,6 +128,10 @@ class ServerSettings:
     budget_webhook_url: str = ""
     budget_webhook_signing_secret: str = ""
     budget_webhook_cooldown_seconds: float = 3600.0
+    budget_webhook_require_signing_secret: bool = False
+    allow_unpriced_models: bool = True
+    retry_budget_percent: float = 10.0
+    retry_budget_min_concurrency: int = 3
     trace_replay_enabled: bool = False
     trace_replay_max_entries: int = 256
     trace_replay_success_sample_rate: float = 0.01

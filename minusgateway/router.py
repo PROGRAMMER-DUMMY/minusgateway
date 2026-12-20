@@ -18,6 +18,7 @@ from starlette.requests import ClientDisconnect
 
 from minusgateway.catalog import ModelCatalog, filter_targets_for_acl
 from minusgateway.compliance import (
+    ComplianceHeaderError,
     CompliancePolicy,
     filter_targets_by_compliance,
     parse_compliance_header,
@@ -67,7 +68,7 @@ from minusgateway.router_helpers import (
 )
 from minusgateway.router_helpers import _obj_is_heavy_for_estimation as _obj_is_heavy_for_estimation
 from minusgateway.router_helpers import collect_known_secrets as collect_known_secrets
-from minusgateway.routing_policy import SessionLoopDetector, compute_affinity_key
+from minusgateway.routing_policy import RetryBudget, SessionLoopDetector, compute_affinity_key
 from minusgateway.security import ClientPrincipal, scrub_secrets
 from minusgateway.sse import _MEANINGFUL_DELTA_FIELDS as _MEANINGFUL_DELTA_FIELDS
 from minusgateway.sse import _UNSET as _UNSET
@@ -76,11 +77,12 @@ from minusgateway.sse import MAX_SSE_LINE_BYTES as MAX_SSE_LINE_BYTES
 from minusgateway.sse import (
     SafeStreamingResponse,
     SSEDoneSplitter,
-    _extract_usage_details,
+    _extract_usage_details_ext,
     _extract_usage_tokens,
     _SSELineTooLongError,
     _SSEState,
 )
+from minusgateway.sse import _extract_usage_details as _extract_usage_details
 from minusgateway.sse import _has_meaningful_delta as _has_meaningful_delta
 from minusgateway.sse import _invoke_on_close as _invoke_on_close
 from minusgateway.sse import _safe_nonneg_int as _safe_nonneg_int
@@ -145,6 +147,112 @@ class GatewayRouter:
             max_repeats=max(2, int(config.server.loop_guard_max_repeats)),
             window_seconds=max(1.0, float(config.server.loop_guard_window_seconds)),
         )
+        self._retry_budget = RetryBudget(
+            ratio=max(0.0, min(1.0, float(config.server.retry_budget_percent) / 100.0)),
+            min_retry_concurrency=max(0, int(config.server.retry_budget_min_concurrency)),
+        )
+
+    def _parse_compliance_or_400(self, request: Request | None) -> CompliancePolicy:
+        try:
+            return parse_compliance_header(request.headers if request is not None else None)
+        except ComplianceHeaderError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": str(exc),
+                        "type": "invalid_request_error",
+                        "code": "invalid_compliance_header",
+                    }
+                },
+            ) from exc
+
+    def _resolve_compliance_exclusions(
+        self,
+        *,
+        policy: CompliancePolicy,
+        targets: list[tuple[str, str]],
+        feature: str | None = None,
+    ) -> set[tuple[str, str]]:
+        if not (
+            policy.require_zdr
+            or policy.require_hipaa
+            or policy.require_no_training
+            or policy.allowed_regions is not None
+            or policy.deny_free_tier
+        ):
+            return set()
+        target_pairs = [
+            (acc.id, model)
+            for prov, model in targets
+            for acc in self._config.accounts
+            if acc.provider == prov
+        ]
+        compliant_pairs = set(
+            filter_targets_by_compliance(
+                target_pairs,
+                account_tags=self._config.account_compliance,
+                policy=policy,
+                feature=feature,
+            )
+        )
+        if not compliant_pairs:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": {
+                        "message": "No configured account satisfies the requested compliance policy.",
+                        "type": "permission_error",
+                        "code": "compliance_no_eligible_account",
+                    }
+                },
+            )
+        return {pair for pair in target_pairs if pair not in compliant_pairs}
+
+    async def _send_with_disconnect_watch(
+        self,
+        req: httpx.Request,
+        request: Request | None,
+    ) -> httpx.Response | None:
+        if request is None:
+            return await self._client.send(req, stream=True)
+        send_task: asyncio.Task[httpx.Response] = asyncio.create_task(
+            self._client.send(req, stream=True)
+        )
+
+        async def _watch_disconnect() -> bool:
+            while not send_task.done():
+                if await request.is_disconnected():
+                    return True
+                await asyncio.sleep(0.05)
+            return False
+
+        watch_task: asyncio.Task[bool] = asyncio.create_task(_watch_disconnect())
+        try:
+            done, _ = await asyncio.wait(
+                {send_task, watch_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if send_task in done:
+                return send_task.result()
+            send_task.cancel()
+            try:
+                late_resp = await send_task
+            except BaseException:
+                return None
+            with anyio.CancelScope(shield=True):
+                try:
+                    await late_resp.aclose()
+                except Exception:
+                    pass
+            return None
+        finally:
+            if not watch_task.done():
+                watch_task.cancel()
+                try:
+                    await watch_task
+                except BaseException:
+                    pass
 
     def _pricing_input_rate_lookup(self, provider: str, model: str) -> float | None:
         spec = self._pricing.lookup(provider, model)
@@ -301,6 +409,8 @@ class GatewayRouter:
         finish_reason: str | None = None,
         trace_context: TraceContext | None = None,
         span_events: list[tuple[str, dict[str, Any]]] | None = None,
+        zdr_suppressed: bool = False,
+        org_id: str = "",
     ) -> None:
         provider = lease.account.provider if lease is not None else ""
         resolved_model = lease.model if lease is not None else requested_model
@@ -352,8 +462,8 @@ class GatewayRouter:
                 provider=provider,
                 account_id=account_id,
                 quota_group=quota_group,
-                input_payload=input_payload,
-                output_payload=output_payload,
+                input_payload=(None if zdr_suppressed else input_payload),
+                output_payload=(None if zdr_suppressed else output_payload),
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
@@ -378,7 +488,7 @@ class GatewayRouter:
                 operation_name=op_name,
             )
 
-        if self._trace_replay is not None:
+        if self._trace_replay is not None and not zdr_suppressed:
             self._trace_replay.record_sample(
                 request_id=request_id,
                 endpoint=endpoint,
@@ -393,6 +503,8 @@ class GatewayRouter:
                 session_id=(trace_context.session_id if trace_context is not None else ""),
                 run_id=(trace_context.run_id if trace_context is not None else ""),
                 trace_id=(trace_context.trace_id if trace_context is not None else ""),
+                org_id=org_id,
+                zdr_suppressed=zdr_suppressed,
             )
 
     def _raise_exhausted(
@@ -424,7 +536,9 @@ class GatewayRouter:
             status = last_status if last_status in (400, 404, 429, 502) else 503
             error_code = "keys_exhausted"
         safe_error = self._scrub(last_error[:300]) or "all matching keys cooling down or exhausted"
-        headers = self._response_headers(last_lease, attempts_made) if last_lease is not None else None
+        headers = self._response_headers(last_lease, attempts_made) if last_lease is not None else {}
+        if status == 429 and "Retry-After" not in headers:
+            headers["Retry-After"] = "5"
         raise HTTPException(
             status_code=status,
             detail={
@@ -434,7 +548,7 @@ class GatewayRouter:
                     "code": error_code,
                 }
             },
-            headers=headers,
+            headers=headers or None,
         )
 
     async def _enforce_principal_access_and_limits(
@@ -485,7 +599,7 @@ class GatewayRouter:
             headers = (
                 {"Retry-After": str(info["retry_after"])}
                 if info.get("retry_after") is not None
-                else None
+                else ({"Retry-After": "5"} if status == 429 else None)
             )
             raise HTTPException(
                 status_code=status,
@@ -527,9 +641,8 @@ class GatewayRouter:
             and (principal.max_usd_budget is not None or principal.max_tokens_budget is not None)
         ):
             try:
-                rows = await self._ledger.list_api_tokens(include_revoked=False)
-                match = next((r for r in rows if r.get("token_id") == principal.key_id), None)
-                if match is not None:
+                match = await self._ledger.get_api_token(principal.key_id)
+                if match is not None and match.get("revoked_at") is None:
                     if match.get("max_usd_budget") is not None:
                         await self._webhook_dispatcher.check_and_notify(
                             principal.key_id,
@@ -612,7 +725,11 @@ class GatewayRouter:
 
         if self._config.server.loop_guard_enabled and trace_ctx.session_id:
             turn_fp = self._loop_detector.compute_turn_fingerprint(payload)
-            is_loop, repeats = self._loop_detector.check_and_record(trace_ctx.session_id, turn_fp)
+            is_loop, repeats = self._loop_detector.check_and_record(
+                trace_ctx.session_id,
+                turn_fp,
+                tenant_id=(principal.org_id if principal is not None else ""),
+            )
             if is_loop:
                 raise HTTPException(
                     status_code=429,
@@ -623,37 +740,33 @@ class GatewayRouter:
                             "code": "agent_loop_detected",
                         }
                     },
+                    headers={"Retry-After": "5"},
                 )
 
-        cache_header = request.headers.get("x-minusgateway-cache") if request is not None else None
-        cache_key: str | None = None
-        if (
-            not is_stream
-            and self._response_cache is not None
-            and should_use_cache(
-                payload,
-                cache_header=cache_header,
-                enabled=self._config.server.response_cache_enabled,
+        compliance_policy: CompliancePolicy = self._parse_compliance_or_400(request)
+        zdr_suppressed = bool(compliance_policy.require_zdr or compliance_policy.require_hipaa)
+        if zdr_suppressed and payload.get("store") is True:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": {
+                        "message": "Upstream storage (store=true) is forbidden under ZDR/HIPAA compliance policy.",
+                        "type": "invalid_request_error",
+                        "code": "zdr_store_forbidden",
+                    }
+                },
             )
-        ):
-            cache_key = build_cache_key(
-                targets[0][1],
-                payload,
-                namespace=(principal.key_id if principal is not None else ""),
-            )
-            cached = self._response_cache.get(cache_key)
-            if cached is not None:
-                cached_body, cached_status = cached
-                span_events.append(("cache.lookup", {"hit": True}))
-                return JSONResponse(
-                    content=cached_body,
-                    status_code=cached_status,
-                    headers={"x-gateway-cache": "HIT"},
-                )
-            span_events.append(("cache.lookup", {"hit": False}))
+        excluded: set[tuple[str, str]] = self._resolve_compliance_exclusions(
+            policy=compliance_policy,
+            targets=targets,
+        )
 
         affinity_key = (
-            compute_affinity_key(payload, session_id=trace_ctx.session_id or None)
+            compute_affinity_key(
+                payload,
+                session_id=trace_ctx.session_id or None,
+                tenant_id=(principal.org_id if principal is not None else ""),
+            )
             if self._config.server.affinity_routing_enabled
             else None
         )
@@ -675,43 +788,51 @@ class GatewayRouter:
             estimated_tokens=est_tokens,
         )
 
+        compliance_key = (
+            f"zdr={int(compliance_policy.require_zdr)}:"
+            f"hipaa={int(compliance_policy.require_hipaa)}:"
+            f"nt={int(compliance_policy.require_no_training)}:"
+            f"nf={int(compliance_policy.deny_free_tier)}:"
+            f"r={','.join(compliance_policy.allowed_regions or ())}"
+        )
+        cache_header = request.headers.get("x-minusgateway-cache") if request is not None else None
+        cache_key: str | None = None
+        if (
+            not is_stream
+            and not zdr_suppressed
+            and self._response_cache is not None
+            and should_use_cache(
+                payload,
+                cache_header=cache_header,
+                enabled=self._config.server.response_cache_enabled,
+            )
+        ):
+            cache_key = build_cache_key(
+                targets[0][1],
+                payload,
+                namespace=(principal.key_id if principal is not None else ""),
+                tenant_id=(principal.org_id if principal is not None else ""),
+                compliance_key=compliance_key,
+            )
+            cached = self._response_cache.get(cache_key)
+            if cached is not None:
+                cached_body, cached_status = cached
+                await self._release_principal_reservation(
+                    principal,
+                    pt_date=reserved_pt_date,
+                    reservation_id=reservation_id,
+                    rollback_request_count=False,
+                )
+                span_events.append(("cache.lookup", {"hit": True}))
+                return JSONResponse(
+                    content=cached_body,
+                    status_code=cached_status,
+                    headers={"x-gateway-cache": "HIT"},
+                )
+            span_events.append(("cache.lookup", {"hit": False}))
+
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
-        excluded: set[tuple[str, str]] = set()
-        compliance_policy: CompliancePolicy = parse_compliance_header(
-            request.headers if request is not None else None
-        )
-        if (
-            compliance_policy.require_zdr
-            or compliance_policy.require_no_training
-            or compliance_policy.allowed_regions is not None
-            or compliance_policy.deny_free_tier
-        ):
-            target_pairs = [
-                (acc.id, model)
-                for prov, model in targets
-                for acc in self._config.accounts
-                if acc.provider == prov
-            ]
-            compliant_pairs = set(
-                filter_targets_by_compliance(
-                    target_pairs,
-                    account_tags=self._config.account_compliance,
-                    policy=compliance_policy,
-                )
-            )
-            if not compliant_pairs:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": {
-                            "message": "No configured account satisfies the requested compliance policy.",
-                            "type": "permission_error",
-                            "code": "compliance_no_eligible_account",
-                        }
-                    },
-                )
-            excluded.update(pair for pair in target_pairs if pair not in compliant_pairs)
         last_status: int | None = None
         last_error = ""
         last_lease: CandidateLease | None = None
@@ -752,6 +873,7 @@ class GatewayRouter:
                         reservation_id=reservation_id,
                         trace_context=trace_ctx,
                         span_events=span_events,
+                        zdr_suppressed=zdr_suppressed,
                     )
                     if result is not None:
                         if cache_key is not None and self._response_cache is not None:
@@ -781,6 +903,7 @@ class GatewayRouter:
                     prompt_tokens_est=prompt_tokens_est,
                     trace_context=trace_ctx,
                     span_events=span_events,
+                    zdr_suppressed=zdr_suppressed,
                 )
                 if stream_result is not None:
                     handed_off_stream = isinstance(stream_result, SafeStreamingResponse)
@@ -859,6 +982,7 @@ class GatewayRouter:
         response_normalizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         trace_context: TraceContext | None = None,
         span_events: list[tuple[str, dict[str, Any]]] | None = None,
+        zdr_suppressed: bool = False,
     ) -> tuple[JSONResponse | None, int | None, str]:
         lease_settled = False
         try:
@@ -868,6 +992,12 @@ class GatewayRouter:
                     headers=upstream_req.headers,
                     json=upstream_req.json_body,
                 )
+            except httpx.PoolTimeout as exc:
+                safe_err = self._scrub(f"Local HTTP pool saturated: {exc}")
+                with anyio.CancelScope(shield=True):
+                    await self._ledger.release_without_commit(lease)
+                    lease_settled = True
+                return None, 503, safe_err
             except httpx.HTTPError as exc:
                 safe_err = self._scrub(str(exc))
                 with anyio.CancelScope(shield=True):
@@ -906,7 +1036,9 @@ class GatewayRouter:
                     return None, 502, safe_err
 
                 prompt_tok, comp_tok, total_tok = _extract_usage_tokens(data)
-                cached_tok, _, reasoning_tok = _extract_usage_details(data)
+                cached_tok, create_5m_tok, create_1h_tok, reasoning_tok, reasoning_sep = (
+                    _extract_usage_details_ext(data)
+                )
                 if response_normalizer is not None:
                     data = response_normalizer(data)
                 if not track_completion_tokens:
@@ -917,6 +1049,10 @@ class GatewayRouter:
                     prompt_tokens=prompt_tok,
                     completion_tokens=comp_tok,
                     cached_tokens=cached_tok,
+                    cache_creation_tokens=create_5m_tok,
+                    cache_creation_1h_tokens=create_1h_tok,
+                    reasoning_tokens=reasoning_tok,
+                    reasoning_separate=reasoning_sep,
                 )
                 cost_usd = cost_res.cost_usd
                 if endpoint == "chat.completions":
@@ -925,9 +1061,13 @@ class GatewayRouter:
                         prompt_tokens=prompt_tok,
                         completion_tokens=comp_tok,
                         cached_tokens=cached_tok,
+                        cache_creation_tokens=create_5m_tok + create_1h_tok,
                         reasoning_tokens=reasoning_tok,
+                        reasoning_separate=reasoning_sep,
                         cost_result=cost_res,
                     )
+                if self._config.server.dlp_enabled or bool(principal and principal.dlp_enabled):
+                    data, _ = redact_payload(data, known_secrets=self._known_secrets)
                 req_events = list(span_events) if span_events else []
                 req_events.append(
                     (
@@ -984,6 +1124,8 @@ class GatewayRouter:
                     finish_reason=finish_reason_val,
                     trace_context=trace_context,
                     span_events=req_events,
+                    zdr_suppressed=zdr_suppressed,
+                    org_id=(principal.org_id if principal is not None else ""),
                 )
                 return (
                     JSONResponse(
@@ -1096,6 +1238,7 @@ class GatewayRouter:
         reservation_id: str | None = None,
         trace_context: TraceContext | None = None,
         span_events: list[tuple[str, dict[str, Any]]] | None = None,
+        zdr_suppressed: bool = False,
     ) -> tuple[JSONResponse | None, int | None, str]:
         try:
             adapter = self._registry.get_adapter(lease.account.protocol)
@@ -1134,6 +1277,7 @@ class GatewayRouter:
             response_normalizer=response_normalizer,
             trace_context=trace_context,
             span_events=span_events,
+            zdr_suppressed=zdr_suppressed,
         )
 
     async def _execute_streaming_chat_handshake(
@@ -1152,6 +1296,7 @@ class GatewayRouter:
         prompt_tokens_est: int = 0,
         trace_context: TraceContext | None = None,
         span_events: list[tuple[str, dict[str, Any]]] | None = None,
+        zdr_suppressed: bool = False,
     ) -> tuple[SafeStreamingResponse | JSONResponse | None, int | None, str]:
         adapter = self._registry.get_adapter(lease.account.protocol)
         spec = self._spec_for_lease(lease)
@@ -1176,7 +1321,13 @@ class GatewayRouter:
                     json=upstream_req.json_body,
                 )
                 try:
-                    upstream_resp = await self._client.send(req, stream=True)
+                    upstream_resp = await self._send_with_disconnect_watch(req, request)
+                except httpx.PoolTimeout as exc:
+                    safe_err = self._scrub(f"Local HTTP pool saturated: {exc}")
+                    with anyio.CancelScope(shield=True):
+                        await self._ledger.release_without_commit(lease)
+                        lease_settled = True
+                    return None, 503, safe_err
                 except httpx.HTTPError as exc:
                     safe_err = self._scrub(str(exc))
                     with anyio.CancelScope(shield=True):
@@ -1193,10 +1344,65 @@ class GatewayRouter:
                     )
                     return None, 503, safe_err
 
+                if upstream_resp is None:
+                    with anyio.CancelScope(shield=True):
+                        await self._ledger.release_without_commit(lease)
+                        await self._record_principal_tokens(
+                            principal,
+                            0,
+                            reservation_id=reservation_id,
+                        )
+                        lease_settled = True
+                    dt_ms = (time.perf_counter() - t_start) * 1000.0
+                    self._record_outcome(
+                        endpoint="chat.completions",
+                        telemetry_name="chat.completions.stream",
+                        request_id=request_id,
+                        lease=lease,
+                        requested_model=requested_model,
+                        input_payload=payload.get("messages"),
+                        output_payload=None,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        latency_ms=dt_ms,
+                        ttft_ms=None,
+                        ttft_wall=None,
+                        start_ns=start_ns,
+                        end_ns=start_ns + max(0, int(round(dt_ms * 1_000_000.0))),
+                        attempts=attempt,
+                        stream=True,
+                        status_code=499,
+                        outcome="client_disconnect",
+                        error="client_disconnected",
+                        finish_reason="client_disconnected",
+                        trace_context=trace_context,
+                        span_events=span_events,
+                        zdr_suppressed=zdr_suppressed,
+                        org_id=(principal.org_id if principal is not None else ""),
+                    )
+                    return (
+                        JSONResponse(
+                            content={
+                                "error": {
+                                    "message": "Client disconnected before stream start.",
+                                    "type": "client_disconnect",
+                                    "code": "client_disconnect",
+                                }
+                            },
+                            status_code=499,
+                        ),
+                        499,
+                        "client_disconnected",
+                    )
+
                 if upstream_resp.status_code == 200:
                     if request is not None and await request.is_disconnected():
                         with anyio.CancelScope(shield=True):
-                            await upstream_resp.aclose()
+                            try:
+                                await upstream_resp.aclose()
+                            except Exception:
+                                pass
                             await self._ledger.release_without_commit(lease)
                             await self._record_principal_tokens(
                                 principal,
@@ -1204,6 +1410,34 @@ class GatewayRouter:
                                 reservation_id=reservation_id,
                             )
                             lease_settled = True
+                        dt_ms = (time.perf_counter() - t_start) * 1000.0
+                        self._record_outcome(
+                            endpoint="chat.completions",
+                            telemetry_name="chat.completions.stream",
+                            request_id=request_id,
+                            lease=lease,
+                            requested_model=requested_model,
+                            input_payload=payload.get("messages"),
+                            output_payload=None,
+                            prompt_tokens=0,
+                            completion_tokens=0,
+                            total_tokens=0,
+                            latency_ms=dt_ms,
+                            ttft_ms=None,
+                            ttft_wall=None,
+                            start_ns=start_ns,
+                            end_ns=start_ns + max(0, int(round(dt_ms * 1_000_000.0))),
+                            attempts=attempt,
+                            stream=True,
+                            status_code=499,
+                            outcome="client_disconnect",
+                            error="client_disconnected",
+                            finish_reason="client_disconnected",
+                            trace_context=trace_context,
+                            span_events=span_events,
+                            zdr_suppressed=zdr_suppressed,
+                            org_id=(principal.org_id if principal is not None else ""),
+                        )
                         return (
                             JSONResponse(
                                 content={
@@ -1239,6 +1473,7 @@ class GatewayRouter:
                         ),
                         trace_context=trace_context,
                         span_events=span_events,
+                        zdr_suppressed=zdr_suppressed,
                     )
                     lease_handed_off = True
                     return response, 200, ""
@@ -1368,6 +1603,7 @@ class GatewayRouter:
         allowed_tools: frozenset[str] = frozenset(),
         trace_context: TraceContext | None = None,
         span_events: list[tuple[str, dict[str, Any]]] | None = None,
+        zdr_suppressed: bool = False,
     ) -> SafeStreamingResponse:
         state = _SSEState(t_start=t_start)
         cleanup_state: dict[str, Any] = {
@@ -1399,17 +1635,27 @@ class GatewayRouter:
                 clean_eof = bool(cleanup_state["clean_eof"])
                 err_msg: str | None = cleanup_state["stream_error"] or state.stream_error
                 is_disconnected = bool(cleanup_state["client_disconnected"])
-                observed_tokens = state.total_tokens or (state.prompt_tokens + state.completion_tokens)
+                observed_tokens = state.total_tokens or (
+                    state.prompt_tokens
+                    + state.completion_tokens
+                    + (state.reasoning_tokens if state.reasoning_separate else 0)
+                )
 
                 if observed_tokens > 0:
                     billed_tokens = observed_tokens
-                elif (clean_eof and err_msg is None and not is_disconnected) or is_disconnected:
+                elif clean_eof and err_msg is None and not is_disconnected:
+                    billed_tokens = max(1, prompt_tokens_est + (state.output_chars // 4))
+                elif is_disconnected and state.output_chars > 0:
+                    # Rationale: Upstream already streamed billed output before disconnect;
+                    # only 0-byte disconnects (no usage, no output chars) charge 0.
                     billed_tokens = max(1, prompt_tokens_est + (state.output_chars // 4))
                 else:
+                    # Rationale: 0-byte disconnects charge 0 tokens and $0.00 (matching pre-header 499).
                     billed_tokens = 0
 
                 stream_cost_usd = 0.0
                 stream_cost_source = "unconfigured"
+                effective_finish_reason = state.finish_reason
                 if clean_eof and err_msg is None and not is_disconnected:
                     stream_cost_res = self._pricing.compute_cost(
                         lease.account.provider,
@@ -1417,6 +1663,10 @@ class GatewayRouter:
                         prompt_tokens=state.prompt_tokens,
                         completion_tokens=state.completion_tokens,
                         cached_tokens=state.cached_tokens,
+                        cache_creation_tokens=state.cache_creation_tokens,
+                        cache_creation_1h_tokens=state.cache_creation_1h_tokens,
+                        reasoning_tokens=state.reasoning_tokens,
+                        reasoning_separate=state.reasoning_separate,
                     )
                     stream_cost_usd = stream_cost_res.cost_usd
                     stream_cost_source = stream_cost_res.cost_source
@@ -1428,6 +1678,56 @@ class GatewayRouter:
                     )
                     outcome = "success"
                     status_code = 200
+                elif is_disconnected and observed_tokens > 0:
+                    stream_cost_res = self._pricing.compute_cost(
+                        lease.account.provider,
+                        lease.model,
+                        prompt_tokens=state.prompt_tokens,
+                        completion_tokens=state.completion_tokens,
+                        cached_tokens=state.cached_tokens,
+                        cache_creation_tokens=state.cache_creation_tokens,
+                        cache_creation_1h_tokens=state.cache_creation_1h_tokens,
+                        reasoning_tokens=state.reasoning_tokens,
+                        reasoning_separate=state.reasoning_separate,
+                    )
+                    stream_cost_usd = stream_cost_res.cost_usd
+                    stream_cost_source = stream_cost_res.cost_source
+                    # Rationale: Upstream already emitted usage tokens before disconnect;
+                    # commit GCRA and USD cost instead of refunding upstream quota.
+                    await self._ledger.commit_success(
+                        lease,
+                        actual_tokens=observed_tokens,
+                        ttft_ms=state.ttft_ms,
+                        cost_usd=stream_cost_usd,
+                    )
+                    outcome = "client_disconnect"
+                    status_code = 499
+                    effective_finish_reason = "client_disconnected"
+                    if err_msg is None:
+                        err_msg = "client_disconnected"
+                elif is_disconnected and state.output_chars > 0:
+                    # Rationale: Streamed output without a trailing usage frame bills the
+                    # principal to prevent mid-stream disconnect budget bypass while
+                    # releasing the upstream lease.
+                    stream_cost_res = self._pricing.compute_cost(
+                        lease.account.provider,
+                        lease.model,
+                        prompt_tokens=prompt_tokens_est,
+                        completion_tokens=state.output_chars // 4,
+                        cached_tokens=state.cached_tokens,
+                        cache_creation_tokens=state.cache_creation_tokens,
+                        cache_creation_1h_tokens=state.cache_creation_1h_tokens,
+                        reasoning_tokens=state.reasoning_tokens,
+                        reasoning_separate=state.reasoning_separate,
+                    )
+                    stream_cost_usd = stream_cost_res.cost_usd
+                    stream_cost_source = stream_cost_res.cost_source
+                    await self._ledger.release_without_commit(lease)
+                    outcome = "client_disconnect"
+                    status_code = 499
+                    effective_finish_reason = "client_disconnected"
+                    if err_msg is None:
+                        err_msg = "client_disconnected"
                 elif err_msg is not None:
                     err_status = int(cleanup_state["stream_error_status"] or state.stream_error_status or 502)
                     await self._ledger.mark_failure(
@@ -1437,12 +1737,17 @@ class GatewayRouter:
                     )
                     outcome = "error"
                     status_code = err_status
+                    effective_finish_reason = effective_finish_reason or "error"
                 else:
                     await self._ledger.release_without_commit(lease)
                     outcome = "client_disconnect" if is_disconnected else "error"
                     status_code = 499 if is_disconnected else 502
-                    if err_msg is None and is_disconnected:
-                        err_msg = "client_disconnected"
+                    if is_disconnected:
+                        effective_finish_reason = "client_disconnected"
+                        if err_msg is None:
+                            err_msg = "client_disconnected"
+                    else:
+                        effective_finish_reason = effective_finish_reason or "truncated_eof"
 
                 await self._record_principal_tokens(
                     principal,
@@ -1484,8 +1789,11 @@ class GatewayRouter:
                     cost_source=stream_cost_source,
                     cached_tokens=state.cached_tokens,
                     reasoning_tokens=state.reasoning_tokens,
+                    finish_reason=effective_finish_reason,
                     trace_context=trace_context,
                     span_events=req_events,
+                    zdr_suppressed=zdr_suppressed,
+                    org_id=(principal.org_id if principal is not None else ""),
                 )
 
         async def _stream_body() -> AsyncIterator[bytes]:
@@ -1521,6 +1829,10 @@ class GatewayRouter:
                     prompt_tokens=state.prompt_tokens,
                     completion_tokens=state.completion_tokens,
                     cached_tokens=state.cached_tokens,
+                    cache_creation_tokens=state.cache_creation_tokens,
+                    cache_creation_1h_tokens=state.cache_creation_1h_tokens,
+                    reasoning_tokens=state.reasoning_tokens,
+                    reasoning_separate=state.reasoning_separate,
                 )
                 return _usage_chunk_separator() + state.build_final_usage_chunk_bytes(
                     fallback_id=request_id,
@@ -1552,10 +1864,13 @@ class GatewayRouter:
                 last_heartbeat_perf = now_perf
                 last_heartbeat_wall = now_wall
                 try:
-                    await self._ledger.heartbeat_lease(
+                    renewed = await self._ledger.heartbeat_lease(
                         lease,
                         reservation_id=reservation_id,
                     )
+                    if not renewed:
+                        cleanup_state["stream_error"] = "lease_expired"
+                        cleanup_state["stream_error_status"] = 504
                 except Exception:
                     pass
 
@@ -1601,6 +1916,8 @@ class GatewayRouter:
                                 _record_tail(out_eof)
                                 yield out_eof
                         if eof_done:
+                            state.saw_done = True
+                        if eof_done:
                             if cf_translator is not None:
                                 flushed = cf_translator.flush()
                                 if flushed:
@@ -1636,7 +1953,17 @@ class GatewayRouter:
                                 usage_chunk = _build_usage_chunk()
                                 _record_tail(usage_chunk)
                                 yield usage_chunk
-                        cleanup_state["clean_eof"] = True
+                        cleanup_state["clean_eof"] = bool(
+                            state.clean_protocol_eof
+                            or (
+                                state.stream_error is None
+                                and (
+                                    state.prompt_tokens > 0
+                                    or state.completion_tokens > 0
+                                    or state.total_tokens > 0
+                                )
+                            )
+                        )
                         break
 
                     if not chunk:
@@ -1650,6 +1977,7 @@ class GatewayRouter:
                             _record_tail(out_before)
                             yield out_before
                     if saw_done:
+                        state.saw_done = True
                         if cf_translator is not None:
                             flushed = cf_translator.flush()
                             if flushed:
@@ -1721,6 +2049,12 @@ class GatewayRouter:
                 last_error="No provider configured",
             )
 
+        if self._config.server.dlp_enabled or bool(principal and principal.dlp_enabled):
+            payload, _ = redact_payload(payload, known_secrets=self._known_secrets)
+        compliance_policy = self._parse_compliance_or_400(request)
+        zdr_suppressed = bool(compliance_policy.require_zdr or compliance_policy.require_hipaa)
+        excluded = self._resolve_compliance_exclusions(policy=compliance_policy, targets=targets)
+
         if _is_heavy_token_estimation_payload(payload):
             est_tokens = await asyncio.to_thread(estimate_request_tokens, payload, include_output=False)
         else:
@@ -1734,41 +2068,6 @@ class GatewayRouter:
 
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
-        excluded: set[tuple[str, str]] = set()
-        compliance_policy: CompliancePolicy = parse_compliance_header(
-            request.headers if request is not None else None
-        )
-        if (
-            compliance_policy.require_zdr
-            or compliance_policy.require_no_training
-            or compliance_policy.allowed_regions is not None
-            or compliance_policy.deny_free_tier
-        ):
-            target_pairs = [
-                (acc.id, model)
-                for prov, model in targets
-                for acc in self._config.accounts
-                if acc.provider == prov
-            ]
-            compliant_pairs = set(
-                filter_targets_by_compliance(
-                    target_pairs,
-                    account_tags=self._config.account_compliance,
-                    policy=compliance_policy,
-                )
-            )
-            if not compliant_pairs:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": {
-                            "message": "No configured account satisfies the requested compliance policy.",
-                            "type": "permission_error",
-                            "code": "compliance_no_eligible_account",
-                        }
-                    },
-                )
-            excluded.update(pair for pair in target_pairs if pair not in compliant_pairs)
         last_status: int | None = None
         last_error = ""
         last_lease: CandidateLease | None = None
@@ -1817,6 +2116,7 @@ class GatewayRouter:
                     track_completion_tokens=False,
                     principal=principal,
                     reservation_id=reservation_id,
+                    zdr_suppressed=zdr_suppressed,
                 )
                 if result is not None:
                     reservation_settled = True
@@ -1898,6 +2198,9 @@ class GatewayRouter:
             )
         if self._config.server.dlp_enabled or bool(principal and principal.dlp_enabled):
             payload, _ = redact_payload(payload, known_secrets=self._known_secrets)
+        compliance_policy = self._parse_compliance_or_400(request)
+        zdr_suppressed = bool(compliance_policy.require_zdr or compliance_policy.require_hipaa)
+        excluded = self._resolve_compliance_exclusions(policy=compliance_policy, targets=targets)
         est_tokens = max(1, estimate_request_tokens(payload, include_output=track_completion_tokens))
         targets, reserved_pt_date, reservation_id = await self._enforce_principal_access_and_limits(
             principal=principal,
@@ -1907,41 +2210,6 @@ class GatewayRouter:
         )
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
-        excluded: set[tuple[str, str]] = set()
-        compliance_policy: CompliancePolicy = parse_compliance_header(
-            request.headers if request is not None else None
-        )
-        if (
-            compliance_policy.require_zdr
-            or compliance_policy.require_no_training
-            or compliance_policy.allowed_regions is not None
-            or compliance_policy.deny_free_tier
-        ):
-            target_pairs = [
-                (acc.id, model)
-                for prov, model in targets
-                for acc in self._config.accounts
-                if acc.provider == prov
-            ]
-            compliant_pairs = set(
-                filter_targets_by_compliance(
-                    target_pairs,
-                    account_tags=self._config.account_compliance,
-                    policy=compliance_policy,
-                )
-            )
-            if not compliant_pairs:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": {
-                            "message": "No configured account satisfies the requested compliance policy.",
-                            "type": "permission_error",
-                            "code": "compliance_no_eligible_account",
-                        }
-                    },
-                )
-            excluded.update(pair for pair in target_pairs if pair not in compliant_pairs)
         last_status: int | None = None
         last_error = ""
         last_lease: CandidateLease | None = None
@@ -1999,6 +2267,7 @@ class GatewayRouter:
                     track_completion_tokens=track_completion_tokens,
                     principal=principal,
                     reservation_id=reservation_id,
+                    zdr_suppressed=zdr_suppressed,
                 )
                 if result is not None:
                     reservation_settled = True
@@ -2108,6 +2377,11 @@ class GatewayRouter:
                 last_status=400,
                 last_error="No provider configured",
             )
+        if self._config.server.dlp_enabled or bool(principal and principal.dlp_enabled):
+            form_fields, _ = redact_payload(form_fields, known_secrets=self._known_secrets)
+        compliance_policy = self._parse_compliance_or_400(request)
+        zdr_suppressed = bool(compliance_policy.require_zdr or compliance_policy.require_hipaa)
+        excluded = self._resolve_compliance_exclusions(policy=compliance_policy, targets=targets)
         est_tokens = max(64, int((len(file_bytes) / 16000.0) * 32.0))
         targets, reserved_pt_date, reservation_id = await self._enforce_principal_access_and_limits(
             principal=principal,
@@ -2117,46 +2391,12 @@ class GatewayRouter:
         )
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
-        excluded: set[tuple[str, str]] = set()
-        compliance_policy: CompliancePolicy = parse_compliance_header(
-            request.headers if request is not None else None
-        )
-        if (
-            compliance_policy.require_zdr
-            or compliance_policy.require_no_training
-            or compliance_policy.allowed_regions is not None
-            or compliance_policy.deny_free_tier
-        ):
-            target_pairs = [
-                (acc.id, model)
-                for prov, model in targets
-                for acc in self._config.accounts
-                if acc.provider == prov
-            ]
-            compliant_pairs = set(
-                filter_targets_by_compliance(
-                    target_pairs,
-                    account_tags=self._config.account_compliance,
-                    policy=compliance_policy,
-                )
-            )
-            if not compliant_pairs:
-                raise HTTPException(
-                    status_code=403,
-                    detail={
-                        "error": {
-                            "message": "No configured account satisfies the requested compliance policy.",
-                            "type": "permission_error",
-                            "code": "compliance_no_eligible_account",
-                        }
-                    },
-                )
-            excluded.update(pair for pair in target_pairs if pair not in compliant_pairs)
         last_status: int | None = None
         last_error = ""
         last_lease: CandidateLease | None = None
         attempts_made = 0
         t_start = time.perf_counter()
+        start_ns = time.time_ns()
         reservation_settled = False
 
         try:
@@ -2202,34 +2442,91 @@ class GatewayRouter:
                     )
                     if resp.status_code == 200:
                         data = resp.json()
+                        if self._config.server.dlp_enabled or bool(principal and principal.dlp_enabled):
+                            data, _ = redact_payload(data, known_secrets=self._known_secrets)
+                        duration_s = data.get("duration") if isinstance(data, dict) else None
+                        actual_tokens = (
+                            max(1, int(round(float(duration_s) * 32.0)))
+                            if isinstance(duration_s, (int, float)) and not isinstance(duration_s, bool) and duration_s > 0
+                            else est_tokens
+                        )
                         dt_ms = (time.perf_counter() - t_start) * 1000.0
                         audio_cost = self._pricing.compute_cost(
                             lease.account.provider,
                             lease.model,
-                            prompt_tokens=est_tokens,
+                            prompt_tokens=actual_tokens,
                             completion_tokens=0,
                         )
                         with anyio.CancelScope(shield=True):
                             await self._ledger.commit_success(
                                 lease,
-                                actual_tokens=est_tokens,
+                                actual_tokens=actual_tokens,
                                 latency_ms=dt_ms,
                                 cost_usd=audio_cost.cost_usd,
                             )
                             await self._record_principal_tokens(
                                 principal,
-                                est_tokens,
+                                actual_tokens,
                                 reservation_id=reservation_id,
                                 cost_usd=audio_cost.cost_usd,
                             )
                             lease_settled = True
                             reservation_settled = True
+                        self._record_outcome(
+                            endpoint="audio.transcriptions",
+                            telemetry_name="audio.transcriptions",
+                            request_id=request_id,
+                            lease=lease,
+                            requested_model=requested_model,
+                            input_payload=None,
+                            output_payload=None,
+                            prompt_tokens=actual_tokens,
+                            completion_tokens=0,
+                            total_tokens=actual_tokens,
+                            latency_ms=dt_ms,
+                            ttft_ms=None,
+                            ttft_wall=None,
+                            start_ns=start_ns,
+                            end_ns=start_ns + max(0, int(round(dt_ms * 1_000_000.0))),
+                            attempts=attempt,
+                            stream=False,
+                            status_code=200,
+                            outcome="success",
+                            error=None,
+                            cost_usd=audio_cost.cost_usd,
+                            cost_source=audio_cost.cost_source,
+                            zdr_suppressed=zdr_suppressed,
+                            org_id=(principal.org_id if principal is not None else ""),
+                        )
                         return JSONResponse(content=data, status_code=200, headers=self._response_headers(lease, attempt))
+                    if 300 <= resp.status_code < 400:
+                        redirect_err = f"Unexpected upstream redirect HTTP {resp.status_code}"
+                        with anyio.CancelScope(shield=True):
+                            cd = await self._ledger.mark_failure(lease, status_code=502, error_text=redirect_err)
+                            lease_settled = True
+                        self._emit_failover(
+                            request_id=request_id,
+                            lease=lease,
+                            status_code=502,
+                            reason="upstream_redirect",
+                            attempt=attempt,
+                            stream=False,
+                            cooldown_seconds=cd,
+                        )
+                        last_status, last_error = 502, redirect_err
+                        continue
                     safe_err = self._scrub(resp.text[:500])
                     should_retry, is_acct_wide, fail_reason = _classify_retryable_failure(resp.status_code, safe_err)
                     if should_retry:
+                        retry_after = parse_retry_after(resp.headers.get("retry-after"))
                         with anyio.CancelScope(shield=True):
-                            cd = await self._ledger.mark_failure(lease, status_code=resp.status_code, error_text=safe_err, account_wide=is_acct_wide)
+                            cd = await self._ledger.mark_failure(
+                                lease,
+                                status_code=resp.status_code,
+                                error_text=safe_err,
+                                retry_after_seconds=retry_after,
+                                account_wide=is_acct_wide,
+                            )
                             lease_settled = True
                         self._emit_failover(request_id=request_id, lease=lease, status_code=resp.status_code, reason=fail_reason, attempt=attempt, stream=False, cooldown_seconds=cd)
                         last_status, last_error = resp.status_code, safe_err
@@ -2240,6 +2537,12 @@ class GatewayRouter:
                         lease_settled = True
                         reservation_settled = True
                     return JSONResponse(content=self._safe_error_json(resp), status_code=resp.status_code, headers=self._response_headers(lease, attempt))
+                except httpx.PoolTimeout as exc:
+                    safe_err = self._scrub(f"Local HTTP pool saturated: {exc}")
+                    with anyio.CancelScope(shield=True):
+                        await self._ledger.release_without_commit(lease)
+                        lease_settled = True
+                    last_status, last_error = 503, safe_err
                 except httpx.HTTPError as exc:
                     safe_err = self._scrub(str(exc))
                     with anyio.CancelScope(shield=True):

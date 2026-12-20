@@ -37,6 +37,21 @@ _TRACEPARENT_RE = re.compile(r"^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$"
 _NON_PRINTABLE_ASCII_RE = re.compile(r"[^\x20-\x7e]+")
 _BAGGAGE_KEY_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
 _SAFE_CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9_.:/-]+$")
+SPOOFABLE_BAGGAGE_KEYS = frozenset(
+    {
+        "tenant_id",
+        "org_id",
+        "team_id",
+        "project_id",
+        "authorization",
+        "cookie",
+        "role",
+        "scope",
+        "key_id",
+        "user_id",
+        "x-api-key",
+    }
+)
 
 HEADER_TRACEPARENT = "traceparent"
 HEADER_TRACESTATE = "tracestate"
@@ -105,12 +120,34 @@ def parse_tracestate(header: str | None, max_len: int = 512) -> str:
     return cleaned[:max_len]
 
 
+def strip_sensitive_baggage(
+    baggage: Mapping[str, str] | None,
+    *,
+    allowlist: frozenset[str] | set[str] | None = None,
+) -> dict[str, str]:
+    """Remove spoofable identity/auth keys and optionally enforce an explicit key allowlist."""
+    if not baggage:
+        return {}
+    lower_allow = {k.lower() for k in allowlist} if allowlist is not None else None
+    cleaned: dict[str, str] = {}
+    for key, val in baggage.items():
+        if not isinstance(key, str) or not isinstance(val, str):
+            continue
+        norm = key.strip().lower()
+        if norm in SPOOFABLE_BAGGAGE_KEYS:
+            continue
+        if lower_allow is not None and norm not in lower_allow:
+            continue
+        cleaned[key] = val
+    return cleaned
+
+
 def parse_baggage(
     header: str | None,
     max_entries: int = 16,
     max_value_len: int = 128,
 ) -> dict[str, str]:
-    """Parse a W3C baggage header while rejecting control chars and bounding size."""
+    """Parse a W3C baggage header while rejecting control chars, spoofable keys, and bounding size."""
     if not isinstance(header, str) or not header or max_entries <= 0 or max_value_len <= 0:
         return {}
 
@@ -128,10 +165,51 @@ def parse_baggage(
         val = raw_val.strip(" ")
         if not key or len(key) > _BAGGAGE_MAX_KEY_LEN or _BAGGAGE_KEY_RE.fullmatch(key) is None:
             continue
+        if key.lower() in SPOOFABLE_BAGGAGE_KEYS:
+            continue
         if not val:
             continue
         result[key] = val[:max_value_len]
     return result
+
+
+def format_baggage(
+    baggage: Mapping[str, str] | None,
+    *,
+    allowlist: frozenset[str] | set[str] | None = None,
+    max_entries: int = 16,
+    max_value_len: int = 128,
+    max_bytes: int = 8192,
+) -> str:
+    """Serialize sanitized W3C baggage obeying key allowlist, spoofable stripping, and byte caps."""
+    if not baggage or max_entries <= 0 or max_value_len <= 0 or max_bytes <= 0:
+        return ""
+    filtered = strip_sensitive_baggage(baggage, allowlist=allowlist)
+    parts: list[str] = []
+    total_bytes = 0
+    for key, val in filtered.items():
+        if len(parts) >= max_entries:
+            break
+        clean_key = key.strip(" ")
+        clean_val = val.strip(" ")[:max_value_len]
+        if (
+            not clean_key
+            or not clean_val
+            or len(clean_key) > _BAGGAGE_MAX_KEY_LEN
+            or _BAGGAGE_KEY_RE.fullmatch(clean_key) is None
+            or _has_non_printable_ascii(clean_key)
+            or _has_non_printable_ascii(clean_val)
+            or "," in clean_val
+            or ";" in clean_val
+        ):
+            continue
+        entry = f"{clean_key}={clean_val}"
+        entry_bytes = len(entry.encode("utf-8")) + (1 if parts else 0)
+        if total_bytes + entry_bytes > max_bytes:
+            break
+        parts.append(entry)
+        total_bytes += entry_bytes
+    return ",".join(parts)
 
 
 def sanitize_correlation_id(raw: str | None, max_len: int = 128) -> str:

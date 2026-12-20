@@ -51,10 +51,10 @@ class FakeAsyncRedis:
         self.eval_calls.append((script, numkeys, *keys_and_args))
         assert numkeys == 1
         key = str(keys_and_args[0])
-        now_ts = float(keys_and_args[1])
-        emission_interval = float(keys_and_args[2])
-        burst_tolerance = float(keys_and_args[3])
-        cost = float(keys_and_args[4])
+        now_ts = time.time()
+        emission_interval = float(keys_and_args[1])
+        burst_tolerance = float(keys_and_args[2])
+        cost = float(keys_and_args[3])
 
         if cost <= 0:
             return [1, "0"]
@@ -239,11 +239,10 @@ async def test_redis_backend_protocol_prefix_gcra_cooldown_cache_and_publish() -
     assert allowed is True
     assert retry_after == 0.0
     assert len(fake.eval_calls) == 1
-    script, numkeys, key_arg, now_arg, emission_arg, burst_tol_arg, cost_arg = fake.eval_calls[0]
+    script, numkeys, key_arg, emission_arg, burst_tol_arg, cost_arg = fake.eval_calls[0]
     assert script == REDIS_GCRA_LUA_SCRIPT
     assert numkeys == 1
     assert key_arg == "custom:gcra:tok-1"
-    assert now_arg == 200.0
     assert emission_arg == pytest.approx(2.0)
     assert burst_tol_arg == pytest.approx(4.0)
     assert cost_arg == 1
@@ -321,10 +320,10 @@ async def test_redis_backend_default_prefix_and_bytes_decode() -> None:
 
 
 def test_redis_lua_script_and_postgres_schema_ddl() -> None:
+    assert 'redis.call("TIME")' in REDIS_GCRA_LUA_SCRIPT
     assert "ARGV[1]" in REDIS_GCRA_LUA_SCRIPT
     assert "ARGV[2]" in REDIS_GCRA_LUA_SCRIPT
     assert "ARGV[3]" in REDIS_GCRA_LUA_SCRIPT
-    assert "ARGV[4]" in REDIS_GCRA_LUA_SCRIPT
     assert "KEYS[1]" in REDIS_GCRA_LUA_SCRIPT
     assert "PX" in REDIS_GCRA_LUA_SCRIPT
 

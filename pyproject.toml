@@ -35,6 +35,9 @@ lint = [
     "mypy>=1.13.0",
     "pip-audit>=2.7.0",
 ]
+sbom = [
+    "cyclonedx-bom>=7.0.0",
+]
 
 [project.scripts]
 minusgateway = "minusgateway.cli:app"
@@ -65,3 +68,6 @@ python_version = "3.11"
 ignore_missing_imports = true
 warn_unused_ignores = true
 check_untyped_defs = true
+
+[tool.uv]
+exclude-newer = "14 days"

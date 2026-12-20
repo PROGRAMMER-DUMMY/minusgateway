@@ -12,6 +12,7 @@ import pytest
 
 from minusgateway.compliance import (
     AccountComplianceTags,
+    ComplianceHeaderError,
     CompliancePolicy,
     filter_targets_by_compliance,
     is_account_compliant,
@@ -388,9 +389,9 @@ def test_parse_compliance_header() -> None:
     partial = parse_compliance_header({"X-MinusGateway-Compliance": "unknown, zdr"})
     assert partial == CompliancePolicy(require_zdr=True)
 
-    # Control characters invalidate the header value.
-    ctrl = parse_compliance_header({"X-MinusGateway-Compliance": "zdr\r\nno-free"})
-    assert ctrl == CompliancePolicy()
+    # Control characters fail closed by raising ComplianceHeaderError.
+    with pytest.raises(ComplianceHeaderError):
+        parse_compliance_header({"X-MinusGateway-Compliance": "zdr\r\nno-free"})
 
 
 def test_new_modules_have_no_inline_imports_or_cloud_sdks() -> None:

@@ -175,19 +175,37 @@ def test_guardrails_compliance_replay_and_capabilities_end_to_end(tmp_path: Path
             headers={**h_client, "X-MinusGateway-Compliance": "zdr,no-training,no-free,region=eu"},
             json={
                 "model": "nvidia/test-model",
-                "messages": [{"role": "user", "content": "email bob@example.com"}],
+                "messages": [{"role": "user", "content": "zdr confidential payload"}],
             },
         )
         assert compliant.status_code == 200
         assert compliant.headers["x-gateway-account"] == "eu-zdr"
 
-        # Non-admin denied replay endpoints.
+        # Non-admin denied replay endpoints; ZDR request must not be persisted to replay.
         assert client.get("/v1/replay/samples", headers=h_client).status_code == 403
+        zdr_samples = client.get("/v1/replay/samples", headers=h_admin)
+        assert zdr_samples.status_code == 200
+        assert zdr_samples.json()["enabled"] is True
+        assert zdr_samples.json()["data"] == []
+
+        # Non-ZDR request is recorded with PII redacted.
+        replayable = client.post(
+            "/v1/chat/completions",
+            headers={**h_client, "X-MinusGateway-Compliance": "no-training,no-free,region=eu"},
+            json={
+                "model": "nvidia/test-model",
+                "messages": [{"role": "user", "content": "email bob@example.com"}],
+            },
+        )
+        assert replayable.status_code == 200
+        assert replayable.headers["x-gateway-account"] == "eu-zdr"
+
         samples = client.get("/v1/replay/samples", headers=h_admin)
         assert samples.status_code == 200
         assert samples.json()["enabled"] is True
         assert len(samples.json()["data"]) >= 1
         assert "bob@example.com" not in json.dumps(samples.json()["data"])
+        assert "zdr confidential payload" not in json.dumps(samples.json()["data"])
 
         fixtures = client.get("/v1/replay/fixtures", headers=h_admin)
         assert fixtures.status_code == 200

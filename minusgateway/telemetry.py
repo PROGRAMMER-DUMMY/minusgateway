@@ -317,6 +317,8 @@ def _apply_genai_attributes(
         and isinstance(reasoning_tokens, int)
         and reasoning_tokens >= 0
     ):
+        span.set_attribute("gen_ai.usage.reasoning.output_tokens", int(reasoning_tokens))
+        # Keep legacy attribute for existing dashboards/queries during migration.
         span.set_attribute("gen_ai.usage.reasoning_tokens", int(reasoning_tokens))
     if isinstance(finish_reason, str) and finish_reason:
         safe_finish = _sanitize_scalar_str(

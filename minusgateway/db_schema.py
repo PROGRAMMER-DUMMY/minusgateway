@@ -1,4 +1,4 @@
-"""SQLite schema DDL and idempotent v1-to-v5 migrations for QuotaLedger."""
+"""SQLite schema DDL and idempotent v1-to-v7 migrations for QuotaLedger."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from typing import Any
 
 from minusgateway.providers.registry import NVIDIA_MODEL_PREFIXES
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
+DEFAULT_ORG_ID = "00000000-0000-0000-0000-000000000000"
 
 _PROJECT_GROUP_RE = re.compile(r"^([a-z0-9_-]+?)-proj-\d+$", re.IGNORECASE)
 
@@ -376,6 +377,298 @@ def create_v6_tables_and_columns_sync(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE api_tokens ADD COLUMN {col_name} {col_def}")
 
 
+def create_v7_tables_and_columns_sync(conn: sqlite3.Connection) -> None:
+    """Add schema v7 multi-tenant, billing, outbox, audit, and batch claim tables and columns."""
+    now_ts = time.time()
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS organizations (
+            org_id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'deleted')),
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO organizations (org_id, slug, name, status, metadata_json, created_at, updated_at)
+        VALUES (?, 'default', 'Default Organization', 'active', '{}', ?, ?)
+        """,
+        (DEFAULT_ORG_ID, now_ts, now_ts),
+    )
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS teams (
+            team_id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'deleted')),
+            max_usd_budget_nanodollars INTEGER,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE (org_id, slug),
+            UNIQUE (org_id, team_id),
+            FOREIGN KEY (org_id) REFERENCES organizations(org_id)
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS projects (
+            project_id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL,
+            team_id TEXT NOT NULL,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'suspended', 'deleted')),
+            max_usd_budget_nanodollars INTEGER,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE (org_id, slug),
+            UNIQUE (org_id, project_id),
+            FOREIGN KEY (org_id) REFERENCES organizations(org_id),
+            FOREIGN KEY (org_id, team_id) REFERENCES teams(org_id, team_id)
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS budget_windows (
+            window_id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL,
+            scope_type TEXT NOT NULL CHECK(scope_type IN ('org', 'team', 'project', 'token')),
+            scope_id TEXT NOT NULL,
+            window_kind TEXT NOT NULL CHECK(window_kind IN ('hourly', 'daily', 'weekly', 'monthly', 'total')),
+            window_start REAL NOT NULL,
+            window_end REAL NOT NULL,
+            limit_nanodollars INTEGER,
+            used_nanodollars INTEGER NOT NULL DEFAULT 0,
+            reserved_nanodollars INTEGER NOT NULL DEFAULT 0,
+            reset_policy TEXT NOT NULL DEFAULT 'calendar',
+            updated_at REAL NOT NULL,
+            UNIQUE (org_id, scope_type, scope_id, window_kind, window_start),
+            FOREIGN KEY (org_id) REFERENCES organizations(org_id)
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS usage_ledger (
+            entry_id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL,
+            team_id TEXT,
+            project_id TEXT,
+            token_id TEXT,
+            request_id TEXT NOT NULL DEFAULT '',
+            idempotency_key TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            account_id TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_nanodollars INTEGER NOT NULL DEFAULT 0,
+            billing_source TEXT NOT NULL DEFAULT 'upstream_pooled' CHECK(
+                billing_source IN (
+                    'upstream_pooled',
+                    'upstream_byok',
+                    'gateway_exact_cache',
+                    'gateway_semantic_cache',
+                    'batch_discount'
+                )
+            ),
+            created_at REAL NOT NULL,
+            UNIQUE (org_id, idempotency_key),
+            FOREIGN KEY (org_id) REFERENCES organizations(org_id)
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_usage_ledger_org_created
+        ON usage_ledger (org_id, created_at DESC)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS billing_events (
+            event_id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL,
+            team_id TEXT,
+            project_id TEXT,
+            token_id TEXT,
+            idempotency_key TEXT NOT NULL,
+            event_type TEXT NOT NULL DEFAULT 'llm.usage',
+            provider TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '',
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_nanodollars INTEGER NOT NULL CHECK(cost_nanodollars >= 0),
+            currency TEXT NOT NULL DEFAULT 'USD',
+            billing_source TEXT NOT NULL CHECK(
+                billing_source IN (
+                    'upstream_pooled',
+                    'upstream_byok',
+                    'gateway_exact_cache',
+                    'gateway_semantic_cache',
+                    'batch_discount'
+                )
+            ),
+            event_ts REAL NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL,
+            UNIQUE (org_id, idempotency_key),
+            FOREIGN KEY (org_id) REFERENCES organizations(org_id)
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_billing_events_org_ts
+        ON billing_events (org_id, event_ts DESC)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS billing_outbox (
+            outbox_id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL,
+            event_id TEXT NOT NULL,
+            sink_name TEXT NOT NULL,
+            idempotency_key TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'PENDING' CHECK(
+                state IN (
+                    'PENDING',
+                    'LEASED',
+                    'RETRY_WAIT',
+                    'DELIVERED_ACKED',
+                    'DEAD_LETTER_MANUAL_REVIEW',
+                    'EXPIRED_WINDOW'
+                )
+            ),
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            max_attempts INTEGER NOT NULL DEFAULT 10,
+            next_attempt_at REAL NOT NULL,
+            lease_owner TEXT,
+            lease_expires_at REAL,
+            event_ts REAL NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            last_error TEXT NOT NULL DEFAULT '',
+            acked_at REAL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            UNIQUE (sink_name, idempotency_key),
+            FOREIGN KEY (org_id) REFERENCES organizations(org_id),
+            FOREIGN KEY (event_id) REFERENCES billing_events(event_id)
+        ) STRICT
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_billing_outbox_claim
+        ON billing_outbox (state, next_attempt_at, lease_expires_at)
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS batch_item_receipts (
+            batch_id TEXT NOT NULL,
+            custom_id TEXT NOT NULL,
+            org_id TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(
+                status IN ('pending', 'in_progress', 'completed', 'failed', 'cancelled')
+            ),
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            result_json TEXT,
+            error_text TEXT NOT NULL DEFAULT '',
+            cost_nanodollars INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL,
+            PRIMARY KEY (batch_id, custom_id),
+            FOREIGN KEY (batch_id) REFERENCES batch_jobs(batch_id),
+            FOREIGN KEY (org_id) REFERENCES organizations(org_id)
+        ) STRICT
+        """
+    )
+
+    token_cols = table_columns(conn, "api_tokens")
+    token_alter_defs = (
+        ("org_id", f"TEXT NOT NULL DEFAULT '{DEFAULT_ORG_ID}'"),
+        ("team_id", "TEXT"),
+        ("project_id", "TEXT"),
+        ("scope_role", "TEXT NOT NULL DEFAULT 'member'"),
+        ("cost_nanodollars_used_total", "INTEGER NOT NULL DEFAULT 0"),
+        ("cost_nanodollars_reserved_total", "INTEGER NOT NULL DEFAULT 0"),
+        ("rotated_from", "TEXT"),
+        ("policy_version", "INTEGER NOT NULL DEFAULT 1"),
+        ("idempotency_key", "TEXT"),
+        ("allowed_mcp_servers_json", "TEXT"),
+        ("mcp_server_tools_json", "TEXT"),
+    )
+    for col_name, col_def in token_alter_defs:
+        if col_name not in token_cols:
+            conn.execute(f"ALTER TABLE api_tokens ADD COLUMN {col_name} {col_def}")
+
+    batch_cols = table_columns(conn, "batch_jobs")
+    batch_alter_defs = (
+        ("org_id", f"TEXT NOT NULL DEFAULT '{DEFAULT_ORG_ID}'"),
+        ("team_id", "TEXT"),
+        ("project_id", "TEXT"),
+        ("idempotency_key", "TEXT"),
+        ("upstream_batch_id", "TEXT"),
+        ("storage_prefix", "TEXT NOT NULL DEFAULT ''"),
+        ("lease_owner", "TEXT"),
+        ("heartbeat_at", "REAL"),
+        ("lease_expires_at", "REAL"),
+        ("attempt_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("max_attempts", "INTEGER NOT NULL DEFAULT 3"),
+        ("next_attempt_at", "REAL"),
+    )
+    for col_name, col_def in batch_alter_defs:
+        if col_name not in batch_cols:
+            conn.execute(f"ALTER TABLE batch_jobs ADD COLUMN {col_name} {col_def}")
+
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_batch_jobs_org_created
+        ON batch_jobs (org_id, created_at DESC)
+        """
+    )
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_batch_jobs_claim
+        ON batch_jobs (status, next_attempt_at, lease_expires_at)
+        """
+    )
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_batch_jobs_org_idem
+        ON batch_jobs (org_id, idempotency_key)
+        WHERE idempotency_key IS NOT NULL
+        """
+    )
+
+    audit_cols = table_columns(conn, "admin_audit_log")
+    audit_alter_defs = (
+        ("org_id", f"TEXT NOT NULL DEFAULT '{DEFAULT_ORG_ID}'"),
+        ("request_id", "TEXT NOT NULL DEFAULT ''"),
+        ("seq_no", "INTEGER"),
+    )
+    for col_name, col_def in audit_alter_defs:
+        if col_name not in audit_cols:
+            conn.execute(f"ALTER TABLE admin_audit_log ADD COLUMN {col_name} {col_def}")
+
+
 def migrate_and_create_schema_sync(conn: sqlite3.Connection) -> None:
     """Create missing tables and atomically migrate schema through SCHEMA_VERSION."""
     user_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -385,6 +678,7 @@ def migrate_and_create_schema_sync(conn: sqlite3.Connection) -> None:
         create_v4_tables_and_columns_sync(conn)
         create_v5_tables_and_columns_sync(conn)
         create_v6_tables_and_columns_sync(conn)
+        create_v7_tables_and_columns_sync(conn)
         return
 
     now_ts = time.time()
@@ -439,6 +733,7 @@ def migrate_and_create_schema_sync(conn: sqlite3.Connection) -> None:
         create_v4_tables_and_columns_sync(conn)
         create_v5_tables_and_columns_sync(conn)
         create_v6_tables_and_columns_sync(conn)
+        create_v7_tables_and_columns_sync(conn)
 
         for prov, qgroup, model, pt_date, reqs, toks in legacy_daily_rows:
             conn.execute(

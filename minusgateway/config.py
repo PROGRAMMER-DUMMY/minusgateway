@@ -292,6 +292,14 @@ def load_config(
             input_per_1m=spec.input_per_1m,
             output_per_1m=spec.output_per_1m,
             cached_input_per_1m=spec.cached_input_per_1m,
+            source=spec.source,
+            cache_creation_5m_per_1m=spec.cache_creation_5m_per_1m,
+            cache_creation_1h_per_1m=spec.cache_creation_1h_per_1m,
+            reasoning_output_per_1m=spec.reasoning_output_per_1m,
+            batch_discount_bps=spec.batch_discount_bps,
+            min_cache_tokens=spec.min_cache_tokens,
+            effective_from=spec.effective_from,
+            currency=spec.currency,
         )
         for key, spec in yaml_schema.model_pricing.items()
     }
@@ -332,6 +340,10 @@ def load_config(
             no_training=tags.no_training,
             region=tags.region,
             tier=tags.tier,
+            batch_zdr_eligible=tags.batch_zdr_eligible,
+            files_zdr_eligible=tags.files_zdr_eligible,
+            grounding_enabled=tags.grounding_enabled,
+            cross_region_global=tags.cross_region_global,
         )
         for acct_id, tags in yaml_schema.account_compliance.items()
     }

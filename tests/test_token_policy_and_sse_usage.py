@@ -186,7 +186,7 @@ def test_schema_v5_migrates_to_v6_with_mcp_and_dlp_columns(tmp_path: Path) -> No
         migrate_and_create_schema_sync(conn)
         version = conn.execute("PRAGMA user_version").fetchone()[0]
         cols = {row[1] for row in conn.execute("PRAGMA table_info(api_tokens)").fetchall()}
-        assert version == SCHEMA_VERSION == 6
+        assert version == SCHEMA_VERSION == 7
         assert "allowed_mcp_tools_json" in cols
         assert "dlp_enabled" in cols
     finally:

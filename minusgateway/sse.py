@@ -67,13 +67,22 @@ def _extract_usage_tokens(body: dict[str, Any]) -> tuple[int, int, int]:
     """Extract normalized (prompt_tokens, completion_tokens, total_tokens) across OpenAI, Anthropic, Responses, and Gemini."""
     usage, um = _usage_containers(body)
     if usage is not None:
+        cache_read = _safe_nonneg_int(usage.get("cache_read_input_tokens"))
+        cache_creation = _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
         if usage.get("prompt_tokens") is not None:
-            prompt = _safe_nonneg_int(usage.get("prompt_tokens"))
+            raw_prompt = _safe_nonneg_int(usage.get("prompt_tokens"))
+            if (cache_read > 0 or cache_creation > 0) and raw_prompt < (cache_read + cache_creation):
+                # Rationale: Mixed OpenAI/Anthropic payloads can carry uncached prompt_tokens
+                # smaller than cache_read + cache_creation; preserve all components instead of dropping writes.
+                prompt = raw_prompt + cache_read + cache_creation
+            elif usage.get("input_tokens") is not None and (cache_read > 0 or cache_creation > 0):
+                anth_sum = _safe_nonneg_int(usage.get("input_tokens")) + cache_read + cache_creation
+                prompt = max(raw_prompt, anth_sum)
+            else:
+                prompt = raw_prompt
         else:
             # Anthropic input_tokens excludes cache_read/cache_creation; OpenAI Responses omits those two keys.
             uncached_input = _safe_nonneg_int(usage.get("input_tokens"))
-            cache_read = _safe_nonneg_int(usage.get("cache_read_input_tokens"))
-            cache_creation = _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
             prompt = uncached_input + cache_read + cache_creation
         comp_raw = usage.get("completion_tokens") if usage.get("completion_tokens") is not None else usage.get("output_tokens")
         completion = _safe_nonneg_int(comp_raw)
@@ -90,8 +99,8 @@ def _extract_usage_tokens(body: dict[str, Any]) -> tuple[int, int, int]:
     return 0, 0, 0
 
 
-def _extract_usage_details(body: dict[str, Any]) -> tuple[int, int, int]:
-    """Return (cached_tokens, cache_creation_tokens, reasoning_tokens) across OpenAI, Anthropic, Responses, and Gemini."""
+def _extract_usage_details_ext(body: dict[str, Any]) -> tuple[int, int, int, int, bool]:
+    """Return (cached_tokens, cache_creation_5m_tokens, cache_creation_1h_tokens, reasoning_tokens, reasoning_separate)."""
     usage, um = _usage_containers(body)
     if usage is not None:
         prompt_details = usage.get("prompt_tokens_details")
@@ -104,7 +113,17 @@ def _extract_usage_details(body: dict[str, Any]) -> tuple[int, int, int]:
             cached_raw = usage.get("cache_read_input_tokens")
         cached = _safe_nonneg_int(cached_raw)
 
-        creation = _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
+        creation_total = _safe_nonneg_int(usage.get("cache_creation_input_tokens"))
+        creation_5m = creation_total
+        creation_1h = 0
+        creation_obj = usage.get("cache_creation")
+        if isinstance(creation_obj, dict):
+            ephemeral_5m = _safe_nonneg_int(creation_obj.get("ephemeral_5m_input_tokens"))
+            ephemeral_1h = _safe_nonneg_int(creation_obj.get("ephemeral_1h_input_tokens"))
+            if ephemeral_5m > 0 or ephemeral_1h > 0:
+                creation_1h = ephemeral_1h
+                remainder = max(0, creation_total - ephemeral_5m - ephemeral_1h)
+                creation_5m = ephemeral_5m + remainder
 
         comp_details = usage.get("completion_tokens_details")
         output_details = usage.get("output_tokens_details")
@@ -115,16 +134,25 @@ def _extract_usage_details(body: dict[str, Any]) -> tuple[int, int, int]:
         else:
             reasoning_raw = None
         reasoning = _safe_nonneg_int(reasoning_raw)
-        return cached, creation, reasoning
+        return cached, creation_5m, creation_1h, reasoning, False
 
     if um is not None:
+        thoughts = _safe_nonneg_int(um.get("thoughtsTokenCount"))
         return (
             _safe_nonneg_int(um.get("cachedContentTokenCount")),
             0,
-            _safe_nonneg_int(um.get("thoughtsTokenCount")),
+            0,
+            thoughts,
+            thoughts > 0,
         )
 
-    return 0, 0, 0
+    return 0, 0, 0, 0, False
+
+
+def _extract_usage_details(body: dict[str, Any]) -> tuple[int, int, int]:
+    """Return (cached_tokens, cache_creation_tokens, reasoning_tokens) across OpenAI, Anthropic, Responses, and Gemini."""
+    cached, creation_5m, creation_1h, reasoning, _ = _extract_usage_details_ext(body)
+    return cached, creation_5m + creation_1h, reasoning
 
 
 def _has_meaningful_delta(delta: dict[str, Any]) -> bool:
@@ -240,7 +268,10 @@ class _SSEState:
         self.total_tokens = 0
         self.cached_tokens = 0
         self.cache_creation_tokens = 0
+        self.cache_creation_1h_tokens = 0
         self.reasoning_tokens = 0
+        self.reasoning_separate = False
+        self.finish_reason: str | None = None
         self.ttft_ms: float | None = None
         self.ttft_wall: datetime.datetime | None = None
         self.output_chunks: list[str] = []
@@ -252,6 +283,13 @@ class _SSEState:
         self.last_chunk_id: str | None = None
         self.last_chunk_model: str | None = None
         self.last_chunk_created: int | None = None
+
+    @property
+    def clean_protocol_eof(self) -> bool:
+        """Return True only when an explicit protocol terminator or non-error finish_reason was seen."""
+        if self.stream_error is not None:
+            return False
+        return self.saw_done or (self.finish_reason is not None and self.finish_reason != "error")
 
     def flush_pending(self) -> None:
         """Flush any buffered event lines without closing the incremental UTF-8 decoder."""
@@ -266,7 +304,8 @@ class _SSEState:
         cost_source: str | None = None,
     ) -> bytes:
         """Format a trailing OpenAI-compatible usage chunk with cached_tokens and USD cost."""
-        total_tokens = self.total_tokens or (self.prompt_tokens + self.completion_tokens)
+        extra_reasoning = self.reasoning_tokens if self.reasoning_separate else 0
+        total_tokens = self.total_tokens or (self.prompt_tokens + self.completion_tokens + extra_reasoning)
         created_ts = (
             self.last_chunk_created if self.last_chunk_created is not None else int(time.time())
         )
@@ -279,6 +318,9 @@ class _SSEState:
             },
             "cost": float(cost_usd),
         }
+        total_cache_creation = self.cache_creation_tokens + self.cache_creation_1h_tokens
+        if total_cache_creation > 0:
+            usage_payload["cache_creation_input_tokens"] = int(total_cache_creation)
         if cost_source:
             usage_payload["cost_source"] = cost_source
         if self.reasoning_tokens > 0:
@@ -412,6 +454,7 @@ class _SSEState:
         self.current_data_lines.clear()
 
         if event_type == "error":
+            self.finish_reason = "error"
             self.stream_error = (
                 self._extract_error_message(data_str, preparsed_json=preparsed_json)
                 or "upstream sse event: error"
@@ -444,6 +487,7 @@ class _SSEState:
             self.last_chunk_created = chunk_created
 
         if event.get("error") is not None:
+            self.finish_reason = "error"
             err_obj = event["error"]
             if isinstance(err_obj, dict):
                 raw_code = err_obj.get("code") or err_obj.get("status")
@@ -454,7 +498,9 @@ class _SSEState:
                 self.stream_error = str(err_obj)[:500] or "upstream stream error"
             return
 
-        if str(event.get("type") or "") == "response.failed":
+        ev_type_str = str(event.get("type") or "")
+        if ev_type_str == "response.failed":
+            self.finish_reason = "error"
             resp_obj = event.get("response")
             resp_err: Any = None
             if isinstance(resp_obj, dict):
@@ -472,6 +518,15 @@ class _SSEState:
                 self.stream_error = "response.failed"
             return
 
+        if ev_type_str == "response.completed" and self.finish_reason is None:
+            self.finish_reason = "stop"
+        elif ev_type_str == "response.incomplete" and self.finish_reason is None:
+            self.finish_reason = "length"
+        elif isinstance(event.get("delta"), dict):
+            anth_stop = event["delta"].get("stop_reason")
+            if isinstance(anth_stop, str) and anth_stop:
+                self.finish_reason = anth_stop
+
         prompt_tok, comp_tok, total_tok = _extract_usage_tokens(event)
         if prompt_tok > 0 or comp_tok > 0 or total_tok > 0:
             if prompt_tok > 0:
@@ -483,20 +538,29 @@ class _SSEState:
                 total_tok,
                 self.prompt_tokens + self.completion_tokens,
             )
-        cached_tok, cache_create_tok, reasoning_tok = _extract_usage_details(event)
+        cached_tok, create_5m_tok, create_1h_tok, reasoning_tok, reasoning_sep = (
+            _extract_usage_details_ext(event)
+        )
         if cached_tok > 0:
             self.cached_tokens = max(self.cached_tokens, cached_tok)
-        if cache_create_tok > 0:
-            self.cache_creation_tokens = max(self.cache_creation_tokens, cache_create_tok)
+        if create_5m_tok > 0:
+            self.cache_creation_tokens = max(self.cache_creation_tokens, create_5m_tok)
+        if create_1h_tok > 0:
+            self.cache_creation_1h_tokens = max(self.cache_creation_1h_tokens, create_1h_tok)
         if reasoning_tok > 0:
             self.reasoning_tokens = max(self.reasoning_tokens, reasoning_tok)
+            if reasoning_sep:
+                self.reasoning_separate = True
 
         for choice in event.get("choices") or ():
             if not isinstance(choice, dict):
                 continue
-            if choice.get("finish_reason") == "error":
-                self.stream_error = "upstream stream finish_reason=error"
-                return
+            raw_finish_reason = choice.get("finish_reason")
+            if isinstance(raw_finish_reason, str) and raw_finish_reason:
+                self.finish_reason = raw_finish_reason
+                if raw_finish_reason == "error":
+                    self.stream_error = "upstream stream finish_reason=error"
+                    return
             delta = choice.get("delta")
             if not isinstance(delta, dict):
                 continue

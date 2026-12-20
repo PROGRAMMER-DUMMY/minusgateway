@@ -263,6 +263,7 @@ def compute_affinity_key(
     payload: Mapping[str, Any],
     *,
     session_id: str | None = None,
+    tenant_id: str = "",
 ) -> str | None:
     """Compute a privacy-preserving cache/routing affinity key for a request payload.
 
@@ -270,11 +271,17 @@ def compute_affinity_key(
     so raw session identifiers are never exposed in logs or cache keys. Otherwise extracts
     leading system/developer messages and payload.get("tools"), serializes them as canonical
     sorted-key JSON, and returns "pfx:<sha256[:24]>" when non-empty, else None.
+
+    When tenant_id is non-empty after stripping whitespace, it salts the SHA-256 input
+    so distinct tenants never collide or poison each other's session/prefix affinity.
     """
+    tenant_salt = tenant_id.strip() if isinstance(tenant_id, str) else ""
+    salt_prefix = f"tenant:{tenant_salt}\x00" if tenant_salt else ""
+
     if isinstance(session_id, str):
         cleaned_session = session_id.strip()
         if cleaned_session:
-            return f"sess:{_sha256_hex(cleaned_session)[:24]}"
+            return f"sess:{_sha256_hex(f'{salt_prefix}{cleaned_session}')[:24]}"
 
     leading_messages: list[Mapping[str, Any]] = []
     messages = payload.get("messages")
@@ -303,7 +310,7 @@ def compute_affinity_key(
     if has_tools:
         prefix_doc["tools"] = tools
 
-    return f"pfx:{_sha256_hex(_canonical_json(prefix_doc))[:24]}"
+    return f"pfx:{_sha256_hex(f'{salt_prefix}{_canonical_json(prefix_doc)}')[:24]}"
 
 
 def _normalize_tool_arguments(raw_args: Any) -> Any:
@@ -350,11 +357,27 @@ def _extract_last_tool_call(message: Mapping[str, Any]) -> dict[str, Any] | None
     return None
 
 
+@dataclass(slots=True)
+class _SessionWindow:
+    events: deque[tuple[float, str]]
+    counts: dict[str, int]
+
+
+def _decrement_fingerprint_count(counts: dict[str, int], fingerprint: str) -> None:
+    remaining = counts.get(fingerprint, 0) - 1
+    if remaining <= 0:
+        counts.pop(fingerprint, None)
+    else:
+        counts[fingerprint] = remaining
+
+
 class SessionLoopDetector:
     """Thread-safe bounded LRU sliding-window detector for repeated agent turns.
 
-    Only SHA-256 hex fingerprints and monotonic timestamps are retained in memory;
-    raw message or tool argument text is never stored.
+    Scoped by (tenant_id, session_id) with a bounded per-session deque and incremental
+    fingerprint count map for amortized O(1) checks under lock. Only SHA-256 hex
+    fingerprints and monotonic timestamps are retained in memory; raw message or tool
+    argument text is never stored.
     """
 
     def __init__(
@@ -363,6 +386,7 @@ class SessionLoopDetector:
         max_repeats: int = 4,
         window_seconds: float = 60.0,
         max_sessions: int = 1024,
+        max_events_per_session: int = 256,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if isinstance(max_repeats, bool) or not isinstance(max_repeats, int) or max_repeats < 1:
@@ -376,13 +400,20 @@ class SessionLoopDetector:
             raise ValueError("window_seconds must be a finite non-negative number.")
         if isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions < 0:
             raise ValueError("max_sessions must be an integer >= 0.")
+        if (
+            isinstance(max_events_per_session, bool)
+            or not isinstance(max_events_per_session, int)
+            or max_events_per_session < 1
+        ):
+            raise ValueError("max_events_per_session must be an integer >= 1.")
 
         self._max_repeats = max_repeats
         self._window_seconds = float(window_seconds)
         self._max_sessions = max_sessions
+        self._max_events_per_session = max_events_per_session
         self._clock = clock
         self._lock = threading.Lock()
-        self._sessions: OrderedDict[str, deque[tuple[float, str]]] = OrderedDict()
+        self._sessions: OrderedDict[tuple[str, str], _SessionWindow] = OrderedDict()
 
     @staticmethod
     def compute_turn_fingerprint(payload: Mapping[str, Any]) -> str:
@@ -406,24 +437,37 @@ class SessionLoopDetector:
             target = {"kind": "empty"}
         return _sha256_hex(_canonical_json(target))
 
-    def check_and_record(self, session_key: str, fingerprint: str) -> tuple[bool, int]:
-        """Record a turn fingerprint for session_key and return (is_loop_detected, repeat_count)."""
+    def check_and_record(
+        self,
+        session_key: str,
+        fingerprint: str,
+        *,
+        tenant_id: str = "",
+    ) -> tuple[bool, int]:
+        """Record a turn fingerprint for (tenant_id, session_key) and return (is_loop, repeat_count)."""
+        clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+        scoped_key = (clean_tenant, session_key)
         with self._lock:
             now = self._clock()
             if self._max_sessions == 0:
                 return (1 >= self._max_repeats, 1)
 
-            events = self._sessions.get(session_key)
-            if events is not None:
-                while events and (now - events[0][0]) >= self._window_seconds:
-                    events.popleft()
-                self._sessions.move_to_end(session_key)
+            window = self._sessions.get(scoped_key)
+            if window is not None:
+                while window.events and (now - window.events[0][0]) >= self._window_seconds:
+                    _, expired_fp = window.events.popleft()
+                    _decrement_fingerprint_count(window.counts, expired_fp)
+                while len(window.events) >= self._max_events_per_session:
+                    _, evicted_fp = window.events.popleft()
+                    _decrement_fingerprint_count(window.counts, evicted_fp)
+                self._sessions.move_to_end(scoped_key)
             else:
-                events = deque()
-                self._sessions[session_key] = events
+                window = _SessionWindow(events=deque(), counts={})
+                self._sessions[scoped_key] = window
 
-            events.append((now, fingerprint))
-            repeat_count = sum(1 for _, recorded_fp in events if recorded_fp == fingerprint)
+            window.events.append((now, fingerprint))
+            repeat_count = window.counts.get(fingerprint, 0) + 1
+            window.counts[fingerprint] = repeat_count
 
             while len(self._sessions) > self._max_sessions:
                 self._sessions.popitem(last=False)
@@ -574,3 +618,229 @@ def classify_request_complexity(
         return "simple"
 
     return "standard"
+
+
+@dataclass(slots=True)
+class _ProviderRetryRing:
+    epochs: list[int]
+    originals: list[int]
+    retries: list[int]
+    total_originals: int = 0
+    total_retries: int = 0
+    overflow_count: int = 0
+
+
+class RetryBudget:
+    """Thread-safe Google SRE sliding-window retry budget per upstream provider.
+
+    # Rationale: Caps retries at ratio (default 10%) of original requests across a
+    # sliding 10-second ring buffer with a small min_retry_concurrency floor (default 3)
+    # so degraded upstreams cannot amplify traffic into retry storms.
+    """
+
+    def __init__(
+        self,
+        *,
+        ratio: float = 0.10,
+        window_seconds: float = 10.0,
+        buckets: int = 10,
+        min_retry_concurrency: int = 3,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if (
+            isinstance(ratio, bool)
+            or not isinstance(ratio, (int, float))
+            or not math.isfinite(ratio)
+            or ratio < 0.0
+            or ratio > 1.0
+        ):
+            raise ValueError("ratio must be a finite number in [0.0, 1.0].")
+        if (
+            isinstance(window_seconds, bool)
+            or not isinstance(window_seconds, (int, float))
+            or not math.isfinite(window_seconds)
+            or window_seconds <= 0.0
+        ):
+            raise ValueError("window_seconds must be a finite positive number.")
+        if isinstance(buckets, bool) or not isinstance(buckets, int) or buckets < 1:
+            raise ValueError("buckets must be an integer >= 1.")
+        if (
+            isinstance(min_retry_concurrency, bool)
+            or not isinstance(min_retry_concurrency, int)
+            or min_retry_concurrency < 0
+        ):
+            raise ValueError("min_retry_concurrency must be an integer >= 0.")
+
+        self._ratio = float(ratio)
+        self._window_seconds = float(window_seconds)
+        self._buckets = buckets
+        self._bucket_seconds = self._window_seconds / buckets
+        self._min_retry_concurrency = min_retry_concurrency
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._rings: dict[str, _ProviderRetryRing] = {}
+        self._total_overflow = 0
+
+    def _get_ring_locked(self, provider: str, now: float) -> tuple[_ProviderRetryRing, int]:
+        key = provider.strip()
+        if not key:
+            raise ValueError("provider must not be blank.")
+        epoch = math.floor(now / self._bucket_seconds)
+        ring = self._rings.get(key)
+        if ring is None:
+            ring = _ProviderRetryRing(
+                epochs=[epoch - self._buckets - 1] * self._buckets,
+                originals=[0] * self._buckets,
+                retries=[0] * self._buckets,
+            )
+            self._rings[key] = ring
+            return ring, epoch
+
+        min_valid_epoch = epoch - self._buckets + 1
+        for idx in range(self._buckets):
+            if ring.epochs[idx] < min_valid_epoch:
+                ring.total_originals -= ring.originals[idx]
+                ring.total_retries -= ring.retries[idx]
+                ring.originals[idx] = 0
+                ring.retries[idx] = 0
+                ring.epochs[idx] = epoch - self._buckets - 1
+        return ring, epoch
+
+    def record_original(self, provider: str) -> None:
+        """Record one original (non-retry) request for provider."""
+        with self._lock:
+            ring, epoch = self._get_ring_locked(provider, self._clock())
+            slot = epoch % self._buckets
+            ring.epochs[slot] = epoch
+            ring.originals[slot] += 1
+            ring.total_originals += 1
+
+    def record_retry(self, provider: str) -> None:
+        """Record one retry attempt for provider."""
+        with self._lock:
+            ring, epoch = self._get_ring_locked(provider, self._clock())
+            slot = epoch % self._buckets
+            ring.epochs[slot] = epoch
+            ring.retries[slot] += 1
+            ring.total_retries += 1
+
+    def allow_retry(self, provider: str) -> bool:
+        """Return True if a retry is within provider's budget; otherwise record overflow."""
+        with self._lock:
+            ring, _ = self._get_ring_locked(provider, self._clock())
+            budget_cap = max(
+                self._min_retry_concurrency,
+                math.floor(ring.total_originals * self._ratio + 1e-12),
+            )
+            if ring.total_retries < budget_cap:
+                return True
+            ring.overflow_count += 1
+            self._total_overflow += 1
+            return False
+
+    @property
+    def overflow_count(self) -> int:
+        """Total number of rejected retry checks across all providers."""
+        with self._lock:
+            return self._total_overflow
+
+    def get_overflow_count(self, provider: str) -> int:
+        """Number of rejected retry checks recorded for a single provider."""
+        key = provider.strip()
+        with self._lock:
+            ring = self._rings.get(key)
+            return ring.overflow_count if ring is not None else 0
+
+
+class PromptCacheKeySharder:
+    """Per-tenant sliding-window prompt_cache_key sharder to mitigate ~15 RPM hot-spotting.
+
+    # Rationale: OpenAI recommends keeping per-key request rates around <=15 RPM to avoid
+    # prompt-cache routing contention and misses. Keys are always hashed with tenant_id so
+    # distinct tenants never share a prompt_cache_key.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_rpm_per_key: int = 15,
+        window_seconds: float = 60.0,
+        max_tracked_keys: int = 4096,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if isinstance(max_rpm_per_key, bool) or not isinstance(max_rpm_per_key, int) or max_rpm_per_key < 1:
+            raise ValueError("max_rpm_per_key must be an integer >= 1.")
+        if (
+            isinstance(window_seconds, bool)
+            or not isinstance(window_seconds, (int, float))
+            or not math.isfinite(window_seconds)
+            or window_seconds <= 0.0
+        ):
+            raise ValueError("window_seconds must be a finite positive number.")
+        if (
+            isinstance(max_tracked_keys, bool)
+            or not isinstance(max_tracked_keys, int)
+            or max_tracked_keys < 1
+        ):
+            raise ValueError("max_tracked_keys must be an integer >= 1.")
+
+        self._max_rpm_per_key = max_rpm_per_key
+        self._window_seconds = float(window_seconds)
+        self._max_tracked_keys = max_tracked_keys
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._shards: OrderedDict[tuple[str, str, str], dict[int, deque[float]]] = OrderedDict()
+
+    def shard_key(
+        self,
+        *,
+        tenant_id: str,
+        prefix_hash: str,
+        base_cache_key: str = "",
+    ) -> str:
+        """Return a tenant-isolated prompt_cache_key sharded when a key exceeds max_rpm_per_key."""
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("tenant_id must be a non-empty string.")
+        if not isinstance(prefix_hash, str) or not prefix_hash.strip():
+            raise ValueError("prefix_hash must be a non-empty string.")
+        if not isinstance(base_cache_key, str):
+            raise ValueError("base_cache_key must be a string.")
+
+        clean_tenant = tenant_id.strip()
+        clean_prefix = prefix_hash.strip()
+        clean_base = base_cache_key.strip()
+        track_key = (clean_tenant, clean_prefix, clean_base)
+        digest = _sha256_hex(f"pck:{clean_tenant}\x00{clean_prefix}\x00{clean_base}")[:24]
+
+        with self._lock:
+            now = self._clock()
+            shard_map = self._shards.get(track_key)
+            if shard_map is None:
+                shard_map = {}
+                self._shards[track_key] = shard_map
+            else:
+                self._shards.move_to_end(track_key)
+
+            while len(self._shards) > self._max_tracked_keys:
+                self._shards.popitem(last=False)
+
+            chosen_shard = 0
+            while True:
+                dq = shard_map.get(chosen_shard)
+                if dq is None:
+                    dq = deque()
+                    shard_map[chosen_shard] = dq
+                while dq and (now - dq[0]) >= self._window_seconds:
+                    dq.popleft()
+                if len(dq) < self._max_rpm_per_key:
+                    dq.append(now)
+                    break
+                chosen_shard += 1
+
+            empty_shards = [
+                shard_idx for shard_idx, timestamps in shard_map.items() if not timestamps
+            ]
+            for shard_idx in empty_shards:
+                del shard_map[shard_idx]
+
+        return f"mgw:{digest}:s{chosen_shard}"

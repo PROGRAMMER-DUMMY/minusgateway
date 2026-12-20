@@ -383,6 +383,24 @@ def verify_admin_audit_chain_sync(
     }
 
 
+def get_api_token_public_sync(
+    conn: sqlite3.Connection,
+    token_id: str,
+) -> dict[str, Any] | None:
+    """Fetch a single public (secret-free) api_tokens record by token_id."""
+    clean_id = token_id.strip() if isinstance(token_id, str) else ""
+    if not clean_id:
+        return None
+    cols = ", ".join(_API_TOKEN_PUBLIC_COLUMN_NAMES)
+    row = conn.execute(
+        f"SELECT {cols} FROM api_tokens WHERE token_id = ?",
+        (clean_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return serialize_token_row(row)
+
+
 def create_batch_job_sync(
     conn: sqlite3.Connection,
     *,
@@ -392,18 +410,28 @@ def create_batch_job_sync(
     requests_json: str,
     total_requests: int,
     created_by: str = "",
+    org_id: str = "00000000-0000-0000-0000-000000000000",
+    idempotency_key: str | None = None,
     now_ts: float | None = None,
 ) -> dict[str, Any]:
     """Insert a queued batch job row and return its serialized representation."""
     ts = time.time() if now_ts is None else now_ts
+    if idempotency_key:
+        existing = conn.execute(
+            "SELECT * FROM batch_jobs WHERE org_id = ? AND idempotency_key = ?",
+            (org_id, idempotency_key),
+        ).fetchone()
+        if existing is not None:
+            return _serialize_batch_job_row(existing)
     conn.execute(
         """
         INSERT INTO batch_jobs (
             batch_id, endpoint, model, status, requests_json, results_json,
-            error_text, created_by, created_at, updated_at, completed_at,
+            error_text, created_by, org_id, idempotency_key,
+            created_at, updated_at, completed_at,
             total_requests, completed_requests, failed_requests
         )
-        VALUES (?, ?, ?, 'queued', ?, '[]', '', ?, ?, ?, NULL, ?, 0, 0)
+        VALUES (?, ?, ?, 'queued', ?, '[]', '', ?, ?, ?, ?, ?, NULL, ?, 0, 0)
         """,
         (
             batch_id,
@@ -411,6 +439,8 @@ def create_batch_job_sync(
             model,
             requests_json,
             created_by,
+            org_id,
+            idempotency_key,
             ts,
             ts,
             total_requests,
@@ -427,14 +457,25 @@ def create_batch_job_sync(
 def get_batch_job_sync(
     conn: sqlite3.Connection,
     batch_id: str,
+    *,
+    org_id: str | None = None,
+    created_by: str | None = None,
 ) -> dict[str, Any] | None:
-    """Fetch a single batch job by batch_id, or None when absent."""
+    """Fetch a single batch job by batch_id with optional tenant/owner scoping."""
     clean_batch_id = batch_id.strip() if isinstance(batch_id, str) else ""
     if not clean_batch_id:
         return None
+    clauses = ["batch_id = ?"]
+    params: list[Any] = [clean_batch_id]
+    if org_id is not None:
+        clauses.append("org_id = ?")
+        params.append(org_id)
+    if created_by is not None:
+        clauses.append("created_by = ?")
+        params.append(created_by)
     row = conn.execute(
-        "SELECT * FROM batch_jobs WHERE batch_id = ?",
-        (clean_batch_id,),
+        f"SELECT * FROM batch_jobs WHERE {' AND '.join(clauses)}",
+        tuple(params),
     ).fetchone()
     if row is None:
         return None
@@ -445,16 +486,29 @@ def list_batch_jobs_sync(
     conn: sqlite3.Connection,
     *,
     limit: int = 50,
+    org_id: str | None = None,
+    created_by: str | None = None,
 ) -> list[dict[str, Any]]:
-    """List recent batch jobs ordered newest first."""
+    """List recent batch jobs ordered newest first with optional tenant/owner scoping."""
     safe_limit = max(1, min(500, int(limit)))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if org_id is not None:
+        clauses.append("org_id = ?")
+        params.append(org_id)
+    if created_by is not None:
+        clauses.append("created_by = ?")
+        params.append(created_by)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(safe_limit)
     rows = conn.execute(
-        """
+        f"""
         SELECT * FROM batch_jobs
+        {where_sql}
         ORDER BY created_at DESC, rowid DESC
         LIMIT ?
         """,
-        (safe_limit,),
+        tuple(params),
     ).fetchall()
     return [_serialize_batch_job_row(row) for row in rows]
 

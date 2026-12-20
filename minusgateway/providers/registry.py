@@ -348,6 +348,14 @@ class ModelPriceYaml(BaseModel):
     input_per_1m: float = Field(default=0.0, ge=0.0)
     output_per_1m: float = Field(default=0.0, ge=0.0)
     cached_input_per_1m: float | None = Field(default=None, ge=0.0)
+    cache_creation_5m_per_1m: float | None = Field(default=None, ge=0.0)
+    cache_creation_1h_per_1m: float | None = Field(default=None, ge=0.0)
+    reasoning_output_per_1m: float | None = Field(default=None, ge=0.0)
+    batch_discount_bps: int = Field(default=0, ge=0, le=10000)
+    min_cache_tokens: int = Field(default=0, ge=0)
+    source: Literal["exact", "estimated", "free"] = "exact"
+    effective_from: str = ""
+    currency: str = "USD"
 
 
 class McpServerYaml(BaseModel):
@@ -384,6 +392,10 @@ class ComplianceTagsYaml(BaseModel):
     no_training: bool = False
     region: str = "global"
     tier: str = "standard"
+    batch_zdr_eligible: bool = True
+    files_zdr_eligible: bool = True
+    grounding_enabled: bool = False
+    cross_region_global: bool = False
 
 
 class GatewayYamlSchema(BaseModel):

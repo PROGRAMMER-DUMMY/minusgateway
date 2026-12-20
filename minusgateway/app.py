@@ -26,14 +26,18 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from minusgateway import __version__
 from minusgateway.auth import try_verify_gateway_key, verify_admin_key, verify_gateway_key
-from minusgateway.batch_worker import BatchWorkerManager
+from minusgateway.batch_worker import (
+    BatchWorkerManager,
+    compute_batch_idempotency_key,
+    validate_batch_id,
+)
 from minusgateway.catalog import ModelCatalog
 from minusgateway.config import load_config
 from minusgateway.db_lock import SqliteProcessLock
 from minusgateway.env_parser import merge_env
 from minusgateway.events import GatewayEventBus, GatewayMetrics
 from minusgateway.guardrails import DeclarativeGuardrails
-from minusgateway.mcp_proxy import McpProxy
+from minusgateway.mcp_proxy import McpProxy, ToolSchemaPinStore
 from minusgateway.models import DegradedProvider, GatewayConfig
 from minusgateway.pricing import PricingTable
 from minusgateway.protocols import (
@@ -67,6 +71,7 @@ from minusgateway.token_http import (
 )
 from minusgateway.token_http import parse_create_token_payload as _parse_create_token_payload
 from minusgateway.token_http import validation_error as _validation_error
+from minusgateway.trace_context import extract_trace_context
 from minusgateway.trace_replay import TraceReplayRecorder
 from minusgateway.web_assets import WEB_ASSETS as _WEB_ASSETS
 from minusgateway.web_assets import WEB_CSP as _WEB_CSP  # noqa: F401
@@ -103,6 +108,7 @@ class GatewayRuntime:
     pricing_table: PricingTable | None = None
     mcp_proxy: McpProxy | None = None
     mcp_auth_tokens: dict[str, str] = field(default_factory=dict)
+    mcp_schema_pins: ToolSchemaPinStore = field(default_factory=ToolSchemaPinStore)
     batch_worker: BatchWorkerManager = field(default_factory=BatchWorkerManager)
     db_lock: SqliteProcessLock | None = None
     trace_replay: TraceReplayRecorder | None = None
@@ -416,9 +422,11 @@ def create_app(
             webhook_dispatcher = BudgetWebhookDispatcher(
                 resolved_config.server.budget_webhook_url,
                 signing_secret=resolved_config.server.budget_webhook_signing_secret,
+                require_signing_secret=resolved_config.server.budget_webhook_require_signing_secret,
                 cooldown_seconds=resolved_config.server.budget_webhook_cooldown_seconds,
                 allow_local=resolved_config.server.allow_local_providers,
                 allowed_cidrs=resolved_config.server.allowed_local_cidrs,
+                gateway_port=resolved_config.server.port,
                 known_secrets=known_secrets,
             )
         mcp_specs = list(resolved_config.mcp_servers.values())
@@ -1124,12 +1132,21 @@ def create_app(
         translator: Any,
     ) -> SafeStreamingResponse:
         async def _translated_iter() -> AsyncIterator[bytes]:
-            async for chunk in upstream_resp.body_iterator:
-                raw = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
-                for event_bytes in translator.feed_sse_bytes(raw):
-                    yield event_bytes
-            for tail_bytes in translator.finish():
-                yield tail_bytes
+            body_iter = upstream_resp.body_iterator
+            try:
+                async for chunk in body_iter:
+                    raw = chunk if isinstance(chunk, bytes) else str(chunk).encode("utf-8")
+                    for event_bytes in translator.feed_sse_bytes(raw):
+                        yield event_bytes
+                for tail_bytes in translator.finish():
+                    yield tail_bytes
+            finally:
+                aclose = getattr(body_iter, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass
 
         headers = {
             k: v
@@ -1271,6 +1288,14 @@ def create_app(
             ),
         )
 
+    def _batch_scope_filters(principal: ClientPrincipal) -> tuple[str | None, str | None]:
+        """Derive fail-closed (org_id, created_by) DB predicates from authenticated principal."""
+        if principal.scope_role == "platform_admin":
+            return None, None
+        if principal.role == "admin" or principal.scope_role == "org_admin":
+            return principal.org_id, None
+        return principal.org_id, principal.key_id
+
     async def _run_batch_job(
         runtime: GatewayRuntime,
         batch_id: str,
@@ -1282,45 +1307,44 @@ def create_app(
         results: list[dict[str, Any]] = []
         completed_count = 0
         failed_count = 0
+        known_secrets = _collect_known_secrets(runtime.config)
         await runtime.ledger.update_batch_job(batch_id, status="in_progress")
+        runtime.acquire()
+
+        async def _execute_item(item: dict[str, Any]) -> dict[str, Any]:
+            raw_body = item.get("body")
+            body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+            req_payload = {**body, "model": str(body.get("model") or model), "stream": False}
+            try:
+                resp: JSONResponse | SafeStreamingResponse
+                if endpoint == "/v1/embeddings":
+                    resp = await runtime.router.handle_embeddings(req_payload, principal=principal)
+                else:
+                    resp = await runtime.router.handle_chat_completions(req_payload, principal=principal)
+                if not isinstance(resp, JSONResponse):
+                    raise TypeError("Batch request unexpectedly returned a streaming response.")
+                parsed = json.loads(bytes(resp.body).decode("utf-8"))
+                return {"status_code": resp.status_code, "response": parsed}
+            except HTTPException as exc:
+                return {"status_code": exc.status_code, "error": exc.detail}
+
         try:
-            for idx, item in enumerate(items):
-                if runtime.batch_worker.is_cancelled(batch_id):
-                    await runtime.ledger.update_batch_job(
-                        batch_id,
-                        status="cancelled",
-                        results=results,
-                        completed_requests=completed_count,
-                        failed_requests=failed_count,
-                        completed=True,
-                    )
-                    return
-                custom_id = str(item.get("custom_id") or f"req-{idx}")
-                raw_body = item.get("body")
-                body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
-                req_payload = {**body, "model": str(body.get("model") or model), "stream": False}
-                try:
-                    resp: JSONResponse | SafeStreamingResponse
-                    if endpoint == "/v1/embeddings":
-                        resp = await runtime.router.handle_embeddings(req_payload, principal=principal)
-                    else:
-                        resp = await runtime.router.handle_chat_completions(req_payload, principal=principal)
-                    if not isinstance(resp, JSONResponse):
-                        raise TypeError("Batch request unexpectedly returned a streaming response.")
-                    parsed = json.loads(bytes(resp.body).decode("utf-8"))
-                    results.append({"custom_id": custom_id, "status_code": resp.status_code, "response": parsed})
-                    if 200 <= resp.status_code < 300:
-                        completed_count += 1
-                    else:
-                        failed_count += 1
-                except HTTPException as exc:
-                    results.append({"custom_id": custom_id, "status_code": exc.status_code, "error": exc.detail})
+            results = await runtime.batch_worker.run_batch_items(
+                batch_id,
+                items,
+                _execute_item,
+                known_secrets=known_secrets,
+            )
+            for entry in results:
+                sc = int(entry.get("status_code") or 500)
+                if 200 <= sc < 300:
+                    completed_count += 1
+                elif not entry.get("cancelled"):
                     failed_count += 1
-                except Exception as exc:
-                    safe = scrub_secrets(str(exc), known_secrets=_collect_known_secrets(runtime.config))
-                    results.append({"custom_id": custom_id, "status_code": 500, "error": {"message": safe}})
-                    failed_count += 1
-            final_status = "completed" if failed_count < len(items) or not items else "failed"
+            if runtime.batch_worker.is_cancelled(batch_id):
+                final_status = "cancelled"
+            else:
+                final_status = "completed" if failed_count < len(items) or not items else "failed"
             await runtime.ledger.update_batch_job(
                 batch_id,
                 status=final_status,
@@ -1340,6 +1364,7 @@ def create_app(
             )
             raise
         finally:
+            runtime.release()
             runtime.batch_worker.clear_cancel(batch_id)
 
     @app.post("/v1/batches", status_code=202)
@@ -1358,6 +1383,18 @@ def create_app(
         if not all(isinstance(it, dict) for it in items):
             raise _validation_error("Each batch request entry must be a JSON object.")
         default_model = str(payload.get("model") or "").strip()
+        raw_idem = (request.headers.get("idempotency-key") or "").strip()
+        idem_key = (
+            raw_idem[:128]
+            if raw_idem
+            else compute_batch_idempotency_key(
+                endpoint,
+                default_model,
+                items,
+                caller_id=principal.key_id,
+                org_id=principal.org_id,
+            )
+        )
         batch_id = f"batch_{uuid.uuid4().hex[:16]}"
         runtime: GatewayRuntime = request.app.state.runtime
         job = await runtime.ledger.create_batch_job(
@@ -1366,33 +1403,65 @@ def create_app(
             model=default_model,
             requests=items,
             created_by=principal.key_id,
+            org_id=principal.org_id,
+            idempotency_key=idem_key,
         )
-        task = asyncio.create_task(
-            _run_batch_job(runtime, batch_id, endpoint, default_model, items, principal),
-            name=f"batch-{batch_id}",
-        )
-        runtime.batch_tasks.add(task)
-        task.add_done_callback(runtime.batch_tasks.discard)
+        if job.get("batch_id") == batch_id:
+            task = asyncio.create_task(
+                _run_batch_job(runtime, batch_id, endpoint, default_model, items, principal),
+                name=f"batch-{batch_id}",
+            )
+            runtime.batch_tasks.add(task)
+            task.add_done_callback(runtime.batch_tasks.discard)
         return job
 
-    @app.get("/v1/batches", dependencies=[Depends(verify_gateway_key)])
+    @app.get("/v1/batches")
     async def list_batches(
         request: Request,
         limit: int = Query(default=50, ge=1, le=200),
+        principal: ClientPrincipal = Depends(verify_gateway_key),
     ) -> dict[str, Any]:
         runtime: GatewayRuntime = request.app.state.runtime
-        return {"object": "list", "data": await runtime.ledger.list_batch_jobs(limit=limit)}
+        org_filter, owner_filter = _batch_scope_filters(principal)
+        return {
+            "object": "list",
+            "data": await runtime.ledger.list_batch_jobs(
+                limit=limit,
+                org_id=org_filter,
+                created_by=owner_filter,
+            ),
+        }
 
-    @app.get("/v1/batches/{batch_id}", dependencies=[Depends(verify_gateway_key)])
-    async def get_batch(batch_id: str, request: Request) -> dict[str, Any]:
+    @app.get("/v1/batches/{batch_id}")
+    async def get_batch(
+        batch_id: str,
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> dict[str, Any]:
         runtime: GatewayRuntime = request.app.state.runtime
-        job = await runtime.ledger.get_batch_job(batch_id)
+        if not validate_batch_id(batch_id):
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": "Batch job not found.",
+                        "type": "not_found_error",
+                        "code": "batch_not_found",
+                    }
+                },
+            )
+        org_filter, owner_filter = _batch_scope_filters(principal)
+        job = await runtime.ledger.get_batch_job(
+            batch_id,
+            org_id=org_filter,
+            created_by=owner_filter,
+        )
         if job is None:
             raise HTTPException(
                 status_code=404,
                 detail={
                     "error": {
-                        "message": f"Batch job '{batch_id}' not found.",
+                        "message": "Batch job not found.",
                         "type": "not_found_error",
                         "code": "batch_not_found",
                     }
@@ -1407,13 +1476,29 @@ def create_app(
         principal: ClientPrincipal = Depends(verify_gateway_key),
     ) -> dict[str, Any]:
         runtime: GatewayRuntime = request.app.state.runtime
-        job = await runtime.ledger.get_batch_job(batch_id)
+        if not validate_batch_id(batch_id):
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": "Batch job not found.",
+                        "type": "not_found_error",
+                        "code": "batch_not_found",
+                    }
+                },
+            )
+        org_filter, owner_filter = _batch_scope_filters(principal)
+        job = await runtime.ledger.get_batch_job(
+            batch_id,
+            org_id=org_filter,
+            created_by=owner_filter,
+        )
         if job is None:
             raise HTTPException(
                 status_code=404,
                 detail={
                     "error": {
-                        "message": f"Batch job '{batch_id}' not found.",
+                        "message": "Batch job not found.",
                         "type": "not_found_error",
                         "code": "batch_not_found",
                     }
@@ -1431,7 +1516,7 @@ def create_app(
             actor=principal.key_id,
             action="batch.cancel",
             target=batch_id,
-            detail={"previous_status": job.get("status")},
+            detail={"previous_status": job.get("status"), "org_id": job.get("org_id", "")},
             known_secrets=_collect_known_secrets(runtime.config),
         )
         return updated if updated is not None else {**job, "status": "cancelled"}
@@ -1448,6 +1533,7 @@ def create_app(
             raise HTTPException(status_code=404, detail={"error": {"message": "MCP proxy not configured.", "type": "not_found_error", "code": "mcp_server_not_found"}})
         payload = await _parse_json_object(request)
         request_id = str(getattr(request.state, "request_id", "") or "")
+        trace_ctx = extract_trace_context(request.headers)
         try:
             status_code, body, headers = await runtime.mcp_proxy.forward_json_rpc(
                 server_slug,
@@ -1455,14 +1541,18 @@ def create_app(
                 http_client=runtime.http_client,
                 auth_token=runtime.mcp_auth_tokens.get(server_slug),
                 token_allowed_tools=principal.allowed_mcp_tools,
+                allowed_mcp_servers=principal.allowed_mcp_servers,
+                mcp_server_tools=principal.mcp_server_tools,
+                schema_pin_store=runtime.mcp_schema_pins,
                 request_id=request_id,
                 caller_headers=dict(request.headers),
+                traceparent=trace_ctx.traceparent or None,
                 known_secrets=_collect_known_secrets(runtime.config),
             )
         except KeyError as exc:
             raise HTTPException(
                 status_code=404,
-                detail={"error": {"message": f"MCP server '{server_slug}' not found.", "type": "not_found_error", "code": "mcp_server_not_found"}},
+                detail={"error": {"message": "MCP server not found.", "type": "not_found_error", "code": "mcp_server_not_found"}},
             ) from exc
         except PermissionError as exc:
             raise HTTPException(

@@ -47,6 +47,7 @@ from minusgateway.ledger_admin_ops import _serialize_batch_job_row as _serialize
 from minusgateway.ledger_admin_ops import _validate_max_usd_budget as _validate_max_usd_budget
 from minusgateway.ledger_admin_ops import _validate_token_request as _validate_token_request
 from minusgateway.ledger_admin_ops import create_batch_job_sync as create_batch_job_sync
+from minusgateway.ledger_admin_ops import get_api_token_public_sync as get_api_token_public_sync
 from minusgateway.ledger_admin_ops import get_batch_job_sync as get_batch_job_sync
 from minusgateway.ledger_admin_ops import list_admin_audit_sync as list_admin_audit_sync
 from minusgateway.ledger_admin_ops import list_batch_jobs_sync as list_batch_jobs_sync
@@ -56,6 +57,7 @@ from minusgateway.ledger_admin_ops import sqlite_ro_uri as sqlite_ro_uri
 from minusgateway.ledger_admin_ops import update_batch_job_sync as update_batch_job_sync
 from minusgateway.ledger_admin_ops import verify_admin_audit_chain_sync as verify_admin_audit_chain_sync
 from minusgateway.models import AccountSlot, GatewayConfig, ModelQuotaSpec
+from minusgateway.pricing import nanodollars_to_usd, usd_to_nanodollars
 from minusgateway.providers.registry import (
     BUILTIN_PROVIDER_SPECS,
     ProviderRegistry,
@@ -327,6 +329,7 @@ class QuotaLedger:
             conn.execute("PRAGMA journal_size_limit = 67108864")
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute("PRAGMA foreign_keys = ON")
         migrate_and_create_schema_sync(conn)
         self._refresh_reap_watermarks_sync(conn)
         return conn
@@ -1062,10 +1065,10 @@ class QuotaLedger:
                         inflight_val = score[1] if normalized_strategy != "strict_priority" else score[2]
                         rpm_r = score[2] if normalized_strategy != "strict_priority" else score[3]
                         rpd_r = score[3] if normalized_strategy != "strict_priority" else score[4]
-                        ttft_p = score[5]
                         headroom_val = -(float(inflight_val) * 10.0 + float(rpm_r) + float(rpd_r))
                         est_cost = cost_lookup(provider, model) if cost_lookup is not None else None
-                        ewma_val = None if ttft_p == float("inf") else float(ttft_p)
+                        ewma_raw = self._ttft_ewma_ms.get((provider, account.quota_group, model)) or self._nonstream_latency_ewma_ms.get((provider, account.quota_group, model))
+                        ewma_val = None if ewma_raw is None or ewma_raw <= 0 else float(ewma_raw)
                         meta = CandidateScoreMeta(
                             account_id=account.id,
                             provider=provider,
@@ -1477,6 +1480,15 @@ class QuotaLedger:
             )
             return duration, "rate_limit_429", account_wide
 
+        if status_code == 408:
+            duration = _full_jitter_backoff_seconds(
+                consecutive_failures=consecutive_failures,
+                base_seconds=5.0,
+                cap_seconds=60.0,
+                floor_seconds=2.0,
+            )
+            return duration, "upstream_408_timeout", False
+
         if status_code >= 500 or status_code == 0:
             if status_code in (503, 529) and has_valid_ra and parsed_ra is not None:
                 if provider == "gemini":
@@ -1765,7 +1777,7 @@ class QuotaLedger:
             ("SELECT DISTINCT provider, model FROM circuit_breakers", ()),
             ("SELECT DISTINCT provider, model FROM inflight_leases", ()),
         ):
-            for row in self._conn.execute(sql, params):
+            for row in self._conn.execute(sql, params).fetchall():
                 prov = str(row["provider"])
                 if prov in available_providers:
                     pairs.add((prov, str(row["model"])))
@@ -2303,30 +2315,42 @@ class QuotaLedger:
 
         def _op() -> ClientPrincipal | None:
             now_ts = time.time()
-            row = self._conn.execute(
-                """
-                SELECT token_id, role, salt, token_hash, expires_at, revoked_at,
-                       allowed_models_json, allowed_providers_json, allowed_mcp_tools_json,
-                       dlp_enabled, rpm_limit, rpd_limit, max_tokens_budget, max_usd_budget
-                FROM api_tokens
-                WHERE token_id = ?
-                """,
-                (token_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            candidate_hash = hash_dynamic_token(plaintext_token, str(row["salt"]))
-            if not hmac.compare_digest(candidate_hash, str(row["token_hash"])):
-                return None
-            if row["revoked_at"] is not None:
-                return None
-            expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
-            if expires_at is not None and expires_at <= now_ts:
-                return None
-            self._conn.execute(
-                "UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?",
-                (now_ts, token_id),
-            )
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    """
+                    SELECT token_id, role, salt, token_hash, expires_at, revoked_at,
+                           allowed_models_json, allowed_providers_json, allowed_mcp_tools_json,
+                           dlp_enabled, rpm_limit, rpd_limit, max_tokens_budget, max_usd_budget,
+                           org_id, team_id, project_id, scope_role, allowed_mcp_servers_json,
+                           mcp_server_tools_json
+                    FROM api_tokens
+                    WHERE token_id = ?
+                    """,
+                    (token_id,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute("ROLLBACK")
+                    return None
+                candidate_hash = hash_dynamic_token(plaintext_token, str(row["salt"]))
+                if not hmac.compare_digest(candidate_hash, str(row["token_hash"])):
+                    self._conn.execute("ROLLBACK")
+                    return None
+                if row["revoked_at"] is not None:
+                    self._conn.execute("ROLLBACK")
+                    return None
+                expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
+                if expires_at is not None and expires_at <= now_ts:
+                    self._conn.execute("ROLLBACK")
+                    return None
+                self._conn.execute(
+                    "UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?",
+                    (now_ts, token_id),
+                )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
             now_mono = time.monotonic()
             with self._touch_lock:
                 self._last_token_touch[token_id] = (now_mono, now_ts)
@@ -2334,6 +2358,20 @@ class QuotaLedger:
             allowed_models = _decode_json_str_list(row["allowed_models_json"])
             allowed_providers = _decode_json_str_list(row["allowed_providers_json"])
             allowed_mcp_tools = _decode_json_str_list(row["allowed_mcp_tools_json"])
+            allowed_mcp_servers = _decode_json_str_list(row["allowed_mcp_servers_json"])
+            mcp_server_tools: dict[str, tuple[str, ...]] | None = None
+            raw_map = row["mcp_server_tools_json"]
+            if isinstance(raw_map, str) and raw_map.strip():
+                try:
+                    decoded_map = json.loads(raw_map)
+                    if isinstance(decoded_map, dict):
+                        mcp_server_tools = {
+                            str(k): tuple(str(t) for t in v)
+                            for k, v in decoded_map.items()
+                            if isinstance(v, list)
+                        }
+                except ValueError:
+                    mcp_server_tools = None
             return ClientPrincipal(
                 key_id=token_id,
                 role=str(row["role"]),
@@ -2350,6 +2388,14 @@ class QuotaLedger:
                 max_usd_budget=(
                     float(row["max_usd_budget"]) if row["max_usd_budget"] is not None else None
                 ),
+                org_id=str(row["org_id"] or "00000000-0000-0000-0000-000000000000"),
+                team_id=str(row["team_id"]) if row["team_id"] is not None else None,
+                project_id=str(row["project_id"]) if row["project_id"] is not None else None,
+                scope_role=str(row["scope_role"] or "member"),
+                allowed_mcp_servers=(
+                    tuple(allowed_mcp_servers) if allowed_mcp_servers is not None else None
+                ),
+                mcp_server_tools=mcp_server_tools,
             )
 
         try:
@@ -2411,7 +2457,8 @@ class QuotaLedger:
             tok_row = self._conn.execute(
                 """
                 SELECT rpm_limit, rpd_limit, max_tokens_budget, max_usd_budget,
-                       cost_usd_used_total, tokens_used_total, tokens_reserved_total,
+                       cost_usd_used_total, cost_usd_reserved_total,
+                       tokens_used_total, tokens_reserved_total,
                        revoked_at, expires_at
                 FROM api_tokens
                 WHERE token_id = ?
@@ -2452,12 +2499,15 @@ class QuotaLedger:
                 else (float(principal_max_usd_budget) if principal_max_usd_budget is not None else None)
             )
             cost_usd_used_total = float(tok_row["cost_usd_used_total"] or 0.0)
-            if usd_budget_limit is not None and cost_usd_used_total >= usd_budget_limit:
+            cost_usd_reserved_total = max(0.0, float(tok_row["cost_usd_reserved_total"] or 0.0))
+            effective_usd_used = cost_usd_used_total + cost_usd_reserved_total
+            if usd_budget_limit is not None and effective_usd_used >= usd_budget_limit:
                 err_info: dict[str, Any] = {
                     "code": "budget_exhausted",
                     "message": (
                         f"API token USD budget exhausted "
-                        f"(${cost_usd_used_total:.6f}/${usd_budget_limit:.6f} used)."
+                        f"(${cost_usd_used_total:.6f}/${usd_budget_limit:.6f} used, "
+                        f"${cost_usd_reserved_total:.6f} reserved)."
                     ),
                     "status": 429,
                 }
@@ -2665,14 +2715,26 @@ class QuotaLedger:
                         """,
                         (token_id, pt_date, safe_tokens),
                     )
+                safe_nanos = usd_to_nanodollars(safe_cost_usd)
+                existing_row = self._conn.execute(
+                    "SELECT cost_nanodollars_used_total FROM api_tokens WHERE token_id = ?",
+                    (token_id,),
+                ).fetchone()
+                new_nanos = int((existing_row[0] if existing_row is not None else 0) or 0) + safe_nanos
                 self._conn.execute(
                     """
                     UPDATE api_tokens
                     SET tokens_used_total = tokens_used_total + ?,
-                        cost_usd_used_total = cost_usd_used_total + ?
+                        cost_nanodollars_used_total = ?,
+                        cost_usd_used_total = ?
                     WHERE token_id = ?
                     """,
-                    (safe_tokens, safe_cost_usd, token_id),
+                    (
+                        safe_tokens,
+                        new_nanos,
+                        nanodollars_to_usd(new_nanos),
+                        token_id,
+                    ),
                 )
             return None, []
 
@@ -3051,6 +3113,17 @@ class QuotaLedger:
 
         return await self._run_read(_op)
 
+    async def get_api_token(self, token_id: str) -> dict[str, Any] | None:
+        """Fetch a single public (secret-free) API token record by token_id."""
+        clean_id = token_id.strip() if isinstance(token_id, str) else ""
+        if not clean_id:
+            return None
+
+        def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            return get_api_token_public_sync(conn, clean_id)
+
+        return await self._run_read(_op)
+
     async def create_batch_job(
         self,
         *,
@@ -3059,6 +3132,8 @@ class QuotaLedger:
         model: str,
         requests: list[dict[str, Any]],
         created_by: str = "",
+        org_id: str = "00000000-0000-0000-0000-000000000000",
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Persist a new queued batch job row and return its serialized representation."""
         clean_batch_id = batch_id.strip() if isinstance(batch_id, str) else ""
@@ -3073,6 +3148,8 @@ class QuotaLedger:
         requests_json = json.dumps(requests)
         total_requests = len(requests)
         clean_created_by = created_by.strip() if isinstance(created_by, str) else ""
+        clean_org_id = org_id.strip() if isinstance(org_id, str) and org_id.strip() else "00000000-0000-0000-0000-000000000000"
+        clean_idem = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
 
         def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
             job = create_batch_job_sync(
@@ -3083,28 +3160,52 @@ class QuotaLedger:
                 requests_json=requests_json,
                 total_requests=total_requests,
                 created_by=clean_created_by,
+                org_id=clean_org_id,
+                idempotency_key=clean_idem,
             )
             return job, []
 
         return await self._run_db(_op)
 
-    async def get_batch_job(self, batch_id: str) -> dict[str, Any] | None:
-        """Fetch a single batch job by batch_id, or None when absent."""
+    async def get_batch_job(
+        self,
+        batch_id: str,
+        *,
+        org_id: str | None = None,
+        created_by: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fetch a single batch job by batch_id with optional tenant/owner scoping."""
         clean_batch_id = batch_id.strip() if isinstance(batch_id, str) else ""
         if not clean_batch_id:
             return None
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            return get_batch_job_sync(conn, clean_batch_id)
+            return get_batch_job_sync(
+                conn,
+                clean_batch_id,
+                org_id=org_id,
+                created_by=created_by,
+            )
 
         return await self._run_read(_op)
 
-    async def list_batch_jobs(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        """List recent batch jobs ordered newest first."""
+    async def list_batch_jobs(
+        self,
+        *,
+        limit: int = 50,
+        org_id: str | None = None,
+        created_by: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List recent batch jobs ordered newest first with optional tenant/owner scoping."""
         safe_limit = max(1, min(500, int(limit)))
 
         def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            return list_batch_jobs_sync(conn, limit=safe_limit)
+            return list_batch_jobs_sync(
+                conn,
+                limit=safe_limit,
+                org_id=org_id,
+                created_by=created_by,
+            )
 
         return await self._run_read(_op)
 

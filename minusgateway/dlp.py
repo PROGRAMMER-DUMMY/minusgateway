@@ -2,15 +2,30 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import re
+import unicodedata
 from collections.abc import Iterable
 from typing import Any
 
-from minusgateway.security import scrub_secrets
+from minusgateway.security import scrub_secrets, scrub_secrets_full
 
-_SCRUB_CHUNK_LIMIT = 60000
 _SCRUB_DIRECT_LIMIT = 65536
 _MAX_RECURSION_DEPTH = 64
+_MAX_DECODED_BLOBS = 16
+_MAX_DECODED_BYTES = 8192
+
+_INVISIBLE_CONTROLS_RE = re.compile(
+    "["
+    "\u200b-\u200d\u2060\ufeff"
+    "\u202a-\u202e\u2066-\u2069"
+    "\U000e0000-\U000e007f"
+    "]+"
+)
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,1024}={0,2}(?![A-Za-z0-9+/=])")
+_HEX_CANDIDATE_RE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{32,1024}(?![0-9A-Fa-f])")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9A-Fa-f]{4})")
 
 _AWS_KEY_RE = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 _SCRUB_MARKER_RE = re.compile(r"\[REDACTED(?::[A-Z0-9_]+)?\]")
@@ -24,9 +39,6 @@ _US_PHONE_RE = re.compile(
 )
 _INTL_PHONE_RE = re.compile(
     r"(?<![\dA-Za-z+])\+[1-9](?:[-.\s]\(\d{1,4}\)[-.\s]?\d|[-.\s]?\d){6,14}(?!\d)"
-)
-_AUTH_PREFIX_TAIL_RE = re.compile(
-    r"(?i)(?:\b(?:authorization|x-api-key|api-key)\s*[:=]\s*(?:bearer|basic)?|\b(?:bearer|basic))\s+$"
 )
 
 
@@ -80,43 +92,89 @@ def _intl_phone_replacer(match: re.Match[str], counts: dict[str, int]) -> str:
     return "[REDACTED_PHONE]"
 
 
-def _apply_known_secrets(text: str, known_secrets: tuple[str, ...]) -> tuple[str, int]:
-    """Replace exact configured secrets (length >= 8) across full text before chunking."""
-    if not known_secrets:
-        return text, 0
-    ordered = sorted({s for s in known_secrets if s and len(s) >= 8}, key=len, reverse=True)
-    replaced = 0
-    out = text
-    for secret in ordered:
-        occurrences = out.count(secret)
-        if occurrences:
-            out = out.replace(secret, "[REDACTED:CONFIG_KEY]")
-            replaced += occurrences
-    return out, replaced
+def strip_invisible_controls(text: str) -> str:
+    """Remove zero-width, bidi override/isolate, and Unicode TAG control code points."""
+    if not text:
+        return text
+    return _INVISIBLE_CONTROLS_RE.sub("", text)
 
 
-def _split_for_scrub(text: str) -> list[str]:
-    """Split text exceeding scrub_secrets' direct cap on safe boundaries without truncating."""
-    chunks: list[str] = []
-    start = 0
-    length = len(text)
-    while start < length:
-        end = min(start + _SCRUB_CHUNK_LIMIT, length)
-        if end < length:
-            newline_pos = text.rfind("\n", start + 1, end)
-            if newline_pos > start:
-                end = newline_pos + 1
-            else:
-                space_pos = text.rfind(" ", start + 1, end)
-                while space_pos > start and _AUTH_PREFIX_TAIL_RE.search(
-                    text[max(start, space_pos - 32) : space_pos + 1]
-                ):
-                    space_pos = text.rfind(" ", start + 1, space_pos)
-                if space_pos > start:
-                    end = space_pos + 1
-        chunks.append(text[start:end])
-        start = end
-    return chunks
+def _decode_unicode_escapes_bounded(text: str) -> str:
+    if "\\u" not in text:
+        return text
+
+    def _replace_escape(match: re.Match[str]) -> str:
+        code = int(match.group(1), 16)
+        if code < 32 or code == 127:
+            return match.group(0)
+        return chr(code)
+
+    return _UNICODE_ESCAPE_RE.sub(_replace_escape, text)
+
+
+def _contains_sensitive_signal(text: str, known_secrets: tuple[str, ...]) -> bool:
+    if not text:
+        return False
+    _, raw_counts = _redact_plain_text(text, known_secrets)
+    return bool(raw_counts)
+
+
+def _redact_encoded_blobs(
+    text: str,
+    known_secrets: tuple[str, ...],
+    counts: dict[str, int],
+) -> str:
+    decoded_count = 0
+
+    def _b64_replacer(match: re.Match[str]) -> str:
+        nonlocal decoded_count
+        if decoded_count >= _MAX_DECODED_BLOBS:
+            return match.group(0)
+        candidate = match.group(0)
+        if len(candidate) % 4 != 0:
+            return candidate
+        decoded_count += 1
+        try:
+            raw = base64.b64decode(candidate, validate=True)
+        except (binascii.Error, ValueError):
+            return candidate
+        if not raw or len(raw) > _MAX_DECODED_BYTES:
+            return candidate
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return candidate
+        if _contains_sensitive_signal(decoded, known_secrets):
+            counts["secret"] = counts.get("secret", 0) + 1
+            return "[REDACTED_ENCODED]"
+        return candidate
+
+    def _hex_replacer(match: re.Match[str]) -> str:
+        nonlocal decoded_count
+        if decoded_count >= _MAX_DECODED_BLOBS:
+            return match.group(0)
+        candidate = match.group(0)
+        if len(candidate) % 2 != 0:
+            return candidate
+        decoded_count += 1
+        try:
+            raw = bytes.fromhex(candidate)
+        except ValueError:
+            return candidate
+        if not raw or len(raw) > _MAX_DECODED_BYTES:
+            return candidate
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return candidate
+        if _contains_sensitive_signal(decoded, known_secrets):
+            counts["secret"] = counts.get("secret", 0) + 1
+            return "[REDACTED_ENCODED]"
+        return candidate
+
+    out = _BASE64_CANDIDATE_RE.sub(_b64_replacer, text)
+    out = _HEX_CANDIDATE_RE.sub(_hex_replacer, out)
+    return out
 
 
 def _scrub_tokens(text: str, known_secrets: tuple[str, ...]) -> tuple[str, int]:
@@ -132,29 +190,23 @@ def _scrub_tokens(text: str, known_secrets: tuple[str, ...]) -> tuple[str, int]:
             delta = 1
         return scrubbed, delta
 
-    out, known_hits = _apply_known_secrets(text, known_secrets)
-    rebuilt: list[str] = []
-    total_hits = known_hits
-    for chunk in _split_for_scrub(out):
-        before_markers = len(_SCRUB_MARKER_RE.findall(chunk))
-        scrubbed = scrub_secrets(chunk, known_secrets=(), include_pii=False)
-        after_markers = len(_SCRUB_MARKER_RE.findall(scrubbed))
-        delta = after_markers - before_markers
-        if delta > 0:
-            total_hits += delta
-        elif scrubbed != chunk:
-            total_hits += 1
-        rebuilt.append(scrubbed)
-    return "".join(rebuilt), total_hits
+    # Rationale: scrub_secrets_full uses 2,048-char overlapping windows so secrets
+    # straddling chunk boundaries without whitespace never escape detection.
+    before_markers = len(_SCRUB_MARKER_RE.findall(text))
+    scrubbed = scrub_secrets_full(text, known_secrets=known_secrets, include_pii=False)
+    after_markers = len(_SCRUB_MARKER_RE.findall(scrubbed))
+    delta = after_markers - before_markers
+    if delta < 0:
+        delta = 1 if scrubbed != text else 0
+    elif delta == 0 and scrubbed != text:
+        delta = 1
+    return scrubbed, delta
 
 
-def _redact_text_with_tuple(
+def _redact_plain_text(
     text: str,
     known_secrets: tuple[str, ...],
 ) -> tuple[str, dict[str, int]]:
-    if not text:
-        return text, {}
-
     counts: dict[str, int] = {}
 
     # Rationale: AWS access keys run before scrub_secrets so they receive the
@@ -182,6 +234,30 @@ def _redact_text_with_tuple(
         counts["phone"] = counts.get("phone", 0) + us_phone_hits
 
     out = _INTL_PHONE_RE.sub(lambda m: _intl_phone_replacer(m, counts), out)
+
+    return out, counts
+
+
+def _redact_text_with_tuple(
+    text: str,
+    known_secrets: tuple[str, ...],
+) -> tuple[str, dict[str, int]]:
+    if not text:
+        return text, {}
+
+    out, counts = _redact_plain_text(text, known_secrets)
+    out = _redact_encoded_blobs(out, known_secrets, counts)
+
+    # Rationale: Catch NFKC fullwidth, zero-width, Unicode TAG, bidi, and JSON
+    # \uXXXX obfuscation using a normalized inspection copy without mutating clean text.
+    normalized = _decode_unicode_escapes_bounded(
+        unicodedata.normalize("NFKC", strip_invisible_controls(out))
+    )
+    if normalized != out:
+        norm_redacted, norm_counts = _redact_plain_text(normalized, known_secrets)
+        if norm_counts:
+            _merge_counts(counts, norm_counts)
+            return norm_redacted, counts
 
     return out, counts
 
@@ -215,10 +291,16 @@ def _redact_payload_inner(
         _merge_counts(counts, item_counts)
         return redacted
     if isinstance(obj, dict):
-        return {
-            key: _redact_payload_inner(value, known_secrets, counts, depth + 1)
-            for key, value in obj.items()
-        }
+        cleaned: dict[Any, Any] = {}
+        for key, value in obj.items():
+            if isinstance(key, str):
+                redacted_key, key_counts = _redact_text_with_tuple(key, known_secrets)
+                _merge_counts(counts, key_counts)
+                out_key: Any = redacted_key
+            else:
+                out_key = key
+            cleaned[out_key] = _redact_payload_inner(value, known_secrets, counts, depth + 1)
+        return cleaned
     if isinstance(obj, list):
         return [
             _redact_payload_inner(item, known_secrets, counts, depth + 1)
@@ -237,8 +319,53 @@ def redact_payload(
     *,
     known_secrets: Iterable[str] = (),
 ) -> tuple[Any, dict[str, int]]:
-    """Recursively redact strings inside dicts, lists, and tuples without mutating input."""
+    """Recursively redact strings (and dict keys) without mutating input."""
     secret_tuple = tuple(known_secrets)
     counts: dict[str, int] = {}
     redacted = _redact_payload_inner(obj, secret_tuple, counts, 0)
     return redacted, counts
+
+
+class StreamingDLPRedactor:
+    """Incremental sliding-window DLP redactor for SSE text and tool-call argument chunks."""
+
+    def __init__(
+        self,
+        *,
+        known_secrets: Iterable[str] = (),
+        tail_chars: int = 256,
+    ) -> None:
+        if isinstance(tail_chars, bool) or not isinstance(tail_chars, int) or tail_chars < 0:
+            raise ValueError("tail_chars must be a non-negative integer.")
+        self._known_secrets = tuple(known_secrets)
+        self._tail_chars = tail_chars
+        self._pending = ""
+        self.counts: dict[str, int] = {}
+
+    def feed(self, chunk: str) -> str:
+        """Buffer tail_chars and emit safely redacted text prior to the trailing window."""
+        if not chunk:
+            return ""
+        combined = self._pending + chunk
+        redacted, delta = _redact_text_with_tuple(combined, self._known_secrets)
+        _merge_counts(self.counts, delta)
+        if self._tail_chars == 0 or len(redacted) <= self._tail_chars:
+            self._pending = redacted
+            return ""
+        cut = len(redacted) - self._tail_chars
+        # Avoid splitting an emitted [REDACTED...] marker across chunks.
+        marker_open = redacted.rfind("[REDACTED", max(0, cut - 32), cut + 1)
+        if marker_open >= 0 and "]" not in redacted[marker_open:cut]:
+            cut = marker_open
+        emit = redacted[:cut]
+        self._pending = redacted[cut:]
+        return emit
+
+    def flush(self) -> str:
+        """Flush and redact any remaining buffered tail text at stream EOF."""
+        if not self._pending:
+            return ""
+        redacted, delta = _redact_text_with_tuple(self._pending, self._known_secrets)
+        _merge_counts(self.counts, delta)
+        self._pending = ""
+        return redacted

@@ -74,6 +74,14 @@ _PHONE_RE = re.compile(
     r"(?<!\d)(?:\+\d{1,3}[-.\s])?(?:\(\d{3}\)[-.\s]|\d{3}[-.\s])\d{3}[-.\s]\d{4}(?!\d)"
 )
 _OBFUSCATED_IP_TOKEN_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", re.IGNORECASE)
+_DOCKER_INTERNAL_HOSTS = frozenset({"host.docker.internal", "gateway.docker.internal"})
+_SCRUB_WINDOW_LIMIT = 65536
+_SCRUB_OVERLAP = 2048
+_SCRUB_TRUNCATION_MARKER = "[TRUNCATED:64K]"
+_AUTH_PREFIX_TAIL_RE = re.compile(
+    r"(?i)(?:\b(?:authorization|x-api-key|api-key)\s*[:=]\s*(?:bearer|basic)?|\b(?:bearer|basic))\s+$"
+)
+_MARKER_PREFIX = "[REDACTED"
 
 
 class SSRFBlockedError(ValueError):
@@ -86,20 +94,16 @@ def is_loopback_bind_host(host: str) -> bool:
     return normalized in LOOPBACK_HOSTS
 
 
-def scrub_secrets(
-    text: str,
-    *,
-    known_secrets: Iterable[str] = (),
-    include_pii: bool = False,
-) -> str:
-    """Redact API keys, auth headers, JWTs, URL credentials, and optional PII in linear time."""
-    if not text:
-        return ""
-    out = text[:65536]
-    ordered = sorted({s for s in known_secrets if s and len(s) >= 8}, key=len, reverse=True)
-    for secret in ordered:
+def _apply_known_secrets_inplace(text: str, ordered_secrets: list[str]) -> str:
+    out = text
+    for secret in ordered_secrets:
         if secret in out:
             out = out.replace(secret, "[REDACTED:CONFIG_KEY]")
+    return out
+
+
+def _apply_secret_patterns(text: str, *, include_pii: bool) -> str:
+    out = text
     for pattern, replacement in _SECRET_PATTERNS:
         out = pattern.sub(replacement, out)
     if include_pii:
@@ -107,6 +111,140 @@ def scrub_secrets(
         out = _SSN_RE.sub("[REDACTED_SSN]", out)
         out = _PHONE_RE.sub("[REDACTED_PHONE]", out)
     return out
+
+
+def _active_scrub_patterns(*, include_pii: bool) -> tuple[re.Pattern[str], ...]:
+    base = tuple(pattern for pattern, _ in _SECRET_PATTERNS)
+    if include_pii:
+        return (*base, _EMAIL_RE, _SSN_RE, _PHONE_RE)
+    return base
+
+
+def _find_safe_scrub_cut(
+    text: str,
+    pos: int,
+    win_end: int,
+    *,
+    overlap: int,
+    patterns: tuple[re.Pattern[str], ...],
+) -> int:
+    safe_end = max(pos + 1, win_end - overlap)
+    cut = -1
+
+    nl_idx = text.rfind("\n", safe_end, win_end)
+    if nl_idx >= safe_end:
+        cut = nl_idx + 1
+    else:
+        idx = win_end - 1
+        while idx >= safe_end:
+            ch = text[idx]
+            if ch in (" ", "\t"):
+                prefix = text[max(pos, idx - 32) : idx + 1]
+                if not _AUTH_PREFIX_TAIL_RE.search(prefix):
+                    cut = idx + 1
+                    break
+            idx -= 1
+
+    if cut < 0:
+        cut = safe_end
+
+    # Rationale: Ensure no secret/PII match straddles the chosen cut point by
+    # scanning only the bounded overlap band around cut.
+    for _ in range(8):
+        band_start = max(pos, cut - overlap)
+        band_end = min(len(text), cut + overlap)
+        band = text[band_start:band_end]
+        rel_cut = cut - band_start
+        next_rel = rel_cut
+        for pattern in patterns:
+            for match in pattern.finditer(band):
+                if match.start() < next_rel < match.end():
+                    next_rel = match.end()
+        candidate_cut = band_start + next_rel
+        if candidate_cut <= cut:
+            break
+        if candidate_cut >= win_end:
+            return win_end
+        cut = candidate_cut
+    return cut
+
+
+def _truncate_marker_safe(scrubbed: str, limit: int) -> str:
+    if len(scrubbed) <= limit:
+        return scrubbed
+    cut = limit
+    search_start = max(0, cut - 64)
+    marker_start = scrubbed.rfind(_MARKER_PREFIX, search_start, cut)
+    if marker_start >= 0 and "]" not in scrubbed[marker_start:cut]:
+        close_idx = scrubbed.find("]", cut, min(len(scrubbed), cut + 64))
+        if close_idx >= 0:
+            cut = close_idx + 1
+        else:
+            cut = marker_start
+    return scrubbed[:cut] + _SCRUB_TRUNCATION_MARKER
+
+
+def scrub_secrets(
+    text: str,
+    *,
+    known_secrets: Iterable[str] = (),
+    include_pii: bool = False,
+) -> str:
+    """Redact API keys, auth headers, JWTs, URL credentials, and optional PII in linear time.
+
+    Inputs longer than 65,536 characters are redacted across a bounded overlap
+    beyond the cut before appending [TRUNCATED:64K] so secrets straddling the
+    64K boundary cannot leak a partial prefix.
+    """
+    if not text:
+        return ""
+    ordered = sorted({s for s in known_secrets if s and len(s) >= 8}, key=len, reverse=True)
+    if len(text) <= _SCRUB_WINDOW_LIMIT:
+        out = _apply_known_secrets_inplace(text, ordered)
+        return _apply_secret_patterns(out, include_pii=include_pii)
+
+    max_secret_len = len(ordered[0]) if ordered else 0
+    scan_end = min(len(text), _SCRUB_WINDOW_LIMIT + max(_SCRUB_OVERLAP, max_secret_len))
+    head = _apply_known_secrets_inplace(text[:scan_end], ordered)
+    scrubbed_head = _apply_secret_patterns(head, include_pii=include_pii)
+    if len(scrubbed_head) <= _SCRUB_WINDOW_LIMIT:
+        return scrubbed_head + _SCRUB_TRUNCATION_MARKER
+    return _truncate_marker_safe(scrubbed_head, _SCRUB_WINDOW_LIMIT)
+
+
+def scrub_secrets_full(
+    text: str,
+    *,
+    known_secrets: Iterable[str] = (),
+    include_pii: bool = False,
+) -> str:
+    """Redact secrets across arbitrarily large text using 2,048-char overlapping windows."""
+    if not text:
+        return ""
+    ordered = sorted({s for s in known_secrets if s and len(s) >= 8}, key=len, reverse=True)
+    out = _apply_known_secrets_inplace(text, ordered)
+    if len(out) <= _SCRUB_WINDOW_LIMIT:
+        return _apply_secret_patterns(out, include_pii=include_pii)
+
+    patterns = _active_scrub_patterns(include_pii=include_pii)
+    parts: list[str] = []
+    pos = 0
+    total_len = len(out)
+    while pos < total_len:
+        win_end = min(pos + _SCRUB_WINDOW_LIMIT, total_len)
+        if win_end >= total_len:
+            parts.append(_apply_secret_patterns(out[pos:win_end], include_pii=include_pii))
+            break
+        cut = _find_safe_scrub_cut(
+            out,
+            pos,
+            win_end,
+            overlap=_SCRUB_OVERLAP,
+            patterns=patterns,
+        )
+        parts.append(_apply_secret_patterns(out[pos:cut], include_pii=include_pii))
+        pos = cut
+    return "".join(parts)
 
 
 def scrub_structure(
@@ -203,6 +341,31 @@ def assert_ip_allowed(
             raise SSRFBlockedError(f"Non-public upstream IP rejected: {addr}")
 
 
+def _is_obfuscated_ipv4(host: str) -> bool:
+    """Detect non-canonical IPv4 literals (shorthand, octal, hex) without DNS resolution."""
+    if _OBFUSCATED_IP_TOKEN_RE.match(host):
+        return True
+    labels = host.split(".")
+    if 1 <= len(labels) <= 4 and all(label and _OBFUSCATED_IP_TOKEN_RE.match(label) for label in labels):
+        return True
+    try:
+        socket.inet_aton(host)
+    except OSError:
+        return False
+    return True
+
+
+def _is_loopback_target(
+    host: str,
+    parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None,
+) -> bool:
+    if host in LOOPBACK_HOSTS or host.endswith(".localhost"):
+        return True
+    if parsed_ip is not None:
+        return any(addr.is_loopback for addr in unwrap_ip_addresses(str(parsed_ip)))
+    return False
+
+
 def validate_provider_url(
     url: str,
     *,
@@ -234,8 +397,16 @@ def validate_provider_url(
     if not host or host != hx_host:
         raise SSRFBlockedError("Mismatched or missing URL host")
 
+    clean_host = host.strip("[]")
+    parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        parsed_ip = ipaddress.ip_address(clean_host)
+    except ValueError:
+        if _is_obfuscated_ipv4(clean_host):
+            raise SSRFBlockedError(f"Obfuscated numeric IP host rejected: {host}")
+
     port = split.port
-    if gateway_port is not None and host in LOOPBACK_HOSTS and port == gateway_port:
+    if gateway_port is not None and port == gateway_port and _is_loopback_target(clean_host, parsed_ip):
         raise SSRFBlockedError(f"Provider URL cannot target gateway self-port {gateway_port}")
 
     if not allow_local:
@@ -243,20 +414,18 @@ def validate_provider_url(
             raise SSRFBlockedError(f"Non-HTTPS provider URL rejected: {scheme}")
         if port not in (None, 443):
             raise SSRFBlockedError(f"Non-standard HTTPS port rejected: {port}")
-        if host in LOOPBACK_HOSTS or host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
+        if (
+            _is_loopback_target(clean_host, parsed_ip)
+            or host in _DOCKER_INTERNAL_HOSTS
+            or host.endswith(".local")
+            or host.endswith(".internal")
+        ):
             raise SSRFBlockedError(f"Local/internal hostname rejected: {host}")
     else:
         if scheme not in ("http", "https"):
             raise SSRFBlockedError(f"Unsupported URL scheme: {scheme}")
         if host in ("0.0.0.0", "::"):
             raise SSRFBlockedError(f"Wildcard host rejected: {host}")
-
-    parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
-    try:
-        parsed_ip = ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
-        if _OBFUSCATED_IP_TOKEN_RE.match(host):
-            raise SSRFBlockedError(f"Obfuscated numeric IP host rejected: {host}")
 
     if parsed_ip is not None:
         assert_ip_allowed(str(parsed_ip), allow_local=allow_local, allowed_cidrs=allowed_cidrs)
@@ -267,8 +436,15 @@ def validate_provider_url(
 def _check_gateway_self_host(host: str, port: int, gateway_port: int | None) -> str:
     """Normalize target host and block direct loopback connections targeting the gateway port."""
     clean_host = host.strip("[]").rstrip(".").lower()
-    if gateway_port is not None and port == gateway_port and clean_host in LOOPBACK_HOSTS:
-        raise SSRFBlockedError(f"Blocked connection targeting gateway self-port {port}")
+    if gateway_port is not None and port == gateway_port:
+        try:
+            parsed_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(
+                clean_host.split("%", 1)[0]
+            )
+        except ValueError:
+            parsed_ip = None
+        if _is_loopback_target(clean_host, parsed_ip):
+            raise SSRFBlockedError(f"Blocked connection targeting gateway self-port {port}")
     return clean_host
 
 
@@ -296,10 +472,11 @@ def _validate_resolved_addresses(
         )
         if gateway_port is not None and port == gateway_port:
             try:
-                if ipaddress.ip_address(ip_str.split("%", 1)[0]).is_loopback:
-                    raise SSRFBlockedError(f"Blocked loopback connection on gateway self-port {port}")
+                unwrapped_addrs = unwrap_ip_addresses(ip_str)
             except ValueError:
-                pass
+                unwrapped_addrs = []
+            if any(addr.is_loopback for addr in unwrapped_addrs):
+                raise SSRFBlockedError(f"Blocked loopback connection on gateway self-port {port}")
         if ip_str not in seen_ips:
             seen_ips.add(ip_str)
             validated_ips.append(ip_str)
@@ -481,6 +658,10 @@ def _map_httpcore_errors() -> Iterator[None]:
 
 
 def _build_httpcore_request(request: httpx.Request) -> httpcore.Request:
+    # Rationale: Strip untrusted sni_hostname extension overrides so TLS SNI
+    # always binds to the validated origin host in request.url.
+    extensions = dict(request.extensions) if request.extensions else {}
+    extensions.pop("sni_hostname", None)
     return httpcore.Request(
         method=request.method,
         url=httpcore.URL(
@@ -491,7 +672,7 @@ def _build_httpcore_request(request: httpx.Request) -> httpcore.Request:
         ),
         headers=request.headers.raw,
         content=request.stream,
-        extensions=request.extensions,
+        extensions=extensions,
     )
 
 
@@ -911,6 +1092,15 @@ class ClientPrincipal:
     max_usd_budget: float | None = None
     allowed_mcp_tools: tuple[str, ...] | None = None
     dlp_enabled: bool = False
+    org_id: str = "00000000-0000-0000-0000-000000000000"
+    team_id: str | None = None
+    project_id: str | None = None
+    scope_role: str = "member"
+    scopes: tuple[str, ...] = ()
+    jti: str | None = None
+    policy_version: int = 0
+    allowed_mcp_servers: tuple[str, ...] | None = None
+    mcp_server_tools: dict[str, tuple[str, ...]] | None = None
 
 
 class ClientKeyStore:

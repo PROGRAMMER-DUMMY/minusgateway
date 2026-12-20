@@ -17,6 +17,17 @@ PDF_TOKENS_PER_CHUNK = 560
 AUDIO_BYTES_PER_SECOND = 16000
 AUDIO_TOKENS_PER_SECOND = 32
 MIN_AUDIO_TOKENS = 64
+DEFAULT_OUTPUT_RESERVATION = 512
+DEFAULT_OUTPUT_TOKEN_LIMIT = 131072
+_OUTPUT_LIMIT_KEYS = ("max_completion_tokens", "max_tokens", "max_output_tokens")
+
+
+def _split_ascii_non_ascii(text: str) -> tuple[int, int]:
+    """Count ASCII vs non-ASCII characters quickly using C-level str.isascii/encode."""
+    if text.isascii():
+        return len(text), 0
+    ascii_count = len(text.encode("ascii", "ignore"))
+    return ascii_count, len(text) - ascii_count
 
 
 def _decode_b64_prefix(b64_data: str) -> bytes:
@@ -221,10 +232,11 @@ def _estimate_audio_block(block: dict[str, Any]) -> int:
     return _estimate_audio_tokens(_estimate_b64_decoded_bytes(raw))
 
 
-def _estimate_document_block(block: dict[str, Any]) -> tuple[int, int]:
+def _estimate_document_block(block: dict[str, Any]) -> tuple[int, int, int]:
     source = block.get("source")
     if isinstance(source, dict) and source.get("type") == "text" and isinstance(source.get("data"), str):
-        return len(source["data"]), 0
+        a, na = _split_ascii_non_ascii(source["data"])
+        return a, na, 0
 
     raw: str | None = None
     mime_hint = ""
@@ -243,23 +255,23 @@ def _estimate_document_block(block: dict[str, Any]) -> tuple[int, int]:
         mime_hint = str(block.get("media_type") or block.get("mime_type") or block.get("filename") or "")
 
     if not raw:
-        return 0, PDF_TOKENS_PER_CHUNK
+        return 0, 0, PDF_TOKENS_PER_CHUNK
 
     uri_tokens = _estimate_data_uri_tokens(raw)
     if uri_tokens is not None:
-        return 0, uri_tokens
+        return 0, 0, uri_tokens
 
     decoded_bytes = _estimate_b64_decoded_bytes(raw)
     lower_hint = mime_hint.lower()
     if lower_hint.startswith("image/") or lower_hint.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
-        return 0, _estimate_image_tokens_from_b64(raw)
+        return 0, 0, _estimate_image_tokens_from_b64(raw)
     if lower_hint.startswith("audio/") or lower_hint.endswith((".wav", ".mp3", ".ogg", ".flac", ".m4a")):
-        return 0, _estimate_audio_tokens(decoded_bytes)
-    return 0, _estimate_pdf_tokens(decoded_bytes)
+        return 0, 0, _estimate_audio_tokens(decoded_bytes)
+    return 0, 0, _estimate_pdf_tokens(decoded_bytes)
 
 
-def _estimate_inline_data_block(inline_obj: dict[str, Any]) -> tuple[int, int]:
-    """Estimate (text_chars, media_tokens) for Gemini inlineData / inline_data blocks."""
+def _estimate_inline_data_block(inline_obj: dict[str, Any]) -> tuple[int, int, int]:
+    """Estimate (ascii_chars, non_ascii_chars, media_tokens) for Gemini inlineData / inline_data blocks."""
     mime = str(
         inline_obj.get("mimeType")
         or inline_obj.get("mime_type")
@@ -269,69 +281,74 @@ def _estimate_inline_data_block(inline_obj: dict[str, Any]) -> tuple[int, int]:
     raw_data = inline_obj.get("data")
     if not isinstance(raw_data, str) or not raw_data:
         if mime.startswith("image/"):
-            return 0, DEFAULT_IMAGE_TOKENS
+            return 0, 0, DEFAULT_IMAGE_TOKENS
         if mime.startswith("audio/"):
-            return 0, MIN_AUDIO_TOKENS
+            return 0, 0, MIN_AUDIO_TOKENS
         if mime.startswith("text/"):
-            return 0, 0
-        return 0, PDF_TOKENS_PER_CHUNK
+            return 0, 0, 0
+        return 0, 0, PDF_TOKENS_PER_CHUNK
 
     uri_tokens = _estimate_data_uri_tokens(raw_data)
     if uri_tokens is not None:
-        return 0, uri_tokens
+        return 0, 0, uri_tokens
 
     decoded_bytes = _estimate_b64_decoded_bytes(raw_data)
     if mime.startswith("image/"):
-        return 0, _estimate_image_tokens_from_b64(raw_data)
+        return 0, 0, _estimate_image_tokens_from_b64(raw_data)
     if mime.startswith("audio/"):
-        return 0, _estimate_audio_tokens(decoded_bytes)
+        return 0, 0, _estimate_audio_tokens(decoded_bytes)
     if mime.startswith("text/"):
-        return decoded_bytes, 0
-    return 0, _estimate_pdf_tokens(decoded_bytes)
+        return decoded_bytes, 0, 0
+    return 0, 0, _estimate_pdf_tokens(decoded_bytes)
 
 
-def _walk_content_counts(obj: Any) -> tuple[int, int]:
-    """Return (text_char_count, media_tokens) while skipping raw base64 character counts."""
+def _walk_content_counts(obj: Any) -> tuple[int, int, int]:
+    """Return (ascii_chars, non_ascii_chars, media_tokens) while skipping raw base64 character counts."""
     if obj is None:
-        return 0, 0
+        return 0, 0, 0
     if isinstance(obj, str):
         uri_tokens = _estimate_data_uri_tokens(obj)
         if uri_tokens is not None:
-            return 0, uri_tokens
-        return len(obj), 0
+            return 0, 0, uri_tokens
+        a, na = _split_ascii_non_ascii(obj)
+        return a, na, 0
     if isinstance(obj, (list, tuple)):
-        chars = 0
+        ascii_chars = 0
+        non_ascii_chars = 0
         media = 0
         for item in obj:
-            c, m = _walk_content_counts(item)
-            chars += c
+            a, na, m = _walk_content_counts(item)
+            ascii_chars += a
+            non_ascii_chars += na
             media += m
-        return chars, media
+        return ascii_chars, non_ascii_chars, media
     if isinstance(obj, dict):
         if "inlineData" in obj or "inline_data" in obj:
-            chars = 0
+            ascii_chars = 0
+            non_ascii_chars = 0
             media = 0
             for key, val in obj.items():
                 if key in ("inlineData", "inline_data"):
                     if isinstance(val, dict):
-                        c, m = _estimate_inline_data_block(val)
+                        a, na, m = _estimate_inline_data_block(val)
                     elif isinstance(val, str):
-                        c, m = _estimate_inline_data_block({"data": val})
+                        a, na, m = _estimate_inline_data_block({"data": val})
                     else:
-                        c, m = 0, PDF_TOKENS_PER_CHUNK
+                        a, na, m = 0, 0, PDF_TOKENS_PER_CHUNK
                 else:
-                    c, m = _walk_content_counts(val)
-                chars += c
+                    a, na, m = _walk_content_counts(val)
+                ascii_chars += a
+                non_ascii_chars += na
                 media += m
-            return chars, media
+            return ascii_chars, non_ascii_chars, media
 
         block_type = str(obj.get("type") or "").lower()
         if block_type in ("image_url", "input_image", "image") or any(
             k in obj for k in ("image_url", "input_image", "image")
         ):
-            return 0, _estimate_image_block(obj)
+            return 0, 0, _estimate_image_block(obj)
         if block_type == "input_audio" or "input_audio" in obj:
-            return 0, _estimate_audio_block(obj)
+            return 0, 0, _estimate_audio_block(obj)
         if block_type in ("document", "input_file", "file") or any(
             k in obj for k in ("file_data", "document", "input_file")
         ):
@@ -339,75 +356,113 @@ def _walk_content_counts(obj: Any) -> tuple[int, int]:
         if ("mimeType" in obj or "mime_type" in obj) and isinstance(obj.get("data"), str):
             return _estimate_inline_data_block(obj)
         if block_type in ("text", "input_text") and isinstance(obj.get("text"), str):
-            return len(obj["text"]), 0
+            a, na = _split_ascii_non_ascii(obj["text"])
+            return a, na, 0
 
-        chars = 0
+        ascii_chars = 0
+        non_ascii_chars = 0
         media = 0
         for val in obj.values():
-            c, m = _walk_content_counts(val)
-            chars += c
+            a, na, m = _walk_content_counts(val)
+            ascii_chars += a
+            non_ascii_chars += na
             media += m
-        return chars, media
+        return ascii_chars, non_ascii_chars, media
 
-    return len(str(obj)), 0
+    a, na = _split_ascii_non_ascii(str(obj))
+    return a, na, 0
+
+
+def resolve_output_token_limit(payload: dict[str, Any]) -> int:
+    """Resolve the requested output token reservation without capping at 8192 or swallowing 0."""
+    resolved: int | None = None
+    for key in _OUTPUT_LIMIT_KEYS:
+        if key not in payload or payload[key] is None:
+            continue
+        raw = payload[key]
+        if isinstance(raw, bool):
+            continue
+        try:
+            resolved = max(0, min(int(raw), DEFAULT_OUTPUT_TOKEN_LIMIT))
+            break
+        except (TypeError, ValueError):
+            continue
+
+    base_out = DEFAULT_OUTPUT_RESERVATION if resolved is None else resolved
+
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") != "disabled":
+        raw_budget = thinking.get("budget_tokens")
+        if raw_budget is not None and not isinstance(raw_budget, bool):
+            try:
+                budget = max(0, min(int(raw_budget), DEFAULT_OUTPUT_TOKEN_LIMIT))
+                base_out = max(base_out, budget)
+            except (TypeError, ValueError):
+                pass
+
+    return max(0, min(base_out, DEFAULT_OUTPUT_TOKEN_LIMIT))
 
 
 def estimate_request_tokens(payload: dict[str, Any], *, include_output: bool = True) -> int:
-    """Estimate modality-aware prompt tokens plus optional output token reservation."""
-    char_count = 0
+    """Estimate modality- and script-aware prompt tokens plus optional output token reservation."""
+    ascii_chars = 0
+    non_ascii_chars = 0
     media_tokens = 0
 
     for top_key in ("system", "instructions", "systemInstruction"):
         if top_key in payload and payload[top_key] is not None:
-            c, m = _walk_content_counts(payload[top_key])
-            char_count += c
+            a, na, m = _walk_content_counts(payload[top_key])
+            ascii_chars += a
+            non_ascii_chars += na
             media_tokens += m
 
     messages = payload.get("messages")
     if isinstance(messages, list):
         for msg in messages:
             if isinstance(msg, dict):
-                c, m = _walk_content_counts(msg.get("content"))
-                char_count += c
+                a, na, m = _walk_content_counts(msg.get("content"))
+                ascii_chars += a
+                non_ascii_chars += na
                 media_tokens += m
                 if msg.get("tool_calls"):
-                    tc_chars, tc_media = _walk_content_counts(msg["tool_calls"])
-                    char_count += tc_chars
-                    media_tokens += tc_media
+                    ta, tna, tm = _walk_content_counts(msg["tool_calls"])
+                    ascii_chars += ta
+                    non_ascii_chars += tna
+                    media_tokens += tm
 
     if "input" in payload and not messages:
-        c, m = _walk_content_counts(payload["input"])
-        char_count += c
+        a, na, m = _walk_content_counts(payload["input"])
+        ascii_chars += a
+        non_ascii_chars += na
         media_tokens += m
 
     if "contents" in payload and not messages and "input" not in payload:
-        c, m = _walk_content_counts(payload["contents"])
-        char_count += c
+        a, na, m = _walk_content_counts(payload["contents"])
+        ascii_chars += a
+        non_ascii_chars += na
         media_tokens += m
 
     if payload.get("tools"):
-        tc_chars, tc_media = _walk_content_counts(payload["tools"])
-        char_count += tc_chars
-        media_tokens += tc_media
+        ta, tna, tm = _walk_content_counts(payload["tools"])
+        ascii_chars += ta
+        non_ascii_chars += tna
+        media_tokens += tm
 
-    prompt_est = max(1, (char_count // 4) + 16) + media_tokens
+    # Rationale: ASCII averages ~4 chars/token; CJK/Indic/non-ASCII scripts average ~1.5 tokens/char.
+    non_ascii_tokens = (non_ascii_chars * 3 + 1) // 2
+    prompt_est = max(1, (ascii_chars // 4) + non_ascii_tokens + 16) + media_tokens
     if not include_output:
         return prompt_est
 
-    requested_out = (
-        payload.get("max_completion_tokens")
-        or payload.get("max_tokens")
-        or payload.get("max_output_tokens")
-        or 512
-    )
-    try:
-        per_choice_out = max(0, min(int(requested_out), 8192))
-    except (TypeError, ValueError):
-        per_choice_out = 512
+    per_choice_out = resolve_output_token_limit(payload)
 
-    try:
-        n_choices = max(1, min(int(payload.get("n") or 1), 16))
-    except (TypeError, ValueError):
+    raw_n = payload.get("n")
+    if raw_n is None or isinstance(raw_n, bool):
         n_choices = 1
+    else:
+        try:
+            n_choices = max(1, min(int(raw_n), 16))
+        except (TypeError, ValueError):
+            n_choices = 1
 
     return prompt_est + (per_choice_out * n_choices)
