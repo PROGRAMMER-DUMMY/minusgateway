@@ -8,7 +8,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,7 +37,15 @@ from minusgateway.db_lock import SqliteProcessLock
 from minusgateway.env_parser import merge_env
 from minusgateway.events import GatewayEventBus, GatewayMetrics
 from minusgateway.guardrails import DeclarativeGuardrails
-from minusgateway.mcp_proxy import McpProxy, ToolSchemaPinStore
+from minusgateway.mcp_proxy import (
+    McpProxy,
+    ToolSchemaPinStore,
+    build_protected_resource_metadata,
+    build_www_authenticate_header,
+    check_mcp_oauth_scopes,
+    extract_mcp_oauth_bearer,
+    extract_oauth_token_scopes,
+)
 from minusgateway.models import DegradedProvider, GatewayConfig
 from minusgateway.pricing import PricingTable
 from minusgateway.protocols import (
@@ -65,7 +73,9 @@ from minusgateway.security import (
     is_loopback_bind_host,
     scrub_secrets,
 )
+from minusgateway.semantic_cache import SemanticResponseCache
 from minusgateway.telemetry import TelemetryRecorder
+from minusgateway.tenant_rbac import JwksKeyCache, verify_rfc9068_jwt
 from minusgateway.token_http import (
     SHORT_TOKEN_DEFAULT_TTL_SECONDS as _SHORT_TOKEN_DEFAULT_TTL_SECONDS,  # noqa: F401
 )
@@ -105,10 +115,13 @@ class GatewayRuntime:
     metrics: GatewayMetrics
     key_store: ClientKeyStore
     response_cache: ExactResponseCache | None = None
+    semantic_cache: SemanticResponseCache | None = None
+    semantic_embedder: Callable[[str], Awaitable[Sequence[float] | None]] | None = None
     pricing_table: PricingTable | None = None
     mcp_proxy: McpProxy | None = None
     mcp_auth_tokens: dict[str, str] = field(default_factory=dict)
     mcp_schema_pins: ToolSchemaPinStore = field(default_factory=ToolSchemaPinStore)
+    mcp_oauth_jwks_cache: JwksKeyCache | None = None
     batch_worker: BatchWorkerManager = field(default_factory=BatchWorkerManager)
     db_lock: SqliteProcessLock | None = None
     trace_replay: TraceReplayRecorder | None = None
@@ -342,6 +355,8 @@ def create_app(
     config_path: Path | str = Path("gateway.yaml"),
     env_path: Path | str | None = Path(".env"),
     transport: httpx.AsyncBaseTransport | None = None,
+    semantic_embedder: Callable[[str], Awaitable[Sequence[float] | None]] | None = None,
+    mcp_oauth_jwks_cache: JwksKeyCache | None = None,
 ) -> FastAPI:
     """Create a hardened minusgateway FastAPI ASGI application."""
     resolved_config = config or load_config(config_path=config_path, env_path=env_path)
@@ -401,6 +416,16 @@ def create_app(
             ttl_seconds=resolved_config.server.response_cache_ttl_seconds,
             max_entry_bytes=resolved_config.server.response_cache_max_entry_bytes,
         )
+        semantic_cache: SemanticResponseCache | None = None
+        if resolved_config.server.semantic_cache_enabled:
+            semantic_cache = SemanticResponseCache(
+                similarity_threshold=resolved_config.server.semantic_cache_similarity_threshold,
+                max_entries=resolved_config.server.semantic_cache_max_entries,
+                per_tenant_max_entries=resolved_config.server.semantic_cache_per_tenant_max_entries,
+                ttl_seconds=resolved_config.server.semantic_cache_ttl_seconds,
+                min_query_chars=resolved_config.server.semantic_cache_min_query_chars,
+                known_secrets=_collect_known_secrets(resolved_config),
+            )
         pricing_table = PricingTable(resolved_config.model_pricing)
         known_secrets = _collect_known_secrets(resolved_config)
         trace_replay: TraceReplayRecorder | None = None
@@ -460,6 +485,8 @@ def create_app(
                 event_bus=event_bus,
                 metrics=metrics,
                 response_cache=response_cache,
+                semantic_cache=semantic_cache,
+                semantic_embedder=semantic_embedder,
                 pricing_table=pricing_table,
                 trace_replay=trace_replay,
                 guardrails=guardrails,
@@ -492,9 +519,12 @@ def create_app(
                 metrics=metrics,
                 key_store=key_store,
                 response_cache=response_cache,
+                semantic_cache=semantic_cache,
+                semantic_embedder=semantic_embedder,
                 pricing_table=pricing_table,
                 mcp_proxy=mcp_proxy,
                 mcp_auth_tokens=mcp_auth_tokens,
+                mcp_oauth_jwks_cache=mcp_oauth_jwks_cache,
                 batch_worker=batch_worker,
                 db_lock=db_lock,
                 trace_replay=trace_replay,
@@ -1521,17 +1551,105 @@ def create_app(
         )
         return updated if updated is not None else {**job, "status": "cancelled"}
 
+    @app.get("/.well-known/oauth-protected-resource")
+    async def oauth_protected_resource_metadata(request: Request) -> JSONResponse:
+        runtime: GatewayRuntime = request.app.state.runtime
+        srv = runtime.config.server
+        if not srv.mcp_oauth_enabled:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"message": "MCP OAuth 2.1 RS not enabled.", "type": "not_found_error", "code": "mcp_oauth_disabled"}},
+            )
+        resource = srv.mcp_oauth_resource or str(request.base_url).rstrip("/")
+        meta = build_protected_resource_metadata(
+            resource=resource,
+            authorization_servers=srv.mcp_oauth_authorization_servers,
+            scopes_supported=srv.mcp_oauth_scopes_supported,
+        )
+        return JSONResponse(content=meta)
+
+    @app.get("/.well-known/oauth-protected-resource/v1/mcp/{server_slug}")
+    async def oauth_protected_resource_server_metadata(
+        server_slug: str,
+        request: Request,
+    ) -> JSONResponse:
+        runtime: GatewayRuntime = request.app.state.runtime
+        srv = runtime.config.server
+        if not srv.mcp_oauth_enabled or server_slug not in runtime.config.mcp_servers:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": {"message": "MCP OAuth metadata not found.", "type": "not_found_error", "code": "mcp_oauth_not_found"}},
+            )
+        base_resource = (srv.mcp_oauth_resource or str(request.base_url)).rstrip("/")
+        meta = build_protected_resource_metadata(
+            resource=f"{base_resource}/v1/mcp/{server_slug}",
+            authorization_servers=srv.mcp_oauth_authorization_servers,
+            scopes_supported=srv.mcp_oauth_scopes_supported,
+        )
+        return JSONResponse(content=meta)
+
     @app.post("/v1/mcp/{server_slug}")
     async def mcp_json_rpc(
         server_slug: str,
         request: Request,
-        principal: ClientPrincipal = Depends(verify_gateway_key),
+        authorization: str | None = Header(default=None),
+        x_api_key: str | None = Header(default=None),
     ) -> Response:
         _reject_forwarding_loop(request)
         runtime: GatewayRuntime = request.app.state.runtime
+        srv = runtime.config.server
+        payload = await _parse_json_object(request)
+        if srv.mcp_oauth_enabled:
+            base_resource = (srv.mcp_oauth_resource or str(request.base_url)).rstrip("/")
+            meta_url = f"{base_resource}/.well-known/oauth-protected-resource/v1/mcp/{server_slug}"
+            bearer = extract_mcp_oauth_bearer(dict(request.headers))
+            if bearer is None or runtime.mcp_oauth_jwks_cache is None or not srv.mcp_oauth_issuer:
+                raise HTTPException(
+                    status_code=401,
+                    detail={"error": {"message": "Valid OAuth 2.1 Bearer token required.", "type": "authentication_error", "code": "mcp_oauth_unauthorized"}},
+                    headers={"WWW-Authenticate": build_www_authenticate_header(resource_metadata_url=meta_url, error="invalid_token")},
+                )
+            try:
+                claims = verify_rfc9068_jwt(
+                    bearer,
+                    jwks_cache=runtime.mcp_oauth_jwks_cache,
+                    issuer=srv.mcp_oauth_issuer,
+                    audience=(srv.mcp_oauth_audience or srv.mcp_oauth_resource or base_resource),
+                    require_org_id=True,
+                )
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=401,
+                    detail={"error": {"message": "OAuth token verification failed.", "type": "authentication_error", "code": "mcp_oauth_invalid_token"}},
+                    headers={"WWW-Authenticate": build_www_authenticate_header(resource_metadata_url=meta_url, error="invalid_token")},
+                ) from exc
+            granted_scopes = extract_oauth_token_scopes(claims.raw)
+            rpc_method = str(payload.get("method") or "")
+            allowed_scope, missing_scope = check_mcp_oauth_scopes(
+                granted_scopes,
+                required_scope=srv.mcp_oauth_required_scope,
+                server_slug=server_slug,
+                method=rpc_method,
+            )
+            if not allowed_scope:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": {"message": f"Missing required OAuth scope '{missing_scope}'.", "type": "permission_error", "code": "insufficient_scope"}},
+                    headers={"WWW-Authenticate": build_www_authenticate_header(resource_metadata_url=meta_url, error="insufficient_scope", scope=missing_scope)},
+                )
+            principal = ClientPrincipal(
+                key_id=f"oauth:{claims.subject}",
+                role="inference",
+                org_id=claims.org_id,
+                team_id=claims.team_id,
+                project_id=claims.project_id,
+                scopes=tuple(sorted(granted_scopes)),
+                jti=claims.jti,
+            )
+        else:
+            principal = verify_gateway_key(request, authorization, x_api_key)
         if runtime.mcp_proxy is None:
             raise HTTPException(status_code=404, detail={"error": {"message": "MCP proxy not configured.", "type": "not_found_error", "code": "mcp_server_not_found"}})
-        payload = await _parse_json_object(request)
         request_id = str(getattr(request.state, "request_id", "") or "")
         trace_ctx = extract_trace_context(request.headers)
         try:
@@ -1591,6 +1709,8 @@ def create_app(
             "affinity_routing_enabled": srv.affinity_routing_enabled,
             "loop_guard_enabled": srv.loop_guard_enabled,
             "response_cache_enabled": srv.response_cache_enabled,
+            "semantic_cache_enabled": runtime.semantic_cache is not None,
+            "mcp_oauth_enabled": srv.mcp_oauth_enabled,
             "dlp_enabled": srv.dlp_enabled,
             "guardrails_enabled": runtime.config.guardrails_policy is not None,
             "compliance_tagged_accounts": len(runtime.config.account_compliance),

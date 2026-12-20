@@ -716,6 +716,14 @@ CREATE POLICY batch_jobs_tenant_guard ON batch_jobs AS RESTRICTIVE FOR ALL TO mg
 CREATE POLICY batch_jobs_app_access ON batch_jobs AS PERMISSIVE FOR ALL TO mgw_app
     USING (true) WITH CHECK (true);
 
+ALTER TABLE organizations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE organizations FORCE ROW LEVEL SECURITY;
+CREATE POLICY organizations_tenant_guard ON organizations AS RESTRICTIVE FOR ALL TO mgw_app
+    USING (org_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid)
+    WITH CHECK (org_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
+CREATE POLICY organizations_app_access ON organizations AS PERMISSIVE FOR SELECT TO mgw_app
+    USING (true);
+
 ALTER TABLE batch_item_receipts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE batch_item_receipts FORCE ROW LEVEL SECURITY;
 CREATE POLICY batch_item_receipts_tenant_guard ON batch_item_receipts AS RESTRICTIVE FOR ALL TO mgw_app
@@ -723,6 +731,35 @@ CREATE POLICY batch_item_receipts_tenant_guard ON batch_item_receipts AS RESTRIC
     WITH CHECK (org_id = NULLIF(current_setting('app.tenant_id', true), '')::uuid);
 CREATE POLICY batch_item_receipts_app_access ON batch_item_receipts AS PERMISSIVE FOR ALL TO mgw_app
     USING (true) WITH CHECK (true);
+
+GRANT USAGE ON SCHEMA public TO mgw_app;
+GRANT SELECT ON organizations TO mgw_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+    teams,
+    projects,
+    api_tokens,
+    budget_windows,
+    usage_ledger,
+    usage_idempotency,
+    billing_events,
+    billing_outbox,
+    admin_audit_log,
+    audit_chain_head,
+    batch_jobs,
+    batch_item_receipts,
+    gcra_state,
+    daily_usage,
+    inflight_leases,
+    circuit_breakers,
+    account_cooldowns,
+    client_token_usage,
+    client_token_gcra,
+    client_token_reservations,
+    reaped_leases,
+    slot_overrides,
+    limit_overrides
+TO mgw_app;
+GRANT USAGE, SELECT ON SEQUENCE admin_audit_log_id_seq TO mgw_app;
 """.strip()
 
 

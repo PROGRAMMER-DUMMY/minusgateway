@@ -10,7 +10,7 @@ import secrets
 import threading
 import unicodedata
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -707,3 +707,85 @@ class McpProxy:
             parsed, _ = redact_payload(parsed, known_secrets=all_known_secrets)
 
         return response.status_code, parsed, resp_headers
+
+
+def build_protected_resource_metadata(
+    *,
+    resource: str,
+    authorization_servers: Sequence[str],
+    scopes_supported: Sequence[str] = ("mcp:invoke", "mcp:tools:list"),
+) -> dict[str, Any]:
+    """Build an RFC 9728 OAuth 2.0 Protected Resource Metadata document for MCP."""
+    clean_resource = resource.strip().rstrip("/")
+    if not clean_resource:
+        raise ValueError("resource must be a non-empty canonical URI.")
+    servers = [s.strip().rstrip("/") for s in authorization_servers if s and s.strip()]
+    scopes = [s.strip() for s in scopes_supported if s and s.strip()]
+    return {
+        "resource": clean_resource,
+        "authorization_servers": servers,
+        "scopes_supported": scopes,
+        "bearer_methods_supported": ["header"],
+    }
+
+
+def extract_mcp_oauth_bearer(headers: Mapping[str, str]) -> str | None:
+    """Extract a Bearer access token from Authorization header only (no query tokens)."""
+    auth_values = [v for k, v in headers.items() if k.lower() == "authorization"]
+    if len(auth_values) != 1:
+        return None
+    raw = auth_values[0].strip()
+    if not raw or _has_control_chars(raw):
+        return None
+    parts = raw.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+        return None
+    return parts[1]
+
+
+def extract_oauth_token_scopes(claims_raw: Mapping[str, Any]) -> frozenset[str]:
+    """Extract normalized scope tokens from RFC 9068 'scope' string or 'scp' list."""
+    scopes: set[str] = set()
+    raw_scope = claims_raw.get("scope")
+    if isinstance(raw_scope, str):
+        scopes.update(tok for tok in raw_scope.split() if tok)
+    raw_scp = claims_raw.get("scp")
+    if isinstance(raw_scp, list):
+        scopes.update(str(tok).strip() for tok in raw_scp if isinstance(tok, str) and tok.strip())
+    return frozenset(scopes)
+
+
+def check_mcp_oauth_scopes(
+    granted_scopes: Iterable[str],
+    *,
+    required_scope: str,
+    server_slug: str,
+    method: str,
+) -> tuple[bool, str]:
+    """Return (allowed, missing_scope) enforcing MCP invoke/list/server OAuth scopes."""
+    granted = frozenset(s.strip() for s in granted_scopes if s and s.strip())
+    if not required_scope:
+        return True, ""
+    if required_scope in granted or f"mcp:{server_slug}" in granted:
+        return True, ""
+    if method == "tools/list" and "mcp:tools:list" in granted:
+        return True, ""
+    return False, required_scope
+
+
+def build_www_authenticate_header(
+    *,
+    resource_metadata_url: str,
+    error: str = "",
+    scope: str = "",
+) -> str:
+    """Format an RFC 9728 / RFC 6750 WWW-Authenticate Bearer challenge header."""
+    parts = [f'resource_metadata="{resource_metadata_url}"']
+    if error:
+        safe_err = re.sub(r'[^A-Za-z0-9_.-]', "", error)
+        parts.append(f'error="{safe_err}"')
+    if scope:
+        safe_scope = re.sub(r'[^A-Za-z0-9_.: -]', "", scope).strip()
+        if safe_scope:
+            parts.append(f'scope="{safe_scope}"')
+    return "Bearer " + ", ".join(parts)

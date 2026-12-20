@@ -137,6 +137,19 @@ class ServerSettings:
     trace_replay_success_sample_rate: float = 0.01
     trace_replay_error_sample_rate: float = 1.0
     trace_replay_jsonl_path: str = ""
+    semantic_cache_enabled: bool = False
+    semantic_cache_similarity_threshold: float = 0.92
+    semantic_cache_max_entries: int = 256
+    semantic_cache_per_tenant_max_entries: int = 64
+    semantic_cache_ttl_seconds: float = 300.0
+    semantic_cache_min_query_chars: int = 8
+    mcp_oauth_enabled: bool = False
+    mcp_oauth_resource: str = ""
+    mcp_oauth_authorization_servers: tuple[str, ...] = ()
+    mcp_oauth_issuer: str = ""
+    mcp_oauth_audience: str = ""
+    mcp_oauth_scopes_supported: tuple[str, ...] = ("mcp:invoke", "mcp:tools:list")
+    mcp_oauth_required_scope: str = "mcp:invoke"
 
 
 @dataclass(slots=True)

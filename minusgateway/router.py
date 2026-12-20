@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import hashlib
 import json
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from typing import Any
 
 import anyio
@@ -70,6 +71,7 @@ from minusgateway.router_helpers import _obj_is_heavy_for_estimation as _obj_is_
 from minusgateway.router_helpers import collect_known_secrets as collect_known_secrets
 from minusgateway.routing_policy import RetryBudget, SessionLoopDetector, compute_affinity_key
 from minusgateway.security import ClientPrincipal, scrub_secrets
+from minusgateway.semantic_cache import SemanticResponseCache
 from minusgateway.sse import _MEANINGFUL_DELTA_FIELDS as _MEANINGFUL_DELTA_FIELDS
 from minusgateway.sse import _UNSET as _UNSET
 from minusgateway.sse import MAX_CAPTURED_OUTPUT_CHARS as MAX_CAPTURED_OUTPUT_CHARS
@@ -93,6 +95,83 @@ from minusgateway.trace_context import TraceContext, extract_trace_context
 from minusgateway.trace_replay import TraceReplayRecorder
 from minusgateway.webhooks import BudgetWebhookDispatcher
 
+_SEMANTIC_SAMPLING_KEYS: tuple[str, ...] = (
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "seed",
+    "response_format",
+    "reasoning_effort",
+    "stop",
+)
+
+
+def _sha256_canonical(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _extract_semantic_cache_context(
+    payload: dict[str, Any],
+    *,
+    principal: ClientPrincipal | None,
+    request: Request | None,
+) -> tuple[str, dict[str, str]]:
+    """Extract query text and full ACL/context scope hashes for safe semantic caching."""
+    messages = payload.get("messages")
+    system_parts: list[str] = []
+    query_text = ""
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            content = msg.get("content")
+            if role in ("system", "developer") and isinstance(content, str):
+                system_parts.append(content)
+            elif role == "user":
+                if isinstance(content, str):
+                    query_text = content
+                else:
+                    # Non-text/multimodal user turn: skip semantic caching.
+                    query_text = ""
+            elif role == "tool":
+                # Tool-result turns depend on dynamic tool output; never semantically reuse.
+                query_text = ""
+    for top_key in ("system", "instructions", "systemInstruction"):
+        val = payload.get(top_key)
+        if isinstance(val, str) and val:
+            system_parts.append(val)
+
+    hdrs = request.headers if request is not None else None
+    acl_parts: list[str] = []
+    if principal is not None and principal.scopes:
+        acl_parts.extend(sorted(str(s) for s in principal.scopes))
+    if hdrs is not None:
+        raw_acl = hdrs.get("x-minusgateway-acl-scope", "").strip()
+        if raw_acl:
+            acl_parts.append(raw_acl)
+    acl_scope = _sha256_canonical(acl_parts) if acl_parts else ""
+    raw_corpus = hdrs.get("x-minusgateway-corpus-hash", "").strip() if hdrs is not None else ""
+    rag_corpus_hash = _sha256_canonical(raw_corpus) if raw_corpus else ""
+    system_prompt_hash = _sha256_canonical(system_parts) if system_parts else ""
+    tools_obj = {"tools": payload.get("tools"), "tool_choice": payload.get("tool_choice")}
+    tools_hash = _sha256_canonical(tools_obj) if (payload.get("tools") or payload.get("tool_choice")) else ""
+    sampling = {k: payload[k] for k in _SEMANTIC_SAMPLING_KEYS if k in payload}
+    params_hash = _sha256_canonical(sampling) if sampling else ""
+    embedding_model_id = (
+        hdrs.get("x-minusgateway-embedding-model", "").strip() if hdrs is not None else ""
+    ) or "default"
+    return query_text.strip(), {
+        "acl_scope": acl_scope,
+        "rag_corpus_hash": rag_corpus_hash,
+        "system_prompt_hash": system_prompt_hash,
+        "tools_hash": tools_hash,
+        "params_hash": params_hash,
+        "embedding_model_id": embedding_model_id,
+    }
+
 
 class GatewayRouter:
     """Executes chat completion and embedding calls with shielded lease conservation and failover."""
@@ -109,6 +188,8 @@ class GatewayRouter:
         event_bus: GatewayEventBus | None = None,
         metrics: GatewayMetrics | None = None,
         response_cache: ExactResponseCache | None = None,
+        semantic_cache: SemanticResponseCache | None = None,
+        semantic_embedder: Callable[[str], Awaitable[Sequence[float] | None]] | None = None,
         pricing_table: PricingTable | None = None,
         trace_replay: TraceReplayRecorder | None = None,
         guardrails: DeclarativeGuardrails | None = None,
@@ -128,6 +209,8 @@ class GatewayRouter:
         self._event_bus = event_bus
         self._metrics = metrics
         self._response_cache = response_cache
+        self._semantic_cache = semantic_cache
+        self._semantic_embedder = semantic_embedder
         self._pricing = (
             pricing_table
             if pricing_table is not None
@@ -831,6 +914,68 @@ class GatewayRouter:
                 )
             span_events.append(("cache.lookup", {"hit": False}))
 
+        sem_ctx: dict[str, str] | None = None
+        sem_query = ""
+        sem_embedding: Sequence[float] | None = None
+        sem_namespace = (
+            f"{principal.org_id}:{principal.key_id}"
+            if (principal is not None and principal.org_id)
+            else (principal.key_id if principal is not None else "anonymous")
+        )
+        if (
+            not is_stream
+            and not zdr_suppressed
+            and self._semantic_cache is not None
+            and self._semantic_embedder is not None
+            and should_use_cache(
+                payload,
+                cache_header=cache_header,
+                enabled=self._config.server.semantic_cache_enabled,
+            )
+        ):
+            sem_query, sem_ctx = _extract_semantic_cache_context(
+                payload,
+                principal=principal,
+                request=request,
+            )
+            if sem_query and len(sem_query) >= self._config.server.semantic_cache_min_query_chars:
+                try:
+                    sem_embedding = await self._semantic_embedder(sem_query)
+                except Exception:
+                    sem_embedding = None
+                if sem_embedding is not None:
+                    sem_hit = self._semantic_cache.lookup(
+                        namespace=sem_namespace,
+                        model=targets[0][1],
+                        embedding=sem_embedding,
+                        acl_scope=f"{compliance_key}|{sem_ctx['acl_scope']}",
+                        rag_corpus_hash=sem_ctx["rag_corpus_hash"],
+                        system_prompt_hash=sem_ctx["system_prompt_hash"],
+                        tools_hash=sem_ctx["tools_hash"],
+                        params_hash=sem_ctx["params_hash"],
+                        embedding_model_id=sem_ctx["embedding_model_id"],
+                        require_zdr=zdr_suppressed,
+                    )
+                    if sem_hit is not None:
+                        sem_body, sem_status, sem_score = sem_hit
+                        await self._release_principal_reservation(
+                            principal,
+                            pt_date=reserved_pt_date,
+                            reservation_id=reservation_id,
+                            rollback_request_count=False,
+                        )
+                        span_events.append(("semantic_cache.lookup", {"hit": True, "score": round(sem_score, 4)}))
+                        return JSONResponse(
+                            content=sem_body,
+                            status_code=sem_status,
+                            headers={
+                                "x-gateway-cache": "SEMANTIC-HIT",
+                                "x-gateway-cache-similarity": f"{sem_score:.4f}",
+                                "x-gateway-billing-source": "gateway_semantic_cache",
+                            },
+                        )
+                    span_events.append(("semantic_cache.lookup", {"hit": False}))
+
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
         last_status: int | None = None
@@ -885,6 +1030,33 @@ class GatewayRouter:
                                 except (ValueError, UnicodeDecodeError):
                                     pass
                             result.headers["x-gateway-cache"] = "MISS"
+                        if (
+                            sem_embedding is not None
+                            and sem_ctx is not None
+                            and self._semantic_cache is not None
+                            and result.status_code == 200
+                            and not zdr_suppressed
+                        ):
+                            try:
+                                body_obj = json.loads(bytes(result.body).decode("utf-8"))
+                                if isinstance(body_obj, dict):
+                                    self._semantic_cache.store(
+                                        namespace=sem_namespace,
+                                        model=targets[0][1],
+                                        embedding=sem_embedding,
+                                        response=body_obj,
+                                        status_code=200,
+                                        acl_scope=f"{compliance_key}|{sem_ctx['acl_scope']}",
+                                        rag_corpus_hash=sem_ctx["rag_corpus_hash"],
+                                        system_prompt_hash=sem_ctx["system_prompt_hash"],
+                                        tools_hash=sem_ctx["tools_hash"],
+                                        params_hash=sem_ctx["params_hash"],
+                                        embedding_model_id=sem_ctx["embedding_model_id"],
+                                        require_zdr=zdr_suppressed,
+                                        query_text=sem_query,
+                                    )
+                            except (ValueError, UnicodeDecodeError):
+                                pass
                         reservation_settled = True
                         return result
                     continue
