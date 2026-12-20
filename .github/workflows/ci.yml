@@ -70,3 +70,47 @@ jobs:
 
       - name: Run Web UI smoke tests
         run: python -m pytest -q tests/smoke
+
+  lint-and-audit:
+    name: Lint, Type Check, Audit, and SBOM (Python 3.13)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package and lint dependencies
+        run: python -m pip install ".[lint]"
+
+      - name: Run ruff
+        # Rationale: ruff is not installed in the local authoring environment; remove once baseline is verified green.
+        continue-on-error: true
+        run: ruff check minusgateway tests
+
+      - name: Run mypy
+        # Rationale: baseline typing migration pending.
+        continue-on-error: true
+        run: mypy minusgateway
+
+      - name: Run pip-audit
+        # Rationale: advisory dependency audit pending baseline triage in CI.
+        continue-on-error: true
+        run: pip-audit
+
+      - name: Install cyclonedx-bom and generate SBOM
+        # Rationale: SBOM generation has not been executed locally in this environment.
+        continue-on-error: true
+        run: |
+          python -m pip install cyclonedx-bom
+          cyclonedx-py environment --of JSON -o sbom.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.json
+          if-no-files-found: warn

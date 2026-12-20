@@ -1,0 +1,25 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# Metrics exposed by minusgateway/events.py at GET /metrics:
+#   - minusgateway_requests_total
+#   - minusgateway_request_duration_seconds
+#   - minusgateway_ttft_seconds
+#   - minusgateway_tokens_total
+#   - minusgateway_failovers_total
+#   - minusgateway_active_streams
+#   - minusgateway_telemetry_dropped_total
+
+scrape_configs:
+  - job_name: minusgateway
+    metrics_path: /metrics
+    scrape_interval: 15s
+    # GET /metrics requires a valid gateway bearer token (or admin token when
+    # strict_admin_telemetry is enabled). Mount a secret file and uncomment:
+    # authorization:
+    #   type: Bearer
+    #   credentials_file: /etc/prometheus/secrets/gateway_metrics_token
+    static_configs:
+      - targets:
+          - minusgateway:8000

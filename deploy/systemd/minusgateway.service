@@ -1,0 +1,31 @@
+[Unit]
+Description=minusgateway unified OpenAI-compatible multi-key pooling gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=minusgateway
+Group=minusgateway
+WorkingDirectory=/var/lib/minusgateway
+EnvironmentFile=/etc/minusgateway/gateway.env
+ExecStart=/opt/minusgateway/venv/bin/minusgateway serve --host 127.0.0.1 --port 8000 --config /etc/minusgateway/gateway.yaml --env /etc/minusgateway/gateway.env
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/minusgateway/data
+ReadOnlyPaths=/etc/minusgateway
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

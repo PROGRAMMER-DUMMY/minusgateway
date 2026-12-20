@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
-import math
+import logging
 from pathlib import Path
 import re
 import time
@@ -26,8 +26,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from minusgateway import __version__
 from minusgateway.auth import try_verify_gateway_key, verify_admin_key, verify_gateway_key
+from minusgateway.batch_worker import BatchWorkerManager
 from minusgateway.catalog import ModelCatalog
 from minusgateway.config import load_config
+from minusgateway.db_lock import SqliteProcessLock
 from minusgateway.env_parser import merge_env
 from minusgateway.events import GatewayEventBus, GatewayMetrics
 from minusgateway.mcp_proxy import McpProxy
@@ -51,226 +53,35 @@ from minusgateway.router import (
     invoke_on_close as _call_on_close,
 )
 from minusgateway.security import (
-    LONG_TOKEN_MAX_TTL_SECONDS,
-    SHORT_TOKEN_MAX_TTL_SECONDS,
-    SHORT_TOKEN_MIN_TTL_SECONDS,
     ClientKeyStore,
     ClientPrincipal,
     MaxBodySizeMiddleware,
-    _normalize_constraint_strings,
     build_hardened_async_client,
     is_loopback_bind_host,
-    normalize_token_constraints,
     scrub_secrets,
 )
 from minusgateway.telemetry import TelemetryRecorder
+from minusgateway.token_http import (
+    SHORT_TOKEN_DEFAULT_TTL_SECONDS as _SHORT_TOKEN_DEFAULT_TTL_SECONDS,
+    parse_create_token_payload as _parse_create_token_payload,
+    validation_error as _validation_error,
+)
+from minusgateway.web_assets import (
+    WEB_ASSETS as _WEB_ASSETS,
+    WEB_CSP as _WEB_CSP,
+    WEB_DIR as _WEB_DIR,
+    WEB_FONTS as _WEB_FONTS,
+    WEB_FONTS_DIR as _WEB_FONTS_DIR,
+    WEB_SECURITY_HEADERS as _WEB_SECURITY_HEADERS,
+    WEB_UI_ROUTES as _WEB_UI_ROUTES,
+    read_safe_static_file as _read_safe_static_file,
+    read_web_asset as _read_web_asset,
+    read_web_font as _read_web_font,
+    serve_web_static as _serve_web_static,
+)
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_WEB_DIR = Path(__file__).resolve().parent / "web"
-_WEB_FONTS_DIR = _WEB_DIR / "fonts"
-_WEB_UI_ROUTES: tuple[str, ...] = ("/", "/catalog", "/playground", "/tokens", "/events")
-_WEB_ASSETS: dict[str, str] = {
-    "styles.css": "text/css; charset=utf-8",
-    "app.js": "application/javascript; charset=utf-8",
-}
-_WEB_FONTS: dict[str, str] = {
-    "inter-latin.woff2": "font/woff2",
-    "inter-latin-ext.woff2": "font/woff2",
-    "sono-latin.woff2": "font/woff2",
-    "sono-latin-ext.woff2": "font/woff2",
-}
-_WEB_CSP = (
-    "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self'; "
-    "font-src 'self'; "
-    "img-src 'self' data:; "
-    "connect-src 'self'; "
-    "frame-ancestors 'none'; "
-    "base-uri 'self'"
-)
-_WEB_SECURITY_HEADERS: dict[str, str] = {
-    "Content-Security-Policy": _WEB_CSP,
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
-    "Cache-Control": "no-store",
-}
-_SHORT_TOKEN_DEFAULT_TTL_SECONDS = 3600
-
-
-def _read_safe_static_file(base_dir: Path, filename: str) -> bytes | None:
-    candidate = base_dir / filename
-    if candidate.is_symlink() or not candidate.is_file():
-        return None
-    resolved = candidate.resolve()
-    if resolved.parent != base_dir.resolve():
-        return None
-    return resolved.read_bytes()
-
-
-def _read_web_asset(filename: str) -> bytes | None:
-    return _read_safe_static_file(_WEB_DIR, filename)
-
-
-def _read_web_font(filename: str) -> bytes | None:
-    return _read_safe_static_file(_WEB_FONTS_DIR, filename)
-
-
-def _validation_error(message: str) -> HTTPException:
-    return HTTPException(
-        status_code=422,
-        detail={
-            "error": {
-                "message": message,
-                "type": "invalid_request_error",
-                "code": "validation_error",
-            }
-        },
-    )
-
-
-def _parse_create_token_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    raw_name = payload.get("name")
-    if not isinstance(raw_name, str):
-        raise _validation_error("Token name must be a non-empty string.")
-    name = raw_name.strip()
-    if not name or len(name) > 80 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
-        raise _validation_error("Token name must be 1 to 80 printable characters.")
-
-    raw_lifetime = payload.get("lifetime", "short")
-    if not isinstance(raw_lifetime, str):
-        raise _validation_error("lifetime must be 'short' or 'long'.")
-    lifetime = raw_lifetime.strip()
-    if lifetime not in ("short", "long"):
-        raise _validation_error("lifetime must be 'short' or 'long'.")
-
-    raw_role = payload.get("role", "inference")
-    if not isinstance(raw_role, str):
-        raise _validation_error("role must be 'inference' or 'admin'.")
-    role = raw_role.strip()
-    if role not in ("inference", "admin"):
-        raise _validation_error("role must be 'inference' or 'admin'.")
-
-    if "ttl_seconds" not in payload:
-        ttl_seconds: int | None = _SHORT_TOKEN_DEFAULT_TTL_SECONDS if lifetime == "short" else None
-    else:
-        raw_ttl = payload["ttl_seconds"]
-        if raw_ttl is None:
-            if lifetime == "short":
-                raise _validation_error("Short-lived tokens require an integer ttl_seconds.")
-            ttl_seconds = None
-        else:
-            if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
-                raise _validation_error("ttl_seconds must be an integer or null for long-lived tokens.")
-            if raw_ttl < SHORT_TOKEN_MIN_TTL_SECONDS:
-                raise _validation_error(
-                    f"ttl_seconds must be at least {SHORT_TOKEN_MIN_TTL_SECONDS} seconds."
-                )
-            if lifetime == "short" and raw_ttl > SHORT_TOKEN_MAX_TTL_SECONDS:
-                raise _validation_error(
-                    f"Short-lived token ttl_seconds cannot exceed {SHORT_TOKEN_MAX_TTL_SECONDS} seconds."
-                )
-            if lifetime == "long" and raw_ttl > LONG_TOKEN_MAX_TTL_SECONDS:
-                raise _validation_error(
-                    f"Long-lived token ttl_seconds cannot exceed {LONG_TOKEN_MAX_TTL_SECONDS} seconds."
-                )
-            ttl_seconds = raw_ttl
-
-    try:
-        constraints = normalize_token_constraints(
-            allowed_models=payload.get("allowed_models"),
-            allowed_providers=payload.get("allowed_providers"),
-            rpm_limit=payload.get("rpm_limit"),
-            rpd_limit=payload.get("rpd_limit"),
-            max_tokens_budget=payload.get("max_tokens_budget"),
-        )
-        allowed_mcp_tools = _normalize_constraint_strings(
-            payload.get("allowed_mcp_tools"),
-            field_name="allowed_mcp_tools",
-            lowercase=False,
-            max_len=128,
-        )
-    except ValueError as exc:
-        raise _validation_error(str(exc)) from exc
-
-    raw_dlp_enabled = payload.get("dlp_enabled", False)
-    if raw_dlp_enabled is None:
-        dlp_enabled = False
-    elif isinstance(raw_dlp_enabled, bool):
-        dlp_enabled = raw_dlp_enabled
-    else:
-        raise _validation_error("dlp_enabled must be a boolean or null.")
-
-    raw_metadata = payload.get("metadata")
-    if raw_metadata is not None and not isinstance(raw_metadata, dict):
-        raise _validation_error("metadata must be a JSON object or null.")
-
-    max_usd_budget: float | None = None
-    if "max_usd_budget" in payload and payload["max_usd_budget"] is not None:
-        raw_usd = payload["max_usd_budget"]
-        if (
-            isinstance(raw_usd, bool)
-            or not isinstance(raw_usd, (int, float))
-            or not math.isfinite(float(raw_usd))
-            or float(raw_usd) <= 0
-        ):
-            raise _validation_error("max_usd_budget must be a positive number or null.")
-        max_usd_budget = float(raw_usd)
-
-    return {
-        "name": name,
-        "lifetime": lifetime,
-        "role": role,
-        "ttl_seconds": ttl_seconds,
-        "allowed_models": (
-            list(constraints["allowed_models"]) if constraints["allowed_models"] is not None else None
-        ),
-        "allowed_providers": (
-            list(constraints["allowed_providers"]) if constraints["allowed_providers"] is not None else None
-        ),
-        "allowed_mcp_tools": (
-            list(allowed_mcp_tools) if allowed_mcp_tools is not None else None
-        ),
-        "dlp_enabled": dlp_enabled,
-        "rpm_limit": constraints["rpm_limit"],
-        "rpd_limit": constraints["rpd_limit"],
-        "max_tokens_budget": constraints["max_tokens_budget"],
-        "max_usd_budget": max_usd_budget,
-        "metadata": dict(raw_metadata) if raw_metadata is not None else None,
-    }
-
-
-def _serve_web_static(
-    filename: str,
-    allowlist: dict[str, str],
-    reader: Callable[[str], bytes | None],
-) -> Response:
-    media_type = allowlist.get(filename)
-    if media_type is None:
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "error": {
-                    "message": "Asset not found.",
-                    "type": "not_found_error",
-                    "code": "web_asset_missing",
-                }
-            },
-        )
-    content = reader(filename)
-    if content is None:
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "error": {
-                    "message": "Asset file missing on disk.",
-                    "type": "not_found_error",
-                    "code": "web_asset_missing",
-                }
-            },
-        )
-    return Response(content=content, media_type=media_type, headers=_WEB_SECURITY_HEADERS)
+logger = logging.getLogger("minusgateway.app")
 
 
 @dataclass(slots=True)
@@ -291,6 +102,8 @@ class GatewayRuntime:
     pricing_table: PricingTable | None = None
     mcp_proxy: McpProxy | None = None
     mcp_auth_tokens: dict[str, str] = field(default_factory=dict)
+    batch_worker: BatchWorkerManager = field(default_factory=BatchWorkerManager)
+    db_lock: SqliteProcessLock | None = None
     batch_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     shutting_down: bool = False
     active_requests: int = 0
@@ -533,6 +346,13 @@ def create_app(
         )
         event_bus = GatewayEventBus()
         metrics = GatewayMetrics()
+        db_lock = SqliteProcessLock(resolved_config.server.sqlite_path)
+        if not db_lock.acquire():
+            logger.warning(
+                "Another minusgateway process holds SQLite lock %s; concurrent writers may contend.",
+                db_lock.lock_path,
+            )
+        batch_worker = BatchWorkerManager()
         ledger = QuotaLedger(
             sqlite_path=resolved_config.server.sqlite_path,
             event_bus=event_bus,
@@ -615,6 +435,12 @@ def create_app(
                 dynamic_status_check=ledger.get_dynamic_token_state_sync,
             )
             key_store.load_dynamic_tokens(ledger.load_active_tokens_sync())
+            recovered_batches = await batch_worker.recover_interrupted_batches(ledger)
+            if recovered_batches:
+                logger.warning(
+                    "Recovered %d interrupted batch job(s) on startup.",
+                    len(recovered_batches),
+                )
             runtime = GatewayRuntime(
                 config=resolved_config,
                 registry=registry,
@@ -630,6 +456,8 @@ def create_app(
                 pricing_table=pricing_table,
                 mcp_proxy=mcp_proxy,
                 mcp_auth_tokens=mcp_auth_tokens,
+                batch_worker=batch_worker,
+                db_lock=db_lock,
             )
             _sync_app_state(app, runtime)
             try:
@@ -649,12 +477,14 @@ def create_app(
                 await telemetry.aclose(timeout=5.0, final_exit=True)
                 await http_client.aclose()
                 ledger.close()
+                db_lock.release()
         except BaseException:
             if runtime is None:
                 await catalog.aclose()
                 await telemetry.aclose(timeout=1.0, final_exit=True)
                 await http_client.aclose()
                 ledger.close()
+                db_lock.release()
             raise
 
     app = FastAPI(
@@ -1415,6 +1245,16 @@ def create_app(
         await runtime.ledger.update_batch_job(batch_id, status="in_progress")
         try:
             for idx, item in enumerate(items):
+                if runtime.batch_worker.is_cancelled(batch_id):
+                    await runtime.ledger.update_batch_job(
+                        batch_id,
+                        status="cancelled",
+                        results=results,
+                        completed_requests=completed_count,
+                        failed_requests=failed_count,
+                        completed=True,
+                    )
+                    return
                 custom_id = str(item.get("custom_id") or f"req-{idx}")
                 body = item.get("body") if isinstance(item.get("body"), dict) else {}
                 req_payload = {**body, "model": str(body.get("model") or model), "stream": False}
@@ -1455,6 +1295,8 @@ def create_app(
                 completed=True,
             )
             raise
+        finally:
+            runtime.batch_worker.clear_cancel(batch_id)
 
     @app.post("/v1/batches", status_code=202)
     async def create_batch(
@@ -1513,6 +1355,42 @@ def create_app(
                 },
             )
         return job
+
+    @app.post("/v1/batches/{batch_id}/cancel")
+    async def cancel_batch(
+        batch_id: str,
+        request: Request,
+        principal: ClientPrincipal = Depends(verify_gateway_key),
+    ) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        job = await runtime.ledger.get_batch_job(batch_id)
+        if job is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "error": {
+                        "message": f"Batch job '{batch_id}' not found.",
+                        "type": "not_found_error",
+                        "code": "batch_not_found",
+                    }
+                },
+            )
+        if job.get("status") in ("completed", "failed", "cancelled"):
+            return job
+        runtime.batch_worker.request_cancel(batch_id)
+        updated = await runtime.ledger.update_batch_job(
+            batch_id,
+            status="cancelled",
+            completed=True,
+        )
+        await runtime.ledger.record_admin_audit(
+            actor=principal.key_id,
+            action="batch.cancel",
+            target=batch_id,
+            detail={"previous_status": job.get("status")},
+            known_secrets=_collect_known_secrets(runtime.config),
+        )
+        return updated if updated is not None else {**job, "status": "cancelled"}
 
     @app.post("/v1/mcp/{server_slug}")
     async def mcp_json_rpc(
