@@ -7,11 +7,11 @@ import threading
 from typing import Any
 
 import httpx
+import pytest
 from opentelemetry import trace as otel_trace
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import StatusCode
-import pytest
 
 from minusgateway.models import LangfuseSettings
 from minusgateway.security import SSRFBlockedError, SyncSSRFPinnedTransport

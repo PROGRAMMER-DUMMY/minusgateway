@@ -23,24 +23,38 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
-from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from minusgateway.audit_log import (
-    GENESIS_HASH,
-    prepare_audit_record,
-    verify_audit_chain,
+    GENESIS_HASH as GENESIS_HASH,
 )
-from minusgateway.db_schema import (
-    SCHEMA_VERSION as SCHEMA_VERSION,
-    create_v2_tables_sync as create_v2_tables_sync,
-    create_v3_tables_and_columns_sync as create_v3_tables_and_columns_sync,
-    create_v4_tables_and_columns_sync as create_v4_tables_and_columns_sync,
-    create_v5_tables_and_columns_sync as create_v5_tables_and_columns_sync,
-    create_v6_tables_and_columns_sync as create_v6_tables_and_columns_sync,
-    migrate_and_create_schema_sync as migrate_and_create_schema_sync,
-)
+from minusgateway.db_schema import SCHEMA_VERSION as SCHEMA_VERSION
+from minusgateway.db_schema import create_v2_tables_sync as create_v2_tables_sync
+from minusgateway.db_schema import create_v3_tables_and_columns_sync as create_v3_tables_and_columns_sync
+from minusgateway.db_schema import create_v4_tables_and_columns_sync as create_v4_tables_and_columns_sync
+from minusgateway.db_schema import create_v5_tables_and_columns_sync as create_v5_tables_and_columns_sync
+from minusgateway.db_schema import create_v6_tables_and_columns_sync as create_v6_tables_and_columns_sync
+from minusgateway.db_schema import migrate_and_create_schema_sync as migrate_and_create_schema_sync
 from minusgateway.events import GatewayEventBus
+from minusgateway.ledger_admin_ops import _API_TOKEN_PUBLIC_COLUMN_NAMES as _API_TOKEN_PUBLIC_COLUMN_NAMES
+from minusgateway.ledger_admin_ops import _API_TOKEN_PUBLIC_COLUMNS as _API_TOKEN_PUBLIC_COLUMNS
+from minusgateway.ledger_admin_ops import _decode_json_dict as _decode_json_dict
+from minusgateway.ledger_admin_ops import _decode_json_list as _decode_json_list
+from minusgateway.ledger_admin_ops import _decode_json_str_list as _decode_json_str_list
+from minusgateway.ledger_admin_ops import _row_value as _row_value
+from minusgateway.ledger_admin_ops import _safe_nonneg_cost as _safe_nonneg_cost
+from minusgateway.ledger_admin_ops import _serialize_batch_job_row as _serialize_batch_job_row
+from minusgateway.ledger_admin_ops import _validate_max_usd_budget as _validate_max_usd_budget
+from minusgateway.ledger_admin_ops import _validate_token_request as _validate_token_request
+from minusgateway.ledger_admin_ops import create_batch_job_sync as create_batch_job_sync
+from minusgateway.ledger_admin_ops import get_batch_job_sync as get_batch_job_sync
+from minusgateway.ledger_admin_ops import list_admin_audit_sync as list_admin_audit_sync
+from minusgateway.ledger_admin_ops import list_batch_jobs_sync as list_batch_jobs_sync
+from minusgateway.ledger_admin_ops import record_admin_audit_sync as record_admin_audit_sync
+from minusgateway.ledger_admin_ops import serialize_token_row as serialize_token_row
+from minusgateway.ledger_admin_ops import sqlite_ro_uri as sqlite_ro_uri
+from minusgateway.ledger_admin_ops import update_batch_job_sync as update_batch_job_sync
+from minusgateway.ledger_admin_ops import verify_admin_audit_chain_sync as verify_admin_audit_chain_sync
 from minusgateway.models import AccountSlot, GatewayConfig, ModelQuotaSpec
 from minusgateway.providers.registry import (
     BUILTIN_PROVIDER_SPECS,
@@ -53,9 +67,6 @@ from minusgateway.routing_policy import (
     rank_candidates,
 )
 from minusgateway.security import (
-    LONG_TOKEN_MAX_TTL_SECONDS,
-    SHORT_TOKEN_MAX_TTL_SECONDS,
-    SHORT_TOKEN_MIN_TTL_SECONDS,
     ClientPrincipal,
     _normalize_constraint_strings,
     extract_dynamic_token_id,
@@ -63,18 +74,18 @@ from minusgateway.security import (
     hash_dynamic_token,
     normalize_token_constraints,
 )
+from minusgateway.token_estimation import AUDIO_BYTES_PER_SECOND as AUDIO_BYTES_PER_SECOND
+from minusgateway.token_estimation import AUDIO_TOKENS_PER_SECOND as AUDIO_TOKENS_PER_SECOND
+from minusgateway.token_estimation import DEFAULT_IMAGE_TOKENS as DEFAULT_IMAGE_TOKENS
 from minusgateway.token_estimation import (
-    AUDIO_BYTES_PER_SECOND,
-    AUDIO_TOKENS_PER_SECOND,
-    DEFAULT_IMAGE_TOKENS,
-    IMAGE_HEADER_B64_PREFIX_CHARS,
-    MAX_IMAGE_TOKENS,
-    MIN_AUDIO_TOKENS,
-    MIN_IMAGE_TOKENS,
-    PDF_BYTES_PER_CHUNK,
-    PDF_TOKENS_PER_CHUNK,
-    estimate_request_tokens,
+    IMAGE_HEADER_B64_PREFIX_CHARS as IMAGE_HEADER_B64_PREFIX_CHARS,
 )
+from minusgateway.token_estimation import MAX_IMAGE_TOKENS as MAX_IMAGE_TOKENS
+from minusgateway.token_estimation import MIN_AUDIO_TOKENS as MIN_AUDIO_TOKENS
+from minusgateway.token_estimation import MIN_IMAGE_TOKENS as MIN_IMAGE_TOKENS
+from minusgateway.token_estimation import PDF_BYTES_PER_CHUNK as PDF_BYTES_PER_CHUNK
+from minusgateway.token_estimation import PDF_TOKENS_PER_CHUNK as PDF_TOKENS_PER_CHUNK
+from minusgateway.token_estimation import estimate_request_tokens as estimate_request_tokens
 
 _T = TypeVar("_T")
 
@@ -209,26 +220,6 @@ def parse_retry_after(
     return max(0.0, delta)
 
 
-def _safe_nonneg_cost(value: float | int | None) -> float:
-    if value is None or isinstance(value, bool):
-        return 0.0
-    val = float(value)
-    if not math.isfinite(val) or val <= 0.0:
-        return 0.0
-    return val
-
-
-def _validate_max_usd_budget(value: float | int | None) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("max_usd_budget must be a non-negative finite number or None.")
-    budget = float(value)
-    if not math.isfinite(budget) or budget < 0.0:
-        raise ValueError("max_usd_budget must be a non-negative finite number or None.")
-    return budget
-
-
 def _full_jitter_backoff_seconds(
     *,
     consecutive_failures: int,
@@ -259,226 +250,6 @@ def _infer_provider_from_config(
     specs_map = config.providers or BUILTIN_PROVIDER_SPECS
     registry = ProviderRegistry(specs=specs_map)
     return registry.infer_provider(model_id, available)
-
-
-_API_TOKEN_PUBLIC_COLUMN_NAMES: tuple[str, ...] = (
-    "token_id",
-    "name",
-    "role",
-    "lifetime_kind",
-    "token_prefix",
-    "ttl_seconds",
-    "created_at",
-    "expires_at",
-    "revoked_at",
-    "last_used_at",
-    "created_by",
-    "allowed_models_json",
-    "allowed_providers_json",
-    "allowed_mcp_tools_json",
-    "dlp_enabled",
-    "rpm_limit",
-    "rpd_limit",
-    "max_tokens_budget",
-    "max_usd_budget",
-    "cost_usd_used_total",
-    "cost_usd_reserved_total",
-    "tokens_used_total",
-    "tokens_reserved_total",
-    "requests_used_total",
-    "metadata_json",
-)
-_API_TOKEN_PUBLIC_COLUMNS = ", ".join(_API_TOKEN_PUBLIC_COLUMN_NAMES)
-
-
-def sqlite_ro_uri(sqlite_path: str) -> str:
-    """Build a SQLite URI with mode=ro for read-only connections."""
-    if sqlite_path.startswith("file:"):
-        if "mode=" in sqlite_path:
-            return sqlite_path
-        sep = "&" if "?" in sqlite_path else "?"
-        return f"{sqlite_path}{sep}mode=ro"
-    resolved = Path(sqlite_path).resolve()
-    encoded = quote(resolved.as_posix(), safe="/:")
-    if not encoded.startswith("/"):
-        encoded = f"/{encoded}"
-    return f"file:{encoded}?mode=ro"
-
-
-def _decode_json_str_list(raw: Any) -> list[str] | None:
-    if raw is None:
-        return None
-    if isinstance(raw, (list, tuple)):
-        return [str(item) for item in raw]
-    if isinstance(raw, str) and raw.strip():
-        try:
-            loaded = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-        if isinstance(loaded, list):
-            return [str(item) for item in loaded]
-    return None
-
-
-def _decode_json_dict(raw: Any) -> dict[str, Any] | None:
-    if raw is None:
-        return None
-    if isinstance(raw, dict):
-        return dict(raw)
-    if isinstance(raw, str) and raw.strip():
-        try:
-            loaded = json.loads(raw)
-        except json.JSONDecodeError:
-            return None
-        if isinstance(loaded, dict):
-            return loaded
-    return None
-
-
-def _decode_json_list(raw: Any) -> list[Any]:
-    if isinstance(raw, list):
-        return list(raw)
-    if isinstance(raw, str) and raw.strip():
-        try:
-            loaded = json.loads(raw)
-        except json.JSONDecodeError:
-            return []
-        if isinstance(loaded, list):
-            return loaded
-    return []
-
-
-def _serialize_batch_job_row(row: sqlite3.Row) -> dict[str, Any]:
-    completed_at_raw = row["completed_at"]
-    return {
-        "batch_id": str(row["batch_id"]),
-        "endpoint": str(row["endpoint"]),
-        "model": str(row["model"]),
-        "status": str(row["status"]),
-        "requests": _decode_json_list(row["requests_json"]),
-        "results": _decode_json_list(row["results_json"]),
-        "error_text": str(row["error_text"] or ""),
-        "created_by": str(row["created_by"] or ""),
-        "created_at": float(row["created_at"]),
-        "updated_at": float(row["updated_at"]),
-        "completed_at": float(completed_at_raw) if completed_at_raw is not None else None,
-        "total_requests": int(row["total_requests"] or 0),
-        "completed_requests": int(row["completed_requests"] or 0),
-        "failed_requests": int(row["failed_requests"] or 0),
-    }
-
-
-def _row_value(row: sqlite3.Row | dict[str, Any], key: str, default: Any = None) -> Any:
-    if isinstance(row, dict):
-        return row.get(key, default)
-    return row[key] if key in row.keys() else default
-
-
-def serialize_token_row(
-    row: sqlite3.Row | dict[str, Any],
-    *,
-    now_ts: float | None = None,
-) -> dict[str, Any]:
-    """Serialize an api_tokens row into public metadata without salt or token_hash."""
-    current = time.time() if now_ts is None else now_ts
-    expires_at = float(row["expires_at"]) if row["expires_at"] is not None else None
-    revoked_at = float(row["revoked_at"]) if row["revoked_at"] is not None else None
-    last_used_at = float(row["last_used_at"]) if row["last_used_at"] is not None else None
-    ttl_seconds = int(row["ttl_seconds"]) if row["ttl_seconds"] is not None else None
-
-    if revoked_at is not None:
-        status = "revoked"
-        remaining_seconds: int | None = None
-    elif expires_at is not None and expires_at <= current:
-        status = "expired"
-        remaining_seconds = 0
-    else:
-        status = "active"
-        remaining_seconds = max(0, round(expires_at - current)) if expires_at is not None else None
-
-    allowed_models = _decode_json_str_list(_row_value(row, "allowed_models_json"))
-    allowed_providers = _decode_json_str_list(_row_value(row, "allowed_providers_json"))
-    allowed_mcp_tools = _decode_json_str_list(_row_value(row, "allowed_mcp_tools_json"))
-    dlp_enabled_raw = _row_value(row, "dlp_enabled", 0)
-    rpm_raw = _row_value(row, "rpm_limit")
-    rpd_raw = _row_value(row, "rpd_limit")
-    budget_raw = _row_value(row, "max_tokens_budget")
-    max_usd_raw = _row_value(row, "max_usd_budget")
-    cost_used_raw = _row_value(row, "cost_usd_used_total", 0.0)
-    cost_reserved_raw = _row_value(row, "cost_usd_reserved_total", 0.0)
-    tokens_used_raw = _row_value(row, "tokens_used_total", 0)
-    tokens_reserved_raw = _row_value(row, "tokens_reserved_total", 0)
-    reqs_used_raw = _row_value(row, "requests_used_total", 0)
-    metadata = _decode_json_dict(_row_value(row, "metadata_json"))
-
-    return {
-        "token_id": str(row["token_id"]),
-        "name": str(row["name"]),
-        "role": str(row["role"]),
-        "lifetime": str(row["lifetime_kind"]),
-        "token_prefix": str(row["token_prefix"]),
-        "ttl_seconds": ttl_seconds,
-        "created_at": float(row["created_at"]),
-        "expires_at": expires_at,
-        "revoked_at": revoked_at,
-        "last_used_at": last_used_at,
-        "created_by": str(row["created_by"]),
-        "status": status,
-        "remaining_seconds": remaining_seconds,
-        "allowed_models": allowed_models,
-        "allowed_providers": allowed_providers,
-        "allowed_mcp_tools": allowed_mcp_tools,
-        "dlp_enabled": bool(dlp_enabled_raw),
-        "rpm_limit": int(rpm_raw) if rpm_raw is not None else None,
-        "rpd_limit": int(rpd_raw) if rpd_raw is not None else None,
-        "max_tokens_budget": int(budget_raw) if budget_raw is not None else None,
-        "max_usd_budget": float(max_usd_raw) if max_usd_raw is not None else None,
-        "cost_usd_used_total": float(cost_used_raw or 0.0),
-        "cost_usd_reserved_total": float(cost_reserved_raw or 0.0),
-        "tokens_used_total": int(tokens_used_raw or 0),
-        "tokens_reserved_total": int(tokens_reserved_raw or 0),
-        "requests_used_total": int(reqs_used_raw or 0),
-        "metadata": metadata,
-    }
-
-
-def _validate_token_request(
-    *,
-    name: str,
-    role: str,
-    lifetime_kind: str,
-    ttl_seconds: int | None,
-) -> tuple[str, str, str, int | None]:
-    """Validate and normalize parameters for API token creation."""
-    if not isinstance(name, str):
-        raise ValueError("Token name must be a string.")
-    clean_name = name.strip()
-    if not (1 <= len(clean_name) <= 80):
-        raise ValueError("Token name must be between 1 and 80 characters.")
-
-    if role not in ("inference", "admin"):
-        raise ValueError("Token role must be 'inference' or 'admin'.")
-
-    if lifetime_kind not in ("short", "long"):
-        raise ValueError("Token lifetime must be 'short' or 'long'.")
-
-    if lifetime_kind == "short" and ttl_seconds is None:
-        raise ValueError(
-            f"Short-lived tokens require an integer ttl_seconds between "
-            f"{SHORT_TOKEN_MIN_TTL_SECONDS} and {SHORT_TOKEN_MAX_TTL_SECONDS}."
-        )
-
-    if ttl_seconds is not None:
-        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
-            raise ValueError("Token ttl_seconds must be an integer.")
-        max_ttl = SHORT_TOKEN_MAX_TTL_SECONDS if lifetime_kind == "short" else LONG_TOKEN_MAX_TTL_SECONDS
-        if not (SHORT_TOKEN_MIN_TTL_SECONDS <= ttl_seconds <= max_ttl):
-            raise ValueError(
-                f"{lifetime_kind}-lived token ttl_seconds must be between "
-                f"{SHORT_TOKEN_MIN_TTL_SECONDS} and {max_ttl}."
-            )
-
-    return clean_name, role, lifetime_kind, ttl_seconds
 
 
 @dataclass(slots=True)
@@ -3250,12 +3021,8 @@ class QuotaLedger:
         secrets_tuple = tuple(known_secrets)
 
         def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
-            last_row = self._conn.execute(
-                "SELECT entry_hash FROM admin_audit_log ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            prev_hash = str(last_row["entry_hash"]) if last_row is not None else GENESIS_HASH
-            record = prepare_audit_record(
-                prev_hash=prev_hash,
+            entry = record_admin_audit_sync(
+                self._conn,
                 actor=actor,
                 action=action,
                 target=target,
@@ -3263,38 +3030,7 @@ class QuotaLedger:
                 known_secrets=secrets_tuple,
                 hmac_key=hmac_key,
             )
-            cursor = self._conn.execute(
-                """
-                INSERT INTO admin_audit_log (
-                    ts, actor, action, target, detail_json, prev_hash, entry_hash
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record["ts"],
-                    record["actor"],
-                    record["action"],
-                    record["target"],
-                    record["detail_json"],
-                    record["prev_hash"],
-                    record["entry_hash"],
-                ),
-            )
-            entry_id = int(cursor.lastrowid) if cursor.lastrowid is not None else 0
-            return (
-                {
-                    "id": entry_id,
-                    "ts": record["ts"],
-                    "actor": record["actor"],
-                    "action": record["action"],
-                    "target": record["target"],
-                    "detail_json": record["detail_json"],
-                    "detail": _decode_json_dict(record["detail_json"]) or {},
-                    "prev_hash": record["prev_hash"],
-                    "entry_hash": record["entry_hash"],
-                },
-                [],
-            )
+            return entry, []
 
         return await self._run_db(_op)
 
@@ -3303,29 +3039,7 @@ class QuotaLedger:
         safe_limit = max(1, min(1000, int(limit)))
 
         def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                """
-                SELECT id, ts, actor, action, target, detail_json, prev_hash, entry_hash
-                FROM admin_audit_log
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (safe_limit,),
-            ).fetchall()
-            return [
-                {
-                    "id": int(row["id"]),
-                    "ts": float(row["ts"]),
-                    "actor": str(row["actor"]),
-                    "action": str(row["action"]),
-                    "target": str(row["target"]),
-                    "detail_json": str(row["detail_json"]),
-                    "detail": _decode_json_dict(row["detail_json"]) or {},
-                    "prev_hash": str(row["prev_hash"]),
-                    "entry_hash": str(row["entry_hash"]),
-                }
-                for row in rows
-            ]
+            return list_admin_audit_sync(conn, limit=safe_limit)
 
         return await self._run_read(_op)
 
@@ -3333,32 +3047,7 @@ class QuotaLedger:
         """Verify hash-chain continuity across admin_audit_log in ascending id order."""
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any]:
-            rows = conn.execute(
-                """
-                SELECT id, ts, actor, action, target, detail_json, prev_hash, entry_hash
-                FROM admin_audit_log
-                ORDER BY id ASC
-                """
-            ).fetchall()
-            entries = [
-                {
-                    "id": int(row["id"]),
-                    "ts": float(row["ts"]),
-                    "actor": str(row["actor"]),
-                    "action": str(row["action"]),
-                    "target": str(row["target"]),
-                    "detail_json": str(row["detail_json"]),
-                    "prev_hash": str(row["prev_hash"]),
-                    "entry_hash": str(row["entry_hash"]),
-                }
-                for row in rows
-            ]
-            valid, failing_index = verify_audit_chain(entries, hmac_key=hmac_key)
-            return {
-                "valid": valid,
-                "checked": len(entries),
-                "failing_index": failing_index,
-            }
+            return verify_admin_audit_chain_sync(conn, hmac_key=hmac_key)
 
         return await self._run_read(_op)
 
@@ -3386,33 +3075,16 @@ class QuotaLedger:
         clean_created_by = created_by.strip() if isinstance(created_by, str) else ""
 
         def _op() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]]]:
-            now_ts = time.time()
-            self._conn.execute(
-                """
-                INSERT INTO batch_jobs (
-                    batch_id, endpoint, model, status, requests_json, results_json,
-                    error_text, created_by, created_at, updated_at, completed_at,
-                    total_requests, completed_requests, failed_requests
-                )
-                VALUES (?, ?, ?, 'queued', ?, '[]', '', ?, ?, ?, NULL, ?, 0, 0)
-                """,
-                (
-                    clean_batch_id,
-                    clean_endpoint,
-                    clean_model,
-                    requests_json,
-                    clean_created_by,
-                    now_ts,
-                    now_ts,
-                    total_requests,
-                ),
+            job = create_batch_job_sync(
+                self._conn,
+                batch_id=clean_batch_id,
+                endpoint=clean_endpoint,
+                model=clean_model,
+                requests_json=requests_json,
+                total_requests=total_requests,
+                created_by=clean_created_by,
             )
-            row = self._conn.execute(
-                "SELECT * FROM batch_jobs WHERE batch_id = ?",
-                (clean_batch_id,),
-            ).fetchone()
-            assert row is not None
-            return _serialize_batch_job_row(row), []
+            return job, []
 
         return await self._run_db(_op)
 
@@ -3423,13 +3095,7 @@ class QuotaLedger:
             return None
 
         def _op(conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row = conn.execute(
-                "SELECT * FROM batch_jobs WHERE batch_id = ?",
-                (clean_batch_id,),
-            ).fetchone()
-            if row is None:
-                return None
-            return _serialize_batch_job_row(row)
+            return get_batch_job_sync(conn, clean_batch_id)
 
         return await self._run_read(_op)
 
@@ -3438,15 +3104,7 @@ class QuotaLedger:
         safe_limit = max(1, min(500, int(limit)))
 
         def _op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                """
-                SELECT * FROM batch_jobs
-                ORDER BY created_at DESC, rowid DESC
-                LIMIT ?
-                """,
-                (safe_limit,),
-            ).fetchall()
-            return [_serialize_batch_job_row(row) for row in rows]
+            return list_batch_jobs_sync(conn, limit=safe_limit)
 
         return await self._run_read(_op)
 
@@ -3471,39 +3129,16 @@ class QuotaLedger:
         results_json = json.dumps(results) if results is not None else None
 
         def _op() -> tuple[dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
-            existing = self._conn.execute(
-                "SELECT batch_id FROM batch_jobs WHERE batch_id = ?",
-                (clean_batch_id,),
-            ).fetchone()
-            if existing is None:
-                return None, []
-            now_ts = time.time()
-            assignments = ["status = ?", "updated_at = ?"]
-            params: list[Any] = [clean_status, now_ts]
-            if results_json is not None:
-                assignments.append("results_json = ?")
-                params.append(results_json)
-            if completed_requests is not None:
-                assignments.append("completed_requests = ?")
-                params.append(max(0, int(completed_requests)))
-            if failed_requests is not None:
-                assignments.append("failed_requests = ?")
-                params.append(max(0, int(failed_requests)))
-            if error_text is not None:
-                assignments.append("error_text = ?")
-                params.append(str(error_text))
-            if completed:
-                assignments.append("completed_at = ?")
-                params.append(now_ts)
-            params.append(clean_batch_id)
-            self._conn.execute(
-                f"UPDATE batch_jobs SET {', '.join(assignments)} WHERE batch_id = ?",
-                tuple(params),
+            job = update_batch_job_sync(
+                self._conn,
+                clean_batch_id,
+                status=clean_status,
+                results_json=results_json,
+                completed_requests=completed_requests,
+                failed_requests=failed_requests,
+                error_text=error_text,
+                completed=completed,
             )
-            updated = self._conn.execute(
-                "SELECT * FROM batch_jobs WHERE batch_id = ?",
-                (clean_batch_id,),
-            ).fetchone()
-            return (_serialize_batch_job_row(updated) if updated is not None else None), []
+            return job, []
 
         return await self._run_db(_op)

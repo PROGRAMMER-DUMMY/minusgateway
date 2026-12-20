@@ -10,10 +10,10 @@ import pytest
 
 from minusgateway.db_lock import SqliteLockContentionError, SqliteProcessLock
 from minusgateway.guardrails import (
-    DeclarativeGuardrails,
-    GuardrailPolicy,
     MAX_BLOCKED_REGEXES,
     MAX_REGEX_LENGTH,
+    DeclarativeGuardrails,
+    GuardrailPolicy,
 )
 from minusgateway.trace_replay import TraceReplayRecorder
 

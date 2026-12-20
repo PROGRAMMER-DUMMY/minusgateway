@@ -39,10 +39,10 @@ from minusgateway.router import (
     STREAM_OPTIONS_CACHE_MAXLEN,
     GatewayRouter,
     SafeStreamingResponse,
-    _SSEState,
     _extract_usage_details,
     _extract_usage_tokens,
     _safe_nonneg_int,
+    _SSEState,
 )
 from minusgateway.security import ClientPrincipal
 from minusgateway.telemetry import TelemetryRecorder
@@ -679,7 +679,7 @@ async def test_whatwg_utf8_split_multibyte_crlf_cr_eof_flush_and_ttft() -> None:
         assert recorded[0]["completion_tokens"] == 3
         assert recorded[0]["total_tokens"] == 8
         assert recorded[0]["ttft_ms"] is not None and recorded[0]["ttft_ms"] > 0
-        assert recorded[0]["output_payload"] == f"go \U0001f680!"
+        assert recorded[0]["output_payload"] == "go \U0001f680!"
 
         # Line > 1 MiB without newline must abort stream cleanly as error without committing.
         oversized_chunks = [b"data: " + (b"x" * (MAX_SSE_LINE_BYTES + 16))]

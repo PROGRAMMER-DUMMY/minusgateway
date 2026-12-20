@@ -5,15 +5,15 @@ from __future__ import annotations
 import ast
 import json
 import math
-from pathlib import Path
 import tempfile
+from pathlib import Path
 
 from bench.run_benchmarks import (
     format_markdown_table,
-    main as bench_main,
     resolve_config,
     run_benchmarks,
 )
+from bench.run_benchmarks import main as bench_main
 
 
 def _assert_no_inline_imports_or_dashes(path: Path) -> None:

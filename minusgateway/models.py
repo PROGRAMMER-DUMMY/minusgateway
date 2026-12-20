@@ -125,6 +125,14 @@ class ServerSettings:
     response_cache_max_entry_bytes: int = 262144
     dlp_enabled: bool = False
     otel_otlp_traces_endpoint: str = ""
+    budget_webhook_url: str = ""
+    budget_webhook_signing_secret: str = ""
+    budget_webhook_cooldown_seconds: float = 3600.0
+    trace_replay_enabled: bool = False
+    trace_replay_max_entries: int = 256
+    trace_replay_success_sample_rate: float = 0.01
+    trace_replay_error_sample_rate: float = 1.0
+    trace_replay_jsonl_path: str = ""
 
 
 @dataclass(slots=True)
@@ -155,6 +163,8 @@ class GatewayConfig:
     model_aliases: dict[str, tuple[str, ...]] = field(default_factory=dict)
     model_pricing: dict[str, Any] = field(default_factory=dict)
     mcp_servers: dict[str, Any] = field(default_factory=dict)
+    guardrails_policy: Any = None
+    account_compliance: dict[str, Any] = field(default_factory=dict)
 
     def spec_for(self, provider: str, model: str) -> ModelQuotaSpec:
         """Return rate-limit spec for a model or fall back to provider defaults."""

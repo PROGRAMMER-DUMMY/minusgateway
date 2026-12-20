@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
-from pathlib import Path
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -13,7 +13,6 @@ from typer.testing import CliRunner
 
 import minusgateway.cli as cli_mod
 from minusgateway.cli import app
-from minusgateway.quota_ledger import QuotaLedger
 
 runner = CliRunner()
 

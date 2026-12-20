@@ -4,23 +4,23 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from collections.abc import AsyncIterator
-from dataclasses import replace
 import json
-from pathlib import Path
 import re
 import socket
 import threading
 import time
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-import pytest
 
-from minusgateway import __version__
 import minusgateway.app as app_mod
+from minusgateway import __version__
 from minusgateway.app import create_app
 from minusgateway.catalog import ModelCatalog
 from minusgateway.config import load_config

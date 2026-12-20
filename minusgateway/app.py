@@ -3,23 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import re
+import time
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-import json
-import logging
 from pathlib import Path
-import re
-import time
 from typing import Any
-import uuid
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
-import httpx
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -32,6 +32,7 @@ from minusgateway.config import load_config
 from minusgateway.db_lock import SqliteProcessLock
 from minusgateway.env_parser import merge_env
 from minusgateway.events import GatewayEventBus, GatewayMetrics
+from minusgateway.guardrails import DeclarativeGuardrails
 from minusgateway.mcp_proxy import McpProxy
 from minusgateway.models import DegradedProvider, GatewayConfig
 from minusgateway.pricing import PricingTable
@@ -49,9 +50,9 @@ from minusgateway.response_cache import ExactResponseCache
 from minusgateway.router import (
     GatewayRouter,
     SafeStreamingResponse,
-    collect_known_secrets as _collect_known_secrets,
-    invoke_on_close as _call_on_close,
 )
+from minusgateway.router import collect_known_secrets as _collect_known_secrets
+from minusgateway.router import invoke_on_close as _call_on_close
 from minusgateway.security import (
     ClientKeyStore,
     ClientPrincipal,
@@ -62,23 +63,23 @@ from minusgateway.security import (
 )
 from minusgateway.telemetry import TelemetryRecorder
 from minusgateway.token_http import (
-    SHORT_TOKEN_DEFAULT_TTL_SECONDS as _SHORT_TOKEN_DEFAULT_TTL_SECONDS,
-    parse_create_token_payload as _parse_create_token_payload,
-    validation_error as _validation_error,
+    SHORT_TOKEN_DEFAULT_TTL_SECONDS as _SHORT_TOKEN_DEFAULT_TTL_SECONDS,  # noqa: F401
 )
-from minusgateway.web_assets import (
-    WEB_ASSETS as _WEB_ASSETS,
-    WEB_CSP as _WEB_CSP,
-    WEB_DIR as _WEB_DIR,
-    WEB_FONTS as _WEB_FONTS,
-    WEB_FONTS_DIR as _WEB_FONTS_DIR,
-    WEB_SECURITY_HEADERS as _WEB_SECURITY_HEADERS,
-    WEB_UI_ROUTES as _WEB_UI_ROUTES,
-    read_safe_static_file as _read_safe_static_file,
-    read_web_asset as _read_web_asset,
-    read_web_font as _read_web_font,
-    serve_web_static as _serve_web_static,
-)
+from minusgateway.token_http import parse_create_token_payload as _parse_create_token_payload
+from minusgateway.token_http import validation_error as _validation_error
+from minusgateway.trace_replay import TraceReplayRecorder
+from minusgateway.web_assets import WEB_ASSETS as _WEB_ASSETS
+from minusgateway.web_assets import WEB_CSP as _WEB_CSP  # noqa: F401
+from minusgateway.web_assets import WEB_DIR as _WEB_DIR  # noqa: F401
+from minusgateway.web_assets import WEB_FONTS as _WEB_FONTS
+from minusgateway.web_assets import WEB_FONTS_DIR as _WEB_FONTS_DIR  # noqa: F401
+from minusgateway.web_assets import WEB_SECURITY_HEADERS as _WEB_SECURITY_HEADERS
+from minusgateway.web_assets import WEB_UI_ROUTES as _WEB_UI_ROUTES
+from minusgateway.web_assets import read_safe_static_file as _read_safe_static_file  # noqa: F401
+from minusgateway.web_assets import read_web_asset as _read_web_asset
+from minusgateway.web_assets import read_web_font as _read_web_font
+from minusgateway.web_assets import serve_web_static as _serve_web_static
+from minusgateway.webhooks import BudgetWebhookDispatcher
 
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 logger = logging.getLogger("minusgateway.app")
@@ -104,6 +105,8 @@ class GatewayRuntime:
     mcp_auth_tokens: dict[str, str] = field(default_factory=dict)
     batch_worker: BatchWorkerManager = field(default_factory=BatchWorkerManager)
     db_lock: SqliteProcessLock | None = None
+    trace_replay: TraceReplayRecorder | None = None
+    webhook_dispatcher: BudgetWebhookDispatcher | None = None
     batch_tasks: set[asyncio.Task[None]] = field(default_factory=set)
     shutting_down: bool = False
     active_requests: int = 0
@@ -393,6 +396,31 @@ def create_app(
             max_entry_bytes=resolved_config.server.response_cache_max_entry_bytes,
         )
         pricing_table = PricingTable(resolved_config.model_pricing)
+        known_secrets = _collect_known_secrets(resolved_config)
+        trace_replay: TraceReplayRecorder | None = None
+        if resolved_config.server.trace_replay_enabled:
+            trace_replay = TraceReplayRecorder(
+                max_entries=resolved_config.server.trace_replay_max_entries,
+                success_sample_rate=resolved_config.server.trace_replay_success_sample_rate,
+                error_sample_rate=resolved_config.server.trace_replay_error_sample_rate,
+                jsonl_path=resolved_config.server.trace_replay_jsonl_path or None,
+                known_secrets=known_secrets,
+            )
+        guardrails = (
+            DeclarativeGuardrails(resolved_config.guardrails_policy)
+            if resolved_config.guardrails_policy is not None
+            else None
+        )
+        webhook_dispatcher: BudgetWebhookDispatcher | None = None
+        if resolved_config.server.budget_webhook_url:
+            webhook_dispatcher = BudgetWebhookDispatcher(
+                resolved_config.server.budget_webhook_url,
+                signing_secret=resolved_config.server.budget_webhook_signing_secret,
+                cooldown_seconds=resolved_config.server.budget_webhook_cooldown_seconds,
+                allow_local=resolved_config.server.allow_local_providers,
+                allowed_cidrs=resolved_config.server.allowed_local_cidrs,
+                known_secrets=known_secrets,
+            )
         mcp_specs = list(resolved_config.mcp_servers.values())
         mcp_proxy = McpProxy(
             mcp_specs,
@@ -425,6 +453,9 @@ def create_app(
                 metrics=metrics,
                 response_cache=response_cache,
                 pricing_table=pricing_table,
+                trace_replay=trace_replay,
+                guardrails=guardrails,
+                webhook_dispatcher=webhook_dispatcher,
             )
             key_store = ClientKeyStore(
                 client_keys=resolved_config.client_keys,
@@ -458,6 +489,8 @@ def create_app(
                 mcp_auth_tokens=mcp_auth_tokens,
                 batch_worker=batch_worker,
                 db_lock=db_lock,
+                trace_replay=trace_replay,
+                webhook_dispatcher=webhook_dispatcher,
             )
             _sync_app_state(app, runtime)
             try:
@@ -473,6 +506,8 @@ def create_app(
                 await runtime.wait_drained(
                     timeout=min(25.0, resolved_config.server.request_timeout_seconds)
                 )
+                if webhook_dispatcher is not None:
+                    await webhook_dispatcher.aclose()
                 await catalog.aclose()
                 await telemetry.aclose(timeout=5.0, final_exit=True)
                 await http_client.aclose()
@@ -480,6 +515,8 @@ def create_app(
                 db_lock.release()
         except BaseException:
             if runtime is None:
+                if webhook_dispatcher is not None:
+                    await webhook_dispatcher.aclose()
                 await catalog.aclose()
                 await telemetry.aclose(timeout=1.0, final_exit=True)
                 await http_client.aclose()
@@ -1428,6 +1465,45 @@ def create_app(
         except ValueError as exc:
             raise _validation_error(str(exc)) from exc
         return JSONResponse(content=body, status_code=status_code, headers=headers)
+
+    @app.get("/v1/replay/samples", dependencies=[Depends(verify_admin_key)])
+    async def list_replay_samples(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=1000),
+    ) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        if runtime.trace_replay is None:
+            return {"enabled": False, "data": []}
+        return {"enabled": True, "data": runtime.trace_replay.list_samples(limit=limit)}
+
+    @app.get("/v1/replay/fixtures", dependencies=[Depends(verify_admin_key)])
+    async def export_replay_fixtures(request: Request) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        if runtime.trace_replay is None:
+            return {"enabled": False, "data": []}
+        return {"enabled": True, "data": runtime.trace_replay.export_eval_fixtures()}
+
+    @app.get("/v1/enterprise/capabilities", dependencies=[Depends(verify_gateway_key)])
+    async def enterprise_capabilities(request: Request) -> dict[str, Any]:
+        runtime: GatewayRuntime = request.app.state.runtime
+        srv = runtime.config.server
+        return {
+            "version": __version__,
+            "state_backend": "sqlite",
+            "routing_strategy": srv.routing_strategy,
+            "affinity_routing_enabled": srv.affinity_routing_enabled,
+            "loop_guard_enabled": srv.loop_guard_enabled,
+            "response_cache_enabled": srv.response_cache_enabled,
+            "dlp_enabled": srv.dlp_enabled,
+            "guardrails_enabled": runtime.config.guardrails_policy is not None,
+            "compliance_tagged_accounts": len(runtime.config.account_compliance),
+            "trace_replay_enabled": runtime.trace_replay is not None,
+            "budget_webhooks_enabled": runtime.webhook_dispatcher is not None,
+            "otel_otlp_configured": bool(srv.otel_otlp_traces_endpoint),
+            "langfuse_enabled": runtime.config.langfuse.enabled,
+            "pricing_entries": len(runtime.config.model_pricing),
+            "mcp_servers": len(runtime.config.mcp_servers),
+        }
 
     @app.post("/v1/chat/completions")
     async def chat_completions(

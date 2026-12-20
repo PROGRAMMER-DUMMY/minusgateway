@@ -260,6 +260,13 @@ class ServerConfigYaml(BaseModel):
     response_cache_max_entry_bytes: int = Field(default=262144, ge=1024)
     dlp_enabled: bool = False
     otel_otlp_traces_endpoint: str = ""
+    budget_webhook_url: str = ""
+    budget_webhook_cooldown_seconds: float = Field(default=3600.0, ge=0.0)
+    trace_replay_enabled: bool = False
+    trace_replay_max_entries: int = Field(default=256, ge=1, le=10000)
+    trace_replay_success_sample_rate: float = Field(default=0.01, ge=0.0, le=1.0)
+    trace_replay_error_sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    trace_replay_jsonl_path: str = ""
 
     @field_validator("allowed_local_cidrs")
     @classmethod
@@ -354,6 +361,31 @@ class McpServerYaml(BaseModel):
     allowed_tools: list[str] = Field(default_factory=list)
 
 
+class GuardrailsYaml(BaseModel):
+    """Pydantic schema for declarative zero-eval request/response guardrails."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    blocked_regexes: list[str] = Field(default_factory=list)
+    max_input_chars: int | None = Field(default=None, ge=1)
+    max_output_chars: int | None = Field(default=None, ge=1)
+    max_output_tokens: int | None = Field(default=None, ge=1)
+    required_json_keys: list[str] = Field(default_factory=list)
+    forbidden_json_keys: list[str] = Field(default_factory=list)
+    require_valid_json: bool = False
+
+
+class ComplianceTagsYaml(BaseModel):
+    """Pydantic schema for per-account data-residency and privacy compliance tags."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zero_data_retention: bool = False
+    no_training: bool = False
+    region: str = "global"
+    tier: str = "standard"
+
+
 class GatewayYamlSchema(BaseModel):
     """Top-level Pydantic schema validating gateway.yaml."""
 
@@ -365,6 +397,8 @@ class GatewayYamlSchema(BaseModel):
     model_aliases: dict[str, list[str]] = Field(default_factory=dict)
     model_pricing: dict[str, ModelPriceYaml] = Field(default_factory=dict)
     mcp_servers: dict[str, McpServerYaml] = Field(default_factory=dict)
+    guardrails: GuardrailsYaml | None = None
+    account_compliance: dict[str, ComplianceTagsYaml] = Field(default_factory=dict)
     providers: dict[str, ProviderSpecYaml] = Field(default_factory=dict)
 
     @field_validator("model_aliases")

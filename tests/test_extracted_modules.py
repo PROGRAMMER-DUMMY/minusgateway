@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException
 import pytest
+from fastapi import HTTPException
 
 from minusgateway import app as app_module
 from minusgateway import token_http, web_assets

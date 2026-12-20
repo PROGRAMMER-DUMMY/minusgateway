@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import httpx
-import pytest
 
 from minusgateway.app import create_app
 from minusgateway.config import load_config

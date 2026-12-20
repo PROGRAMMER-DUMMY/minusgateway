@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
 import contextlib
 import json
-from pathlib import Path
 import socket
 import threading
 import time
+from collections.abc import Iterator
+from pathlib import Path
 
 import httpx
-from playwright.sync_api import Page, expect, sync_playwright
 import uvicorn
+from playwright.sync_api import Page, expect, sync_playwright
 
 from minusgateway.app import create_app
 from minusgateway.config import load_config

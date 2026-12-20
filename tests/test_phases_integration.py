@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import pytest
 
 from minusgateway.app import create_app
 from minusgateway.config import load_config

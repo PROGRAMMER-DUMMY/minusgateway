@@ -6,16 +6,16 @@ import ast
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
-from typer.testing import CliRunner
 import uvicorn
 import yaml
+from typer.testing import CliRunner
 
 import minusgateway.cli as cli_mod
 from minusgateway.cli import app

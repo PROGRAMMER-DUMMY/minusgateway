@@ -6,9 +6,8 @@ import asyncio
 import datetime
 import json
 import time
-import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable
 from typing import Any
 
 import anyio
@@ -18,8 +17,14 @@ from fastapi.responses import JSONResponse
 from starlette.requests import ClientDisconnect
 
 from minusgateway.catalog import ModelCatalog, filter_targets_for_acl
+from minusgateway.compliance import (
+    CompliancePolicy,
+    filter_targets_by_compliance,
+    parse_compliance_header,
+)
 from minusgateway.dlp import redact_payload
 from minusgateway.events import GatewayEventBus, GatewayMetrics
+from minusgateway.guardrails import DeclarativeGuardrails
 from minusgateway.models import GatewayConfig, ProviderSpec
 from minusgateway.pricing import CostResult, PricingTable, enrich_usage_dict
 from minusgateway.providers.adapters.cloudflare import (
@@ -28,215 +33,63 @@ from minusgateway.providers.adapters.cloudflare import (
     extract_allowed_tool_names,
 )
 from minusgateway.providers.registry import ProviderRegistry
-from minusgateway.routing_policy import SessionLoopDetector, compute_affinity_key
-from minusgateway.trace_context import TraceContext, extract_trace_context
 from minusgateway.quota_ledger import (
     DEFAULT_LEASE_TTL_SECONDS,
     CandidateLease,
     QuotaLedger,
     estimate_request_tokens,
     is_model_scoped_403,
-    is_per_account_model_404,
     parse_retry_after,
 )
+from minusgateway.quota_ledger import is_per_account_model_404 as is_per_account_model_404
 from minusgateway.response_cache import (
     ExactResponseCache,
     build_cache_key,
     should_use_cache,
 )
+from minusgateway.router_helpers import _HEAVY_PAYLOAD_CHARS_THRESHOLD as _HEAVY_PAYLOAD_CHARS_THRESHOLD
+from minusgateway.router_helpers import _HEAVY_PAYLOAD_ITEMS_THRESHOLD as _HEAVY_PAYLOAD_ITEMS_THRESHOLD
+from minusgateway.router_helpers import _MEDIA_BLOCK_KEYS as _MEDIA_BLOCK_KEYS
+from minusgateway.router_helpers import _MEDIA_BLOCK_TYPES as _MEDIA_BLOCK_TYPES
+from minusgateway.router_helpers import _STREAM_OPTIONS_ERROR_MARKERS as _STREAM_OPTIONS_ERROR_MARKERS
+from minusgateway.router_helpers import RETRYABLE_STATUS_CODES as RETRYABLE_STATUS_CODES
+from minusgateway.router_helpers import (
+    STREAM_KEEPALIVE_INTERVAL_SECONDS,
+    STREAM_LEASE_HEARTBEAT_INTERVAL_SECONDS,
+    STREAM_OPTIONS_CACHE_MAXLEN,
+    STREAM_OPTIONS_CACHE_TTL_SECONDS,
+    _classify_retryable_failure,
+    _collect_known_secrets,
+    _is_heavy_token_estimation_payload,
+    _is_stream_options_rejection,
+    _request_id_from,
+    _validate_inference_payload,
+)
+from minusgateway.router_helpers import _obj_is_heavy_for_estimation as _obj_is_heavy_for_estimation
+from minusgateway.router_helpers import collect_known_secrets as collect_known_secrets
+from minusgateway.routing_policy import SessionLoopDetector, compute_affinity_key
 from minusgateway.security import ClientPrincipal, scrub_secrets
+from minusgateway.sse import _MEANINGFUL_DELTA_FIELDS as _MEANINGFUL_DELTA_FIELDS
+from minusgateway.sse import _UNSET as _UNSET
+from minusgateway.sse import MAX_CAPTURED_OUTPUT_CHARS as MAX_CAPTURED_OUTPUT_CHARS
+from minusgateway.sse import MAX_SSE_LINE_BYTES as MAX_SSE_LINE_BYTES
 from minusgateway.sse import (
-    MAX_CAPTURED_OUTPUT_CHARS,
-    MAX_SSE_LINE_BYTES,
-    SSEDoneSplitter,
     SafeStreamingResponse,
-    _MEANINGFUL_DELTA_FIELDS,
-    _SSELineTooLongError,
-    _SSEState,
-    _UNSET,
+    SSEDoneSplitter,
     _extract_usage_details,
     _extract_usage_tokens,
-    _has_meaningful_delta,
-    _invoke_on_close,
-    _safe_nonneg_int,
-    _usage_containers,
-    invoke_on_close,
+    _SSELineTooLongError,
+    _SSEState,
 )
+from minusgateway.sse import _has_meaningful_delta as _has_meaningful_delta
+from minusgateway.sse import _invoke_on_close as _invoke_on_close
+from minusgateway.sse import _safe_nonneg_int as _safe_nonneg_int
+from minusgateway.sse import _usage_containers as _usage_containers
+from minusgateway.sse import invoke_on_close as invoke_on_close
 from minusgateway.telemetry import TelemetryRecorder
-
-RETRYABLE_STATUS_CODES = {401, 403, 408, 429, 500, 502, 503, 504, 529}
-STREAM_KEEPALIVE_INTERVAL_SECONDS = 15.0
-STREAM_LEASE_HEARTBEAT_INTERVAL_SECONDS = 45.0
-STREAM_OPTIONS_CACHE_MAXLEN = 2048
-STREAM_OPTIONS_CACHE_TTL_SECONDS = 3600.0
-
-_STREAM_OPTIONS_ERROR_MARKERS = (
-    "stream_options",
-    "include_usage",
-    "extra_forbidden",
-    "unknown field",
-)
-_HEAVY_PAYLOAD_CHARS_THRESHOLD = 8192
-_HEAVY_PAYLOAD_ITEMS_THRESHOLD = 16
-_MEDIA_BLOCK_KEYS = frozenset(
-    {
-        "image_url",
-        "input_image",
-        "image",
-        "input_audio",
-        "file_data",
-        "document",
-        "input_file",
-        "inlineData",
-        "inline_data",
-    }
-)
-_MEDIA_BLOCK_TYPES = frozenset(
-    {"image_url", "input_image", "image", "input_audio", "document", "input_file", "file"}
-)
-
-
-def _obj_is_heavy_for_estimation(obj: Any, *, depth: int = 0) -> bool:
-    if depth > 4:
-        return True
-    if isinstance(obj, str):
-        return (
-            len(obj) > _HEAVY_PAYLOAD_CHARS_THRESHOLD
-            or obj.startswith("data:")
-            or "data:" in obj[:64]
-        )
-    if isinstance(obj, (list, tuple)):
-        if len(obj) > _HEAVY_PAYLOAD_ITEMS_THRESHOLD:
-            return True
-        return any(_obj_is_heavy_for_estimation(item, depth=depth + 1) for item in obj)
-    if isinstance(obj, dict):
-        if any(key in _MEDIA_BLOCK_KEYS for key in obj):
-            return True
-        block_type = obj.get("type")
-        if isinstance(block_type, str) and block_type.lower() in _MEDIA_BLOCK_TYPES:
-            return True
-        if ("mimeType" in obj or "mime_type" in obj) and "data" in obj:
-            return True
-        if len(obj) > _HEAVY_PAYLOAD_ITEMS_THRESHOLD:
-            return True
-        return any(_obj_is_heavy_for_estimation(val, depth=depth + 1) for val in obj.values())
-    return False
-
-
-def _is_heavy_token_estimation_payload(payload: dict[str, Any]) -> bool:
-    """Cheap structural check deciding whether token estimation should offload to a worker thread."""
-    tools = payload.get("tools")
-    if isinstance(tools, (list, tuple)) and len(tools) > 4:
-        return True
-    for key in ("system", "instructions", "systemInstruction", "messages", "input", "contents", "tools"):
-        val = payload.get(key)
-        if val is not None and _obj_is_heavy_for_estimation(val):
-            return True
-    return False
-
-
-def _is_stream_options_rejection(status_code: int, error_text: str) -> bool:
-    if status_code not in (400, 422):
-        return False
-    lower = error_text.lower()
-    return any(marker in lower for marker in _STREAM_OPTIONS_ERROR_MARKERS)
-
-
-def collect_known_secrets(config: GatewayConfig) -> tuple[str, ...]:
-    """Gather all configured provider, client, admin, and telemetry secrets for scrubbing."""
-    secrets_list: list[str] = [acc.api_key for acc in config.accounts if acc.api_key]
-    secrets_list.extend(k for k in config.client_keys if k)
-    secrets_list.extend(k for k in config.admin_keys if k)
-    if config.langfuse.public_key:
-        secrets_list.append(config.langfuse.public_key)
-    if config.langfuse.secret_key:
-        secrets_list.append(config.langfuse.secret_key)
-    return tuple(dict.fromkeys(secrets_list))
-
-
-_collect_known_secrets = collect_known_secrets
-
-
-def _request_id_from(request: Request | None) -> str:
-    if request is not None:
-        state_id = getattr(request.state, "request_id", None)
-        if isinstance(state_id, str) and state_id.strip():
-            return state_id.strip()[:64]
-        header_id = request.headers.get("x-request-id")
-        if header_id and header_id.strip():
-            return header_id.strip()[:64]
-    return uuid.uuid4().hex[:16]
-
-
-def _validate_inference_payload(payload: dict[str, Any], *, require_model: bool = True) -> str:
-    requested_model = str(payload.get("model", "")).strip() if require_model else ""
-    if require_model and not requested_model:
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": {
-                    "message": "Missing required field 'model'.",
-                    "type": "invalid_request_error",
-                    "code": "invalid_request_body",
-                }
-            },
-        )
-    if "messages" in payload and payload["messages"] is not None and not isinstance(payload["messages"], list):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": {
-                    "message": "Field 'messages' must be a list.",
-                    "type": "invalid_request_error",
-                    "code": "invalid_request_body",
-                }
-            },
-        )
-    if "tools" in payload and payload["tools"] is not None and not isinstance(payload["tools"], list):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": {
-                    "message": "Field 'tools' must be a list.",
-                    "type": "invalid_request_error",
-                    "code": "invalid_request_body",
-                }
-            },
-        )
-    if "input" in payload and payload["input"] is not None and not isinstance(payload["input"], (str, list)):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": {
-                    "message": "Field 'input' must be a string or list.",
-                    "type": "invalid_request_error",
-                    "code": "invalid_request_body",
-                }
-            },
-        )
-    if "contents" in payload and payload["contents"] is not None and not isinstance(payload["contents"], (list, dict)):
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": {
-                    "message": "Field 'contents' must be a list or object.",
-                    "type": "invalid_request_error",
-                    "code": "invalid_request_body",
-                }
-            },
-        )
-    return requested_model
-
-
-def _classify_retryable_failure(status_code: int, error_text: str) -> tuple[bool, bool, str]:
-    """Return (should_retry, account_wide, reason) for an upstream HTTP failure."""
-    if status_code == 403 and is_model_scoped_403(error_text):
-        return True, False, "model_access_403"
-    if is_per_account_model_404(status_code, error_text):
-        return True, False, "model_unavailable_404"
-    if status_code in RETRYABLE_STATUS_CODES:
-        return True, status_code in (401, 403), f"http_{status_code}"
-    return False, False, f"http_{status_code}"
+from minusgateway.trace_context import TraceContext, extract_trace_context
+from minusgateway.trace_replay import TraceReplayRecorder
+from minusgateway.webhooks import BudgetWebhookDispatcher
 
 
 class GatewayRouter:
@@ -255,6 +108,9 @@ class GatewayRouter:
         metrics: GatewayMetrics | None = None,
         response_cache: ExactResponseCache | None = None,
         pricing_table: PricingTable | None = None,
+        trace_replay: TraceReplayRecorder | None = None,
+        guardrails: DeclarativeGuardrails | None = None,
+        webhook_dispatcher: BudgetWebhookDispatcher | None = None,
     ) -> None:
         self._config = config
         self._catalog = catalog
@@ -275,6 +131,13 @@ class GatewayRouter:
             if pricing_table is not None
             else PricingTable(config.model_pricing)
         )
+        self._trace_replay = trace_replay
+        self._guardrails = (
+            guardrails
+            if guardrails is not None
+            else (DeclarativeGuardrails(config.guardrails_policy) if config.guardrails_policy is not None else None)
+        )
+        self._webhook_dispatcher = webhook_dispatcher
         self._known_secrets = _collect_known_secrets(config)
         self._stream_options_unsupported: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._stream_keepalive_seconds = STREAM_KEEPALIVE_INTERVAL_SECONDS
@@ -515,6 +378,23 @@ class GatewayRouter:
                 operation_name=op_name,
             )
 
+        if self._trace_replay is not None:
+            self._trace_replay.record_sample(
+                request_id=request_id,
+                endpoint=endpoint,
+                model=resolved_model,
+                provider=provider,
+                request_payload=input_payload,
+                response_payload=output_payload,
+                outcome=outcome,
+                status_code=status_code,
+                latency_ms=latency_ms,
+                cost_usd=float(cost_usd or 0.0),
+                session_id=(trace_context.session_id if trace_context is not None else ""),
+                run_id=(trace_context.run_id if trace_context is not None else ""),
+                trace_id=(trace_context.trace_id if trace_context is not None else ""),
+            )
+
     def _raise_exhausted(
         self,
         *,
@@ -641,6 +521,31 @@ class GatewayRouter:
             reservation_id=reservation_id,
             cost_usd=cost_usd,
         )
+        if (
+            self._webhook_dispatcher is not None
+            and principal.key_id.startswith("tok_")
+            and (principal.max_usd_budget is not None or principal.max_tokens_budget is not None)
+        ):
+            try:
+                rows = await self._ledger.list_api_tokens(include_revoked=False)
+                match = next((r for r in rows if r.get("token_id") == principal.key_id), None)
+                if match is not None:
+                    if match.get("max_usd_budget") is not None:
+                        await self._webhook_dispatcher.check_and_notify(
+                            principal.key_id,
+                            used=float(match.get("cost_usd_used_total") or 0.0),
+                            limit=float(match["max_usd_budget"]),
+                            unit="usd",
+                        )
+                    elif match.get("max_tokens_budget") is not None:
+                        await self._webhook_dispatcher.check_and_notify(
+                            principal.key_id,
+                            used=float(match.get("tokens_used_total") or 0.0),
+                            limit=float(match["max_tokens_budget"]),
+                            unit="tokens",
+                        )
+            except Exception:
+                pass
 
     async def _release_principal_reservation(
         self,
@@ -689,6 +594,21 @@ class GatewayRouter:
             total_redactions = sum(dlp_counts.values()) if isinstance(dlp_counts, dict) else 0
             if total_redactions > 0:
                 span_events.append(("dlp.redact", {"redaction_count": total_redactions}))
+
+        if self._guardrails is not None:
+            violations = self._guardrails.check_request(payload)
+            if violations:
+                first = violations[0]
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": {
+                            "message": f"Guardrail violation ({first.rule}): {first.detail}",
+                            "type": "invalid_request_error",
+                            "code": "guardrail_violation",
+                        }
+                    },
+                )
 
         if self._config.server.loop_guard_enabled and trace_ctx.session_id:
             turn_fp = self._loop_detector.compute_turn_fingerprint(payload)
@@ -758,6 +678,40 @@ class GatewayRouter:
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
         excluded: set[tuple[str, str]] = set()
+        compliance_policy: CompliancePolicy = parse_compliance_header(
+            request.headers if request is not None else None
+        )
+        if (
+            compliance_policy.require_zdr
+            or compliance_policy.require_no_training
+            or compliance_policy.allowed_regions is not None
+            or compliance_policy.deny_free_tier
+        ):
+            target_pairs = [
+                (acc.id, model)
+                for prov, model in targets
+                for acc in self._config.accounts
+                if acc.provider == prov
+            ]
+            compliant_pairs = set(
+                filter_targets_by_compliance(
+                    target_pairs,
+                    account_tags=self._config.account_compliance,
+                    policy=compliance_policy,
+                )
+            )
+            if not compliant_pairs:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": {
+                            "message": "No configured account satisfies the requested compliance policy.",
+                            "type": "permission_error",
+                            "code": "compliance_no_eligible_account",
+                        }
+                    },
+                )
+            excluded.update(pair for pair in target_pairs if pair not in compliant_pairs)
         last_status: int | None = None
         last_error = ""
         last_lease: CandidateLease | None = None
@@ -1160,7 +1114,8 @@ class GatewayRouter:
         allowed_tools = extract_allowed_tool_names(payload.get("tools"))
         response_normalizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None
         if isinstance(adapter, CloudflareAIAdapter) and allowed_tools:
-            response_normalizer = lambda d: adapter.normalize_chat_response(d, allowed_tools)
+            def response_normalizer(data: dict[str, Any]) -> dict[str, Any]:
+                return adapter.normalize_chat_response(data, allowed_tools)
         return await self._execute_non_streaming_attempt(
             endpoint="chat.completions",
             telemetry_name="chat.completions",
@@ -1777,6 +1732,40 @@ class GatewayRouter:
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
         excluded: set[tuple[str, str]] = set()
+        compliance_policy: CompliancePolicy = parse_compliance_header(
+            request.headers if request is not None else None
+        )
+        if (
+            compliance_policy.require_zdr
+            or compliance_policy.require_no_training
+            or compliance_policy.allowed_regions is not None
+            or compliance_policy.deny_free_tier
+        ):
+            target_pairs = [
+                (acc.id, model)
+                for prov, model in targets
+                for acc in self._config.accounts
+                if acc.provider == prov
+            ]
+            compliant_pairs = set(
+                filter_targets_by_compliance(
+                    target_pairs,
+                    account_tags=self._config.account_compliance,
+                    policy=compliance_policy,
+                )
+            )
+            if not compliant_pairs:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": {
+                            "message": "No configured account satisfies the requested compliance policy.",
+                            "type": "permission_error",
+                            "code": "compliance_no_eligible_account",
+                        }
+                    },
+                )
+            excluded.update(pair for pair in target_pairs if pair not in compliant_pairs)
         last_status: int | None = None
         last_error = ""
         last_lease: CandidateLease | None = None
@@ -1916,6 +1905,40 @@ class GatewayRouter:
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
         excluded: set[tuple[str, str]] = set()
+        compliance_policy: CompliancePolicy = parse_compliance_header(
+            request.headers if request is not None else None
+        )
+        if (
+            compliance_policy.require_zdr
+            or compliance_policy.require_no_training
+            or compliance_policy.allowed_regions is not None
+            or compliance_policy.deny_free_tier
+        ):
+            target_pairs = [
+                (acc.id, model)
+                for prov, model in targets
+                for acc in self._config.accounts
+                if acc.provider == prov
+            ]
+            compliant_pairs = set(
+                filter_targets_by_compliance(
+                    target_pairs,
+                    account_tags=self._config.account_compliance,
+                    policy=compliance_policy,
+                )
+            )
+            if not compliant_pairs:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": {
+                            "message": "No configured account satisfies the requested compliance policy.",
+                            "type": "permission_error",
+                            "code": "compliance_no_eligible_account",
+                        }
+                    },
+                )
+            excluded.update(pair for pair in target_pairs if pair not in compliant_pairs)
         last_status: int | None = None
         last_error = ""
         last_lease: CandidateLease | None = None
@@ -2092,12 +2115,45 @@ class GatewayRouter:
         request_id = _request_id_from(request)
         max_attempts = max(1, self._config.server.max_failover_attempts)
         excluded: set[tuple[str, str]] = set()
+        compliance_policy: CompliancePolicy = parse_compliance_header(
+            request.headers if request is not None else None
+        )
+        if (
+            compliance_policy.require_zdr
+            or compliance_policy.require_no_training
+            or compliance_policy.allowed_regions is not None
+            or compliance_policy.deny_free_tier
+        ):
+            target_pairs = [
+                (acc.id, model)
+                for prov, model in targets
+                for acc in self._config.accounts
+                if acc.provider == prov
+            ]
+            compliant_pairs = set(
+                filter_targets_by_compliance(
+                    target_pairs,
+                    account_tags=self._config.account_compliance,
+                    policy=compliance_policy,
+                )
+            )
+            if not compliant_pairs:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": {
+                            "message": "No configured account satisfies the requested compliance policy.",
+                            "type": "permission_error",
+                            "code": "compliance_no_eligible_account",
+                        }
+                    },
+                )
+            excluded.update(pair for pair in target_pairs if pair not in compliant_pairs)
         last_status: int | None = None
         last_error = ""
         last_lease: CandidateLease | None = None
         attempts_made = 0
         t_start = time.perf_counter()
-        start_ns = time.time_ns()
         reservation_settled = False
 
         try:

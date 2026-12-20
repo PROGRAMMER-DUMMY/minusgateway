@@ -9,7 +9,9 @@ from typing import Any
 
 import yaml
 
+from minusgateway.compliance import AccountComplianceTags
 from minusgateway.env_parser import extract_admin_keys, extract_client_keys, merge_env, resolve_accounts
+from minusgateway.guardrails import DeclarativeGuardrails, GuardrailPolicy
 from minusgateway.mcp_proxy import McpProxy, McpServerSpec
 from minusgateway.models import (
     GatewayConfig,
@@ -19,7 +21,6 @@ from minusgateway.models import (
 )
 from minusgateway.pricing import ModelPriceSpec
 from minusgateway.providers.registry import (
-    NVIDIA_MODEL_PREFIXES,
     ProviderRegistry,
     ServerConfigYaml,
 )
@@ -130,6 +131,11 @@ def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str
     otlp_endpoint = (
         env_map.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or server_yaml.otel_otlp_traces_endpoint or ""
     ).strip()
+    webhook_url = (
+        env_map.get("GATEWAY_BUDGET_WEBHOOK_URL") or server_yaml.budget_webhook_url or ""
+    ).strip()
+    webhook_secret = (env_map.get("GATEWAY_BUDGET_WEBHOOK_SIGNING_SECRET") or "").strip()
+    replay_env = _parse_optional_bool(env_map.get("GATEWAY_TRACE_REPLAY_ENABLED"))
     max_conn_raw = env_map.get("GATEWAY_HTTP_MAX_CONNECTIONS")
     if max_conn_raw is not None and max_conn_raw.strip():
         http_max_connections = int(max_conn_raw.strip())
@@ -142,6 +148,13 @@ def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str
     if otlp_endpoint:
         otlp_endpoint = validate_provider_url(
             otlp_endpoint,
+            allow_local=server_yaml.allow_local_providers,
+            gateway_port=port,
+            allowed_cidrs=allowed_cidrs,
+        )
+    if webhook_url:
+        webhook_url = validate_provider_url(
+            webhook_url,
             allow_local=server_yaml.allow_local_providers,
             gateway_port=port,
             allowed_cidrs=allowed_cidrs,
@@ -178,6 +191,16 @@ def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str
         response_cache_max_entry_bytes=server_yaml.response_cache_max_entry_bytes,
         dlp_enabled=dlp_env if dlp_env is not None else server_yaml.dlp_enabled,
         otel_otlp_traces_endpoint=otlp_endpoint,
+        budget_webhook_url=webhook_url,
+        budget_webhook_signing_secret=webhook_secret,
+        budget_webhook_cooldown_seconds=server_yaml.budget_webhook_cooldown_seconds,
+        trace_replay_enabled=(
+            replay_env if replay_env is not None else server_yaml.trace_replay_enabled
+        ),
+        trace_replay_max_entries=server_yaml.trace_replay_max_entries,
+        trace_replay_success_sample_rate=server_yaml.trace_replay_success_sample_rate,
+        trace_replay_error_sample_rate=server_yaml.trace_replay_error_sample_rate,
+        trace_replay_jsonl_path=server_yaml.trace_replay_jsonl_path,
     )
 
 
@@ -288,6 +311,31 @@ def load_config(
             gateway_port=server.port,
         )
 
+    guardrails_policy: GuardrailPolicy | None = None
+    if yaml_schema.guardrails is not None:
+        gr = yaml_schema.guardrails
+        guardrails_policy = GuardrailPolicy(
+            blocked_regexes=tuple(gr.blocked_regexes),
+            max_input_chars=gr.max_input_chars,
+            max_output_chars=gr.max_output_chars,
+            max_output_tokens=gr.max_output_tokens,
+            required_json_keys=tuple(gr.required_json_keys),
+            forbidden_json_keys=tuple(gr.forbidden_json_keys),
+            require_valid_json=gr.require_valid_json,
+        )
+        # Validate regex compilation eagerly during config load.
+        DeclarativeGuardrails(guardrails_policy)
+
+    account_compliance: dict[str, AccountComplianceTags] = {
+        acct_id: AccountComplianceTags(
+            zero_data_retention=tags.zero_data_retention,
+            no_training=tags.no_training,
+            region=tags.region,
+            tier=tags.tier,
+        )
+        for acct_id, tags in yaml_schema.account_compliance.items()
+    }
+
     return GatewayConfig(
         server=server,
         client_keys=client_keys,
@@ -301,4 +349,6 @@ def load_config(
         model_aliases=model_aliases,
         model_pricing=model_pricing,
         mcp_servers=mcp_servers,
+        guardrails_policy=guardrails_policy,
+        account_compliance=account_compliance,
     )

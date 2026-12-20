@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import os
+from collections import deque
 from pathlib import Path
 from typing import Any
 
