@@ -21,13 +21,15 @@ from minusgateway.catalog import ModelCatalog, filter_targets_for_acl
 from minusgateway.dlp import redact_payload
 from minusgateway.events import GatewayEventBus, GatewayMetrics
 from minusgateway.models import GatewayConfig, ProviderSpec
-from minusgateway.pricing import PricingTable
+from minusgateway.pricing import CostResult, PricingTable, enrich_usage_dict
 from minusgateway.providers.adapters.cloudflare import (
     CloudflareAIAdapter,
     CloudflareToolCallStreamTranslator,
     extract_allowed_tool_names,
 )
 from minusgateway.providers.registry import ProviderRegistry
+from minusgateway.routing_policy import SessionLoopDetector, compute_affinity_key
+from minusgateway.trace_context import TraceContext, extract_trace_context
 from minusgateway.quota_ledger import (
     DEFAULT_LEASE_TTL_SECONDS,
     CandidateLease,
@@ -276,6 +278,18 @@ class GatewayRouter:
         self._known_secrets = _collect_known_secrets(config)
         self._stream_options_unsupported: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._stream_keepalive_seconds = STREAM_KEEPALIVE_INTERVAL_SECONDS
+        self._loop_detector = SessionLoopDetector(
+            max_repeats=max(2, int(config.server.loop_guard_max_repeats)),
+            window_seconds=max(1.0, float(config.server.loop_guard_window_seconds)),
+        )
+
+    def _pricing_input_rate_lookup(self, provider: str, model: str) -> float | None:
+        spec = self._pricing.lookup(provider, model)
+        if spec is None:
+            return None
+        if spec.source == "free":
+            return 0.0
+        return spec.input_per_1m
 
     def resolve_targets(self, requested_model: str) -> list[tuple[str, str]]:
         """Resolve a user-chosen model ID or virtual alias into [(provider, canonical_model_id), ...]."""
@@ -417,6 +431,13 @@ class GatewayRouter:
         outcome: str,
         error: str | None,
         cost_usd: float | None = None,
+        cost_source: str | None = None,
+        cached_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        cache_hit: bool | None = None,
+        finish_reason: str | None = None,
+        trace_context: TraceContext | None = None,
+        span_events: list[tuple[str, dict[str, Any]]] | None = None,
     ) -> None:
         provider = lease.account.provider if lease is not None else ""
         resolved_model = lease.model if lease is not None else requested_model
@@ -484,6 +505,13 @@ class GatewayRouter:
                 request_id=request_id,
                 key_fingerprint=key_fp,
                 cost_usd=cost_usd,
+                cost_source=cost_source,
+                cached_tokens=cached_tokens,
+                reasoning_tokens=reasoning_tokens,
+                cache_hit=cache_hit,
+                finish_reason=finish_reason,
+                trace_context=trace_context,
+                span_events=span_events,
                 operation_name=op_name,
             )
 
@@ -654,8 +682,28 @@ class GatewayRouter:
             )
 
         is_stream = bool(payload.get("stream", False))
+        trace_ctx = extract_trace_context(request.headers if request is not None else None)
+        span_events: list[tuple[str, dict[str, Any]]] = []
         if self._config.server.dlp_enabled or bool(principal and principal.dlp_enabled):
-            payload, _ = redact_payload(payload, known_secrets=self._known_secrets)
+            payload, dlp_counts = redact_payload(payload, known_secrets=self._known_secrets)
+            total_redactions = sum(dlp_counts.values()) if isinstance(dlp_counts, dict) else 0
+            if total_redactions > 0:
+                span_events.append(("dlp.redact", {"redaction_count": total_redactions}))
+
+        if self._config.server.loop_guard_enabled and trace_ctx.session_id:
+            turn_fp = self._loop_detector.compute_turn_fingerprint(payload)
+            is_loop, repeats = self._loop_detector.check_and_record(trace_ctx.session_id, turn_fp)
+            if is_loop:
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "error": {
+                            "message": f"Repeated identical turn detected ({repeats}x in session window).",
+                            "type": "rate_limit_error",
+                            "code": "agent_loop_detected",
+                        }
+                    },
+                )
 
         cache_header = request.headers.get("x-minusgateway-cache") if request is not None else None
         cache_key: str | None = None
@@ -676,11 +724,19 @@ class GatewayRouter:
             cached = self._response_cache.get(cache_key)
             if cached is not None:
                 cached_body, cached_status = cached
+                span_events.append(("cache.lookup", {"hit": True}))
                 return JSONResponse(
                     content=cached_body,
                     status_code=cached_status,
                     headers={"x-gateway-cache": "HIT"},
                 )
+            span_events.append(("cache.lookup", {"hit": False}))
+
+        affinity_key = (
+            compute_affinity_key(payload, session_id=trace_ctx.session_id or None)
+            if self._config.server.affinity_routing_enabled
+            else None
+        )
 
         if _is_heavy_token_estimation_payload(payload):
             est_tokens = await asyncio.to_thread(estimate_request_tokens, payload)
@@ -719,6 +775,9 @@ class GatewayRouter:
                     estimated_tokens=est_tokens,
                     excluded_pairs=excluded,
                     routing_strategy=self._config.server.routing_strategy,
+                    affinity_key=affinity_key,
+                    max_ttft_ms=self._config.server.max_ttft_ms,
+                    cost_lookup=self._pricing_input_rate_lookup,
                 )
                 if lease is None:
                     break
@@ -737,6 +796,8 @@ class GatewayRouter:
                         start_ns=start_ns,
                         principal=principal,
                         reservation_id=reservation_id,
+                        trace_context=trace_ctx,
+                        span_events=span_events,
                     )
                     if result is not None:
                         if cache_key is not None and self._response_cache is not None:
@@ -764,6 +825,8 @@ class GatewayRouter:
                     principal=principal,
                     reservation_id=reservation_id,
                     prompt_tokens_est=prompt_tokens_est,
+                    trace_context=trace_ctx,
+                    span_events=span_events,
                 )
                 if stream_result is not None:
                     handed_off_stream = isinstance(stream_result, SafeStreamingResponse)
@@ -840,6 +903,8 @@ class GatewayRouter:
         principal: ClientPrincipal | None = None,
         reservation_id: str | None = None,
         response_normalizer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        trace_context: TraceContext | None = None,
+        span_events: list[tuple[str, dict[str, Any]]] | None = None,
     ) -> tuple[JSONResponse | None, int | None, str]:
         lease_settled = False
         try:
@@ -887,18 +952,41 @@ class GatewayRouter:
                     return None, 502, safe_err
 
                 prompt_tok, comp_tok, total_tok = _extract_usage_tokens(data)
-                cached_tok, _, _ = _extract_usage_details(data)
+                cached_tok, _, reasoning_tok = _extract_usage_details(data)
                 if response_normalizer is not None:
                     data = response_normalizer(data)
                 if not track_completion_tokens:
                     comp_tok = 0
-                cost_usd = self._pricing.compute_cost_usd(
+                cost_res: CostResult = self._pricing.compute_cost(
                     lease.account.provider,
                     lease.model,
                     prompt_tokens=prompt_tok,
                     completion_tokens=comp_tok,
                     cached_tokens=cached_tok,
                 )
+                cost_usd = cost_res.cost_usd
+                if endpoint == "chat.completions":
+                    data = enrich_usage_dict(
+                        data,
+                        prompt_tokens=prompt_tok,
+                        completion_tokens=comp_tok,
+                        cached_tokens=cached_tok,
+                        reasoning_tokens=reasoning_tok,
+                        cost_result=cost_res,
+                    )
+                req_events = list(span_events) if span_events else []
+                req_events.append(
+                    (
+                        "cost.computed",
+                        {"cost_usd": cost_usd, "cost_source": cost_res.cost_source},
+                    )
+                )
+                finish_reason_val: str | None = None
+                choices_val = data.get("choices")
+                if isinstance(choices_val, list) and choices_val and isinstance(choices_val[0], dict):
+                    raw_fr = choices_val[0].get("finish_reason")
+                    if isinstance(raw_fr, str) and raw_fr:
+                        finish_reason_val = raw_fr
                 dt_ms = (time.perf_counter() - t_start) * 1000.0
                 with anyio.CancelScope(shield=True):
                     await self._ledger.commit_success(
@@ -936,6 +1024,12 @@ class GatewayRouter:
                     outcome="success",
                     error=None,
                     cost_usd=cost_usd,
+                    cost_source=cost_res.cost_source,
+                    cached_tokens=cached_tok,
+                    reasoning_tokens=reasoning_tok,
+                    finish_reason=finish_reason_val,
+                    trace_context=trace_context,
+                    span_events=req_events,
                 )
                 return (
                     JSONResponse(
@@ -1046,6 +1140,8 @@ class GatewayRouter:
         start_ns: int,
         principal: ClientPrincipal | None = None,
         reservation_id: str | None = None,
+        trace_context: TraceContext | None = None,
+        span_events: list[tuple[str, dict[str, Any]]] | None = None,
     ) -> tuple[JSONResponse | None, int | None, str]:
         try:
             adapter = self._registry.get_adapter(lease.account.protocol)
@@ -1081,6 +1177,8 @@ class GatewayRouter:
             principal=principal,
             reservation_id=reservation_id,
             response_normalizer=response_normalizer,
+            trace_context=trace_context,
+            span_events=span_events,
         )
 
     async def _execute_streaming_chat_handshake(
@@ -1097,6 +1195,8 @@ class GatewayRouter:
         principal: ClientPrincipal | None = None,
         reservation_id: str | None = None,
         prompt_tokens_est: int = 0,
+        trace_context: TraceContext | None = None,
+        span_events: list[tuple[str, dict[str, Any]]] | None = None,
     ) -> tuple[SafeStreamingResponse | JSONResponse | None, int | None, str]:
         adapter = self._registry.get_adapter(lease.account.protocol)
         spec = self._spec_for_lease(lease)
@@ -1182,6 +1282,8 @@ class GatewayRouter:
                             if isinstance(adapter, CloudflareAIAdapter)
                             else frozenset()
                         ),
+                        trace_context=trace_context,
+                        span_events=span_events,
                     )
                     lease_handed_off = True
                     return response, 200, ""
@@ -1309,6 +1411,8 @@ class GatewayRouter:
         reservation_id: str | None = None,
         prompt_tokens_est: int = 0,
         allowed_tools: frozenset[str] = frozenset(),
+        trace_context: TraceContext | None = None,
+        span_events: list[tuple[str, dict[str, Any]]] | None = None,
     ) -> SafeStreamingResponse:
         state = _SSEState(t_start=t_start)
         cleanup_state: dict[str, Any] = {
@@ -1350,14 +1454,17 @@ class GatewayRouter:
                     billed_tokens = 0
 
                 stream_cost_usd = 0.0
+                stream_cost_source = "unconfigured"
                 if clean_eof and err_msg is None and not is_disconnected:
-                    stream_cost_usd = self._pricing.compute_cost_usd(
+                    stream_cost_res = self._pricing.compute_cost(
                         lease.account.provider,
                         lease.model,
                         prompt_tokens=state.prompt_tokens,
                         completion_tokens=state.completion_tokens,
                         cached_tokens=state.cached_tokens,
                     )
+                    stream_cost_usd = stream_cost_res.cost_usd
+                    stream_cost_source = stream_cost_res.cost_source
                     await self._ledger.commit_success(
                         lease,
                         actual_tokens=(observed_tokens or billed_tokens) or None,
@@ -1390,6 +1497,13 @@ class GatewayRouter:
                 )
 
                 dt_ms = (time.perf_counter() - t_start) * 1000.0
+                req_events = list(span_events) if span_events else []
+                req_events.append(
+                    (
+                        "cost.computed",
+                        {"cost_usd": stream_cost_usd, "cost_source": stream_cost_source},
+                    )
+                )
                 self._record_outcome(
                     endpoint="chat.completions",
                     telemetry_name="chat.completions.stream",
@@ -1412,6 +1526,11 @@ class GatewayRouter:
                     outcome=outcome,
                     error=err_msg,
                     cost_usd=stream_cost_usd,
+                    cost_source=stream_cost_source,
+                    cached_tokens=state.cached_tokens,
+                    reasoning_tokens=state.reasoning_tokens,
+                    trace_context=trace_context,
+                    span_events=req_events,
                 )
 
         async def _stream_body() -> AsyncIterator[bytes]:
@@ -1441,7 +1560,7 @@ class GatewayRouter:
 
             def _build_usage_chunk() -> bytes:
                 state.flush_pending()
-                chunk_cost_usd = self._pricing.compute_cost_usd(
+                chunk_cost_res = self._pricing.compute_cost(
                     lease.account.provider,
                     lease.model,
                     prompt_tokens=state.prompt_tokens,
@@ -1451,7 +1570,8 @@ class GatewayRouter:
                 return _usage_chunk_separator() + state.build_final_usage_chunk_bytes(
                     fallback_id=request_id,
                     fallback_model=lease.model,
-                    cost_usd=chunk_cost_usd,
+                    cost_usd=chunk_cost_res.cost_usd,
+                    cost_source=chunk_cost_res.cost_source,
                 )
             lease_ttl = (
                 (lease.expires_at - lease.acquired_at)
@@ -2024,9 +2144,25 @@ class GatewayRouter:
                     if resp.status_code == 200:
                         data = resp.json()
                         dt_ms = (time.perf_counter() - t_start) * 1000.0
+                        audio_cost = self._pricing.compute_cost(
+                            lease.account.provider,
+                            lease.model,
+                            prompt_tokens=est_tokens,
+                            completion_tokens=0,
+                        )
                         with anyio.CancelScope(shield=True):
-                            await self._ledger.commit_success(lease, actual_tokens=est_tokens, latency_ms=dt_ms)
-                            await self._record_principal_tokens(principal, est_tokens, reservation_id=reservation_id)
+                            await self._ledger.commit_success(
+                                lease,
+                                actual_tokens=est_tokens,
+                                latency_ms=dt_ms,
+                                cost_usd=audio_cost.cost_usd,
+                            )
+                            await self._record_principal_tokens(
+                                principal,
+                                est_tokens,
+                                reservation_id=reservation_id,
+                                cost_usd=audio_cost.cost_usd,
+                            )
                             lease_settled = True
                             reservation_settled = True
                         return JSONResponse(content=data, status_code=200, headers=self._response_headers(lease, attempt))

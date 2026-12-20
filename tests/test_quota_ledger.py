@@ -1717,7 +1717,7 @@ async def test_cost_usd_tracking_and_max_usd_budget_enforcement() -> None:
         assert tok["max_usd_budget"] == 0.05
         assert tok["cost_usd_used_total"] == 0.0
         assert tok["cost_usd_reserved_total"] == 0.0
-        assert "max_usd_budget" not in tok["_auth_record"]
+        assert tok["_auth_record"]["max_usd_budget"] == 0.05
 
         # Standard ClientPrincipal without max_usd_budget attribute still enforces DB column.
         principal = ClientPrincipal(key_id=tok["token_id"], role="inference")

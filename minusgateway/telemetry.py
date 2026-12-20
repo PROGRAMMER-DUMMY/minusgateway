@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import datetime
 import logging
 import math
 import os
+import re
 import time
 from typing import Any
 
@@ -27,12 +28,137 @@ from opentelemetry.trace import Span, Status, StatusCode, Tracer
 from minusgateway.events import GatewayMetrics
 from minusgateway.models import LangfuseSettings
 from minusgateway.security import build_hardened_sync_client, scrub_secrets, scrub_structure
+from minusgateway.trace_context import (
+    TraceContext,
+    build_otel_parent_context,
+    format_traceparent,
+    parse_traceparent,
+    sanitize_correlation_id,
+)
 
 logger = logging.getLogger("minusgateway.telemetry")
 
 LANGFUSE_TRACER_NAME = "langfuse-sdk"
 GENAI_TRACER_NAME = "minusgateway.genai"
 TELEMETRY_QUEUE_MAXSIZE = 1024
+
+_MAX_SPAN_EVENTS = 32
+_MAX_SPAN_EVENT_ATTRS = 32
+_MAX_SPAN_EVENT_NAME_LEN = 64
+_MAX_SPAN_STR_LEN = 256
+_MAX_LABEL_STR_LEN = 64
+_NON_PRINTABLE_ASCII_RE = re.compile(r"[^\x20-\x7e]+")
+_SENSITIVE_EVENT_KEYS = frozenset(
+    {
+        "authorization",
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "private_key",
+        "prompt",
+        "messages",
+        "content",
+        "input",
+        "output",
+        "body",
+        "raw_text",
+        "email",
+        "ssn",
+        "phone",
+    }
+)
+
+
+def _sanitize_scalar_str(
+    value: str,
+    *,
+    known_secrets: Iterable[str] = (),
+    max_len: int = _MAX_SPAN_STR_LEN,
+    include_pii: bool = True,
+) -> str:
+    """Scrub secrets/PII, strip non-printable ASCII, and bound string length."""
+    if not value or max_len <= 0:
+        return ""
+    scrubbed = scrub_secrets(value[:4096], known_secrets=known_secrets, include_pii=include_pii)
+    cleaned = _NON_PRINTABLE_ASCII_RE.sub("", scrubbed).strip(" ")
+    return cleaned[:max_len]
+
+
+def sanitize_span_attributes(
+    attributes: Mapping[str, Any] | None,
+    *,
+    known_secrets: Iterable[str] = (),
+    max_attrs: int = _MAX_SPAN_EVENT_ATTRS,
+    max_str_len: int = _MAX_SPAN_STR_LEN,
+) -> dict[str, Any]:
+    """Keep only safe scalar span attributes, scrubbing secrets/PII and dropping sensitive keys."""
+    if not attributes or max_attrs <= 0:
+        return {}
+    cleaned: dict[str, Any] = {}
+    for raw_key, raw_val in attributes.items():
+        if len(cleaned) >= max_attrs:
+            break
+        if not isinstance(raw_key, str):
+            continue
+        key = _NON_PRINTABLE_ASCII_RE.sub("", raw_key).strip(" ")[:_MAX_LABEL_STR_LEN]
+        if not key or key.lower() in _SENSITIVE_EVENT_KEYS:
+            continue
+        if isinstance(raw_val, bool):
+            cleaned[key] = raw_val
+        elif isinstance(raw_val, int):
+            cleaned[key] = raw_val
+        elif isinstance(raw_val, float):
+            if math.isfinite(raw_val):
+                cleaned[key] = raw_val
+        elif isinstance(raw_val, str):
+            cleaned[key] = _sanitize_scalar_str(
+                raw_val,
+                known_secrets=known_secrets,
+                max_len=max_str_len,
+                include_pii=True,
+            )
+    return cleaned
+
+
+def _sanitize_span_events(
+    span_events: Sequence[tuple[str, Mapping[str, Any]]] | None,
+    *,
+    known_secrets: Iterable[str] = (),
+) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """Validate, scrub, and bound span event tuples before queueing or emitting."""
+    if not span_events:
+        return ()
+    sanitized: list[tuple[str, dict[str, Any]]] = []
+    for item in span_events:
+        if len(sanitized) >= _MAX_SPAN_EVENTS:
+            break
+        if not isinstance(item, tuple) or len(item) != 2:
+            continue
+        raw_name, raw_attrs = item
+        if not isinstance(raw_name, str):
+            continue
+        safe_name = _sanitize_scalar_str(
+            raw_name,
+            known_secrets=known_secrets,
+            max_len=_MAX_SPAN_EVENT_NAME_LEN,
+            include_pii=True,
+        )
+        if not safe_name:
+            continue
+        safe_attrs = (
+            sanitize_span_attributes(raw_attrs, known_secrets=known_secrets)
+            if isinstance(raw_attrs, Mapping)
+            else {}
+        )
+        sanitized.append((safe_name, safe_attrs))
+    return tuple(sanitized)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +282,13 @@ def _apply_genai_attributes(
     completion_tokens: int,
     total_tokens: int,
     cost_usd: float | None,
+    trace_context: TraceContext | None = None,
+    cost_source: str | None = None,
+    cached_tokens: int | None = None,
+    reasoning_tokens: int | None = None,
+    cache_hit: bool | None = None,
+    finish_reason: str | None = None,
+    known_secrets: Iterable[str] = (),
 ) -> None:
     span.set_attribute("gen_ai.operation.name", operation_name)
     span.set_attribute("gen_ai.system", provider)
@@ -171,6 +304,53 @@ def _apply_genai_attributes(
         and cost_usd >= 0
     ):
         span.set_attribute("gen_ai.usage.cost_usd", round(float(cost_usd), 8))
+    if (
+        cached_tokens is not None
+        and not isinstance(cached_tokens, bool)
+        and isinstance(cached_tokens, int)
+        and cached_tokens >= 0
+    ):
+        span.set_attribute("gen_ai.usage.cache_read.input_tokens", int(cached_tokens))
+    if (
+        reasoning_tokens is not None
+        and not isinstance(reasoning_tokens, bool)
+        and isinstance(reasoning_tokens, int)
+        and reasoning_tokens >= 0
+    ):
+        span.set_attribute("gen_ai.usage.reasoning_tokens", int(reasoning_tokens))
+    if isinstance(finish_reason, str) and finish_reason:
+        safe_finish = _sanitize_scalar_str(
+            finish_reason,
+            known_secrets=known_secrets,
+            max_len=_MAX_LABEL_STR_LEN,
+            include_pii=True,
+        )
+        if safe_finish:
+            span.set_attribute("gen_ai.response.finish_reasons", (safe_finish,))
+    if isinstance(cost_source, str) and cost_source:
+        safe_cost_source = _sanitize_scalar_str(
+            cost_source,
+            known_secrets=known_secrets,
+            max_len=_MAX_LABEL_STR_LEN,
+            include_pii=True,
+        )
+        if safe_cost_source:
+            span.set_attribute("minusgateway.cost_source", safe_cost_source)
+    if isinstance(cache_hit, bool):
+        span.set_attribute("minusgateway.cache_hit", cache_hit)
+    if trace_context is not None:
+        safe_session_id = sanitize_correlation_id(trace_context.session_id)
+        if safe_session_id:
+            span.set_attribute("minusgateway.session_id", safe_session_id)
+        safe_run_id = sanitize_correlation_id(trace_context.run_id)
+        if safe_run_id:
+            span.set_attribute("minusgateway.run_id", safe_run_id)
+        parsed_tp = parse_traceparent(trace_context.traceparent)
+        if parsed_tp is not None:
+            span.set_attribute(
+                "minusgateway.traceparent",
+                format_traceparent(*parsed_tp),
+            )
 
 
 def _resolve_ttft_wall(
@@ -304,6 +484,51 @@ class TelemetryRecorder:
     def _mask_data(self, data: Any = None, **_: Any) -> Any:
         return scrub_structure(data, known_secrets=self._known_secrets, include_pii=True)
 
+    def sanitize_span_attributes(self, attributes: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Return safe, secret/PII-scrubbed scalar attributes for span events."""
+        return sanitize_span_attributes(attributes, known_secrets=self._known_secrets)
+
+    def emit_span_event(
+        self,
+        span: Span,
+        name: str,
+        attributes: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Attach a bounded, secret/PII-scrubbed scalar event to an OpenTelemetry span fail-open."""
+        if not isinstance(name, str) or not name:
+            return
+        safe_name = _sanitize_scalar_str(
+            name,
+            known_secrets=self._known_secrets,
+            max_len=_MAX_SPAN_EVENT_NAME_LEN,
+            include_pii=True,
+        )
+        if not safe_name:
+            return
+        safe_attrs = self.sanitize_span_attributes(attributes)
+        try:
+            span.add_event(safe_name, attributes=safe_attrs)
+        except Exception as exc:
+            safe_exc = scrub_secrets(str(exc), known_secrets=self._known_secrets)
+            logger.debug("Span event emission failed (ignored): %s", safe_exc)
+
+    def _start_genai_span(
+        self,
+        *,
+        name: str,
+        start_ns: int,
+        trace_context: TraceContext | None = None,
+    ) -> Span | None:
+        if self._tracer is None:
+            return None
+        parent_ctx = build_otel_parent_context(trace_context) if trace_context is not None else None
+        effective_ctx = parent_ctx if parent_ctx is not None else otel_context.Context()
+        return self._tracer.start_span(
+            name=name,
+            context=effective_ctx,
+            start_time=start_ns,
+        )
+
     async def start(self) -> None:
         """Start the single bounded async telemetry worker task if enabled."""
         if not self.enabled or self._closed:
@@ -352,6 +577,13 @@ class TelemetryRecorder:
         key_fingerprint: str = "",
         cost_usd: float | None = None,
         operation_name: str = "chat",
+        trace_context: TraceContext | None = None,
+        cost_source: str | None = None,
+        cached_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        cache_hit: bool | None = None,
+        finish_reason: str | None = None,
+        span_events: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
     ) -> None:
         if not self.enabled or self._tracer is None:
             return
@@ -379,12 +611,57 @@ class TelemetryRecorder:
                 metadata["request_id"] = request_id
             if key_fingerprint:
                 metadata["key_fingerprint"] = key_fingerprint
+            if trace_context is not None:
+                safe_session_id = sanitize_correlation_id(trace_context.session_id)
+                if safe_session_id:
+                    metadata["session_id"] = safe_session_id
+                safe_run_id = sanitize_correlation_id(trace_context.run_id)
+                if safe_run_id:
+                    metadata["run_id"] = safe_run_id
+                if trace_context.has_parent:
+                    metadata["trace_id"] = trace_context.trace_id
+            if isinstance(cost_source, str) and cost_source:
+                safe_cost_source = _sanitize_scalar_str(
+                    cost_source,
+                    known_secrets=self._known_secrets,
+                    max_len=_MAX_LABEL_STR_LEN,
+                    include_pii=True,
+                )
+                if safe_cost_source:
+                    metadata["cost_source"] = safe_cost_source
+            if isinstance(cache_hit, bool):
+                metadata["cache_hit"] = cache_hit
+            if (
+                cached_tokens is not None
+                and not isinstance(cached_tokens, bool)
+                and isinstance(cached_tokens, int)
+                and cached_tokens >= 0
+            ):
+                metadata["cached_tokens"] = int(cached_tokens)
+            if (
+                reasoning_tokens is not None
+                and not isinstance(reasoning_tokens, bool)
+                and isinstance(reasoning_tokens, int)
+                and reasoning_tokens >= 0
+            ):
+                metadata["reasoning_tokens"] = int(reasoning_tokens)
+            if isinstance(finish_reason, str) and finish_reason:
+                safe_finish = _sanitize_scalar_str(
+                    finish_reason,
+                    known_secrets=self._known_secrets,
+                    max_len=_MAX_LABEL_STR_LEN,
+                    include_pii=True,
+                )
+                if safe_finish:
+                    metadata["finish_reason"] = safe_finish
 
-            otel_span = self._tracer.start_span(
+            otel_span = self._start_genai_span(
                 name=name,
-                context=otel_context.Context(),
-                start_time=start_ns,
+                start_ns=start_ns,
+                trace_context=trace_context,
             )
+            if otel_span is None:
+                return
             _apply_genai_attributes(
                 otel_span,
                 operation_name=operation_name,
@@ -395,7 +672,19 @@ class TelemetryRecorder:
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
                 cost_usd=cost_usd,
+                trace_context=trace_context,
+                cost_source=cost_source,
+                cached_tokens=cached_tokens,
+                reasoning_tokens=reasoning_tokens,
+                cache_hit=cache_hit,
+                finish_reason=finish_reason,
+                known_secrets=self._known_secrets,
             )
+            for ev_name, ev_attrs in _sanitize_span_events(
+                span_events,
+                known_secrets=self._known_secrets,
+            ):
+                self.emit_span_event(otel_span, ev_name, ev_attrs)
             if self._client is not None:
                 obs = LangfuseGeneration(
                     otel_span=otel_span,
@@ -448,6 +737,13 @@ class TelemetryRecorder:
         key_fingerprint: str = "",
         cost_usd: float | None = None,
         operation_name: str = "chat",
+        trace_context: TraceContext | None = None,
+        cost_source: str | None = None,
+        cached_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        cache_hit: bool | None = None,
+        finish_reason: str | None = None,
+        span_events: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
     ) -> None:
         """Enqueue a generation span onto the bounded worker queue, dropping fail-open if full."""
         if not self.enabled or self._closed:
@@ -465,6 +761,7 @@ class TelemetryRecorder:
             ttft_ms=ttft_ms,
             ttft_wall=ttft_wall,
         )
+        safe_events = _sanitize_span_events(span_events, known_secrets=self._known_secrets)
 
         event_kwargs: dict[str, Any] = {
             "name": name,
@@ -490,6 +787,13 @@ class TelemetryRecorder:
             "key_fingerprint": key_fingerprint,
             "cost_usd": cost_usd,
             "operation_name": operation_name,
+            "trace_context": trace_context,
+            "cost_source": cost_source,
+            "cached_tokens": cached_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "cache_hit": cache_hit,
+            "finish_reason": finish_reason,
+            "span_events": safe_events,
         }
 
         try:

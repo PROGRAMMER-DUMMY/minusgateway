@@ -263,6 +263,7 @@ class _SSEState:
         fallback_id: str,
         fallback_model: str,
         cost_usd: float,
+        cost_source: str | None = None,
     ) -> bytes:
         """Format a trailing OpenAI-compatible usage chunk with cached_tokens and USD cost."""
         total_tokens = self.total_tokens or (self.prompt_tokens + self.completion_tokens)
@@ -278,6 +279,8 @@ class _SSEState:
             },
             "cost": float(cost_usd),
         }
+        if cost_source:
+            usage_payload["cost_source"] = cost_source
         if self.reasoning_tokens > 0:
             usage_payload["completion_tokens_details"] = {
                 "reasoning_tokens": int(self.reasoning_tokens),

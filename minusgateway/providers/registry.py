@@ -242,7 +242,18 @@ class ServerConfigYaml(BaseModel):
     metrics_enabled: bool = True
     strict_admin_telemetry: bool = False
     http_max_connections: int = Field(default=512, ge=1)
-    routing_strategy: Literal["headroom", "strict_priority"] = "headroom"
+    routing_strategy: Literal[
+        "headroom",
+        "strict_priority",
+        "free_then_paid",
+        "cheapest_within_slo",
+        "lowest_ewma_ttft",
+    ] = "headroom"
+    max_ttft_ms: float | None = Field(default=None, gt=0.0)
+    affinity_routing_enabled: bool = True
+    loop_guard_enabled: bool = False
+    loop_guard_max_repeats: int = Field(default=4, ge=2)
+    loop_guard_window_seconds: float = Field(default=60.0, gt=0.0)
     response_cache_enabled: bool = False
     response_cache_max_entries: int = Field(default=512, ge=1)
     response_cache_ttl_seconds: float = Field(default=300.0, gt=0.0)

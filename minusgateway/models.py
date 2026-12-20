@@ -38,6 +38,7 @@ class ProviderSpec:
     drop_params: tuple[str, ...] = ()
     supports_stream_options: bool = True
     allow_local: bool = False
+    is_free_tier: bool = False
     defaults: ModelQuotaSpec = field(default_factory=ModelQuotaSpec)
     priority: int = 1
 
@@ -63,6 +64,7 @@ class AccountSlot:
     quota_group: str
     priority: int = 1
     enabled: bool = True
+    is_free_tier: bool = False
     source_var: str = ""
     protocol: str = "openai-compat"
     headers: dict[str, str] = field(default_factory=dict)
@@ -112,6 +114,11 @@ class ServerSettings:
     strict_admin_telemetry: bool = False
     http_max_connections: int = 512
     routing_strategy: str = "headroom"
+    max_ttft_ms: float | None = None
+    affinity_routing_enabled: bool = True
+    loop_guard_enabled: bool = False
+    loop_guard_max_repeats: int = 4
+    loop_guard_window_seconds: float = 60.0
     response_cache_enabled: bool = False
     response_cache_max_entries: int = 512
     response_cache_ttl_seconds: float = 300.0

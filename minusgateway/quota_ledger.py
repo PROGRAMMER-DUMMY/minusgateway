@@ -47,6 +47,11 @@ from minusgateway.providers.registry import (
     ProviderRegistry,
     resolve_provider_alias,
 )
+from minusgateway.routing_policy import (
+    SUPPORTED_ROUTING_STRATEGIES,
+    CandidateScoreMeta,
+    rank_candidates,
+)
 from minusgateway.security import (
     LONG_TOKEN_MAX_TTL_SECONDS,
     SHORT_TOKEN_MAX_TTL_SECONDS,
@@ -1151,12 +1156,16 @@ class QuotaLedger:
         excluded_pairs: set[tuple[str, str]] | None = None,
         lease_ttl_seconds: float | None = None,
         routing_strategy: str = "headroom",
+        affinity_key: str | None = None,
+        max_ttft_ms: float | None = None,
+        cost_lookup: Callable[[str, str], float | None] | None = None,
     ) -> CandidateLease | None:
-        """Select and atomically persist the highest-headroom eligible (account, model) lease."""
+        """Select and atomically persist the highest-ranked eligible (account, model) lease."""
         normalized_strategy = (routing_strategy or "headroom").strip().lower()
-        if normalized_strategy not in ("headroom", "strict_priority"):
+        if normalized_strategy not in SUPPORTED_ROUTING_STRATEGIES:
+            allowed = ", ".join(SUPPORTED_ROUTING_STRATEGIES)
             raise ValueError(
-                f"Unsupported routing_strategy {routing_strategy!r}; expected 'headroom' or 'strict_priority'."
+                f"Unsupported routing_strategy {routing_strategy!r}; expected one of: {allowed}."
             )
         excluded = excluded_pairs or set()
         effective_ttl = max(0.01, float(lease_ttl_seconds)) if lease_ttl_seconds is not None else self._lease_ttl_seconds
@@ -1262,7 +1271,57 @@ class QuotaLedger:
             if not all_candidates:
                 return None, events
 
-            all_candidates.sort(key=lambda item: item[0])
+            if normalized_strategy in ("headroom", "strict_priority") and not affinity_key:
+                all_candidates.sort(key=lambda item: item[0])
+            else:
+                # Rationale: Keep half-open probes strictly after healthy candidates, then apply
+                # policy ranking (and tier-preserving affinity) within each group.
+                non_probes = [item for item in all_candidates if not item[2]]
+                probes = [item for item in all_candidates if item[2]]
+
+                def _order_group(
+                    group: list[tuple[Any, ...]],
+                ) -> list[tuple[Any, ...]]:
+                    if len(group) <= 1:
+                        return group
+                    meta_to_items: dict[tuple[str, str, str], list[tuple[Any, ...]]] = defaultdict(list)
+                    metas: list[CandidateScoreMeta] = []
+                    for item in group:
+                        score, account, _is_probe, _rpm_t, _tpm_t, provider, model, _spec = item
+                        inflight_val = score[1] if normalized_strategy != "strict_priority" else score[2]
+                        rpm_r = score[2] if normalized_strategy != "strict_priority" else score[3]
+                        rpd_r = score[3] if normalized_strategy != "strict_priority" else score[4]
+                        ttft_p = score[5]
+                        headroom_val = -(float(inflight_val) * 10.0 + float(rpm_r) + float(rpd_r))
+                        est_cost = cost_lookup(provider, model) if cost_lookup is not None else None
+                        ewma_val = None if ttft_p == float("inf") else float(ttft_p)
+                        meta = CandidateScoreMeta(
+                            account_id=account.id,
+                            provider=provider,
+                            model=model,
+                            priority=int(account.priority),
+                            is_free_tier=bool(account.is_free_tier),
+                            estimated_cost_per_1m=est_cost,
+                            ewma_ttft_ms=ewma_val,
+                            headroom_score=headroom_val,
+                        )
+                        metas.append(meta)
+                        meta_to_items[(account.id, provider, model)].append(item)
+                    ranked_metas = rank_candidates(
+                        metas,
+                        strategy=normalized_strategy,
+                        max_ttft_ms=max_ttft_ms,
+                        affinity_key=affinity_key,
+                    )
+                    ordered: list[tuple[Any, ...]] = []
+                    for meta in ranked_metas:
+                        key = (meta.account_id, meta.provider, meta.model)
+                        if meta_to_items[key]:
+                            ordered.append(meta_to_items[key].pop(0))
+                    return ordered
+
+                all_candidates = _order_group(non_probes) + _order_group(probes)
+
             for _, best_account, is_probe, new_rpm_tat, new_tpm_tat, provider, model, spec in all_candidates:
                 lease_id = uuid.uuid4().hex
                 expires_at = now_ts + effective_ttl
@@ -2323,6 +2382,7 @@ class QuotaLedger:
                 "expires_at": expires_at,
                 "revoked_at": None,
                 **constraints,
+                "max_usd_budget": clean_max_usd_budget,
                 "allowed_mcp_tools": normalized_mcp_tools,
                 "dlp_enabled": dlp_enabled,
             }
@@ -2422,7 +2482,7 @@ class QuotaLedger:
                 """
                 SELECT token_id, role, salt, token_hash, expires_at, revoked_at,
                        allowed_models_json, allowed_providers_json, allowed_mcp_tools_json,
-                       dlp_enabled, rpm_limit, rpd_limit, max_tokens_budget
+                       dlp_enabled, rpm_limit, rpd_limit, max_tokens_budget, max_usd_budget
                 FROM api_tokens
                 WHERE revoked_at IS NULL
                 ORDER BY created_at DESC, rowid DESC
@@ -2450,6 +2510,9 @@ class QuotaLedger:
                         "max_tokens_budget": (
                             int(row["max_tokens_budget"]) if row["max_tokens_budget"] is not None else None
                         ),
+                        "max_usd_budget": (
+                            float(row["max_usd_budget"]) if row["max_usd_budget"] is not None else None
+                        ),
                     }
                 )
             return records
@@ -2473,7 +2536,7 @@ class QuotaLedger:
                 """
                 SELECT token_id, role, salt, token_hash, expires_at, revoked_at,
                        allowed_models_json, allowed_providers_json, allowed_mcp_tools_json,
-                       dlp_enabled, rpm_limit, rpd_limit, max_tokens_budget
+                       dlp_enabled, rpm_limit, rpd_limit, max_tokens_budget, max_usd_budget
                 FROM api_tokens
                 WHERE token_id = ?
                 """,
@@ -2512,6 +2575,9 @@ class QuotaLedger:
                 rpd_limit=int(row["rpd_limit"]) if row["rpd_limit"] is not None else None,
                 max_tokens_budget=(
                     int(row["max_tokens_budget"]) if row["max_tokens_budget"] is not None else None
+                ),
+                max_usd_budget=(
+                    float(row["max_usd_budget"]) if row["max_usd_budget"] is not None else None
                 ),
             )
 

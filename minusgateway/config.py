@@ -23,6 +23,7 @@ from minusgateway.providers.registry import (
     ProviderRegistry,
     ServerConfigYaml,
 )
+from minusgateway.routing_policy import SUPPORTED_ROUTING_STRATEGIES
 from minusgateway.security import is_loopback_bind_host, validate_provider_url
 
 logger = logging.getLogger("minusgateway.config")
@@ -121,9 +122,10 @@ def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str
     cache_env = _parse_optional_bool(env_map.get("GATEWAY_RESPONSE_CACHE_ENABLED"))
     dlp_env = _parse_optional_bool(env_map.get("GATEWAY_DLP_ENABLED"))
     strategy_raw = (env_map.get("GATEWAY_ROUTING_STRATEGY") or "").strip().lower()
-    if strategy_raw and strategy_raw not in ("headroom", "strict_priority"):
+    if strategy_raw and strategy_raw not in SUPPORTED_ROUTING_STRATEGIES:
+        allowed = ", ".join(SUPPORTED_ROUTING_STRATEGIES)
         raise ValueError(
-            f"Invalid GATEWAY_ROUTING_STRATEGY '{strategy_raw}'; expected 'headroom' or 'strict_priority'."
+            f"Invalid GATEWAY_ROUTING_STRATEGY '{strategy_raw}'; expected one of: {allowed}."
         )
     otlp_endpoint = (
         env_map.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or server_yaml.otel_otlp_traces_endpoint or ""
@@ -163,6 +165,11 @@ def _build_server_settings(server_yaml: ServerConfigYaml, env_map: dict[str, str
         ),
         http_max_connections=http_max_connections,
         routing_strategy=strategy_raw or server_yaml.routing_strategy,
+        max_ttft_ms=server_yaml.max_ttft_ms,
+        affinity_routing_enabled=server_yaml.affinity_routing_enabled,
+        loop_guard_enabled=server_yaml.loop_guard_enabled,
+        loop_guard_max_repeats=server_yaml.loop_guard_max_repeats,
+        loop_guard_window_seconds=server_yaml.loop_guard_window_seconds,
         response_cache_enabled=(
             cache_env if cache_env is not None else server_yaml.response_cache_enabled
         ),
