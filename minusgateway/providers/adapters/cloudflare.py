@@ -419,7 +419,8 @@ class CloudflareToolCallStreamTranslator:
         choice = choices[0]
         if not isinstance(choice, dict):
             return
-        delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+        raw_delta = choice.get("delta")
+        delta: dict[str, Any] = raw_delta if isinstance(raw_delta, dict) else {}
 
         if isinstance(delta.get("tool_calls"), list) and delta["tool_calls"]:
             self._switch_to_passthrough(out)
@@ -554,10 +555,14 @@ class CloudflareAIAdapter(OpenAICompatAdapter):
                     if not isinstance(prop, dict):
                         continue
                     if prop.get("property_id") == "context_window":
-                        try:
-                            ctx_val = int(prop.get("value"))
-                        except (TypeError, ValueError):
+                        raw_ctx = prop.get("value")
+                        if raw_ctx is None:
                             ctx_val = 0
+                        else:
+                            try:
+                                ctx_val = int(raw_ctx)
+                            except (TypeError, ValueError):
+                                ctx_val = 0
                         if ctx_val > 0:
                             metadata["context_window"] = ctx_val
                         break

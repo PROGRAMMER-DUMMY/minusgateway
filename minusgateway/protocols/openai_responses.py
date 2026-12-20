@@ -144,8 +144,8 @@ def _translate_input_items(raw_input: list[Any], messages: list[dict[str, Any]])
             else:
                 messages.append({"role": "assistant", "content": None, "tool_calls": [tool_call]})
         elif item_type == "function_call_output":
-            call_id = item.get("call_id")
-            if not isinstance(call_id, str) or not call_id:
+            output_call_id = item.get("call_id")
+            if not isinstance(output_call_id, str) or not output_call_id:
                 raise ValueError("function_call_output item requires a non-empty call_id")
             raw_output = item.get("output")
             output_str = (
@@ -153,7 +153,7 @@ def _translate_input_items(raw_input: list[Any], messages: list[dict[str, Any]])
                 if raw_output is None
                 else (raw_output if isinstance(raw_output, str) else json.dumps(raw_output, ensure_ascii=False))
             )
-            messages.append({"role": "tool", "tool_call_id": call_id, "content": output_str})
+            messages.append({"role": "tool", "tool_call_id": output_call_id, "content": output_str})
         elif item_type == "reasoning":
             continue
         else:
@@ -283,7 +283,8 @@ def chat_to_responses_response(chat_resp: dict[str, Any], requested_model: str) 
 
     choices = chat_resp.get("choices")
     first_choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
-    message = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
+    raw_message = first_choice.get("message")
+    message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
 
     output: list[dict[str, Any]] = []
     reasoning_text = _extract_reasoning_text(message)
@@ -328,7 +329,8 @@ def chat_to_responses_response(chat_resp: dict[str, Any], requested_model: str) 
         for tc in raw_tool_calls:
             if not isinstance(tc, dict):
                 continue
-            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            raw_fn = tc.get("function")
+            fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
             raw_call_id = tc.get("id")
             call_id = raw_call_id if isinstance(raw_call_id, str) and raw_call_id else f"call_{uuid.uuid4().hex[:24]}"
             name = fn.get("name") if isinstance(fn.get("name"), str) else ""
@@ -349,7 +351,8 @@ def chat_to_responses_response(chat_resp: dict[str, Any], requested_model: str) 
                 }
             )
 
-    usage = chat_resp.get("usage") if isinstance(chat_resp.get("usage"), dict) else {}
+    raw_usage = chat_resp.get("usage")
+    usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
     input_tokens = _safe_nonneg_int(
         usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None else usage.get("input_tokens")
     )
@@ -760,7 +763,8 @@ class ChatToResponsesStreamTranslator:
                         continue
                     raw_idx = tc.get("index")
                     tool_idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else 0
-                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    raw_fn = tc.get("function")
+                    fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
                     if (
                         self._active_kind != "function_call"
                         or self._active_tool_index != tool_idx

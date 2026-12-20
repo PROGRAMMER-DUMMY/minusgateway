@@ -655,14 +655,15 @@ def models(
     """Fetch and print the entire live model catalog exposed by minusgateway."""
     cfg = load_config(config_path=config_path, env_path=env_path)
     catalog_models, errors = asyncio.run(_run_models(cfg))
-    needle = (search or "").strip().lower()
+    raw_search = (search or "").strip()
+    needle = raw_search.lower()
     if needle:
         shown_models = [
             item
             for item in catalog_models
             if needle in f"{item.id} {' '.join(item.providers)} {item.owned_by}".lower()
         ]
-        title = f"Matching Live Models ({len(shown_models)}/{len(catalog_models)} matching '{search.strip()}')"
+        title = f"Matching Live Models ({len(shown_models)}/{len(catalog_models)} matching '{raw_search}')"
     else:
         shown_models = catalog_models
         title = f"Full Live Model Catalog ({len(catalog_models)} models)"
@@ -1259,18 +1260,18 @@ def _render_tui_plain(
     slot_table.add_column("InFlight")
     slot_table.add_column("Circuit")
     slot_table.add_column("Cooldown")
-    for row in slots:
+    for slot_row in slots:
         slot_table.add_row(
-            row.slot_id,
-            row.provider,
-            row.model,
-            format_quota_triplet(row.rpm_used, row.rpm_limit, row.rpm_remaining),
-            format_quota_triplet(row.tpm_used, row.tpm_limit, row.tpm_remaining, compact=True),
-            format_quota_triplet(row.rpd_used, row.rpd_limit, row.rpd_remaining),
-            format_compact_number(row.daily_tokens_used),
-            "n/a" if row.in_flight is None else str(row.in_flight),
-            format_circuit_badge(row.circuit_state),
-            format_cooldown(row.cooldown_seconds, row.cooldown_reason),
+            slot_row.slot_id,
+            slot_row.provider,
+            slot_row.model,
+            format_quota_triplet(slot_row.rpm_used, slot_row.rpm_limit, slot_row.rpm_remaining),
+            format_quota_triplet(slot_row.tpm_used, slot_row.tpm_limit, slot_row.tpm_remaining, compact=True),
+            format_quota_triplet(slot_row.rpd_used, slot_row.rpd_limit, slot_row.rpd_remaining),
+            format_compact_number(slot_row.daily_tokens_used),
+            "n/a" if slot_row.in_flight is None else str(slot_row.in_flight),
+            format_circuit_badge(slot_row.circuit_state),
+            format_cooldown(slot_row.cooldown_seconds, slot_row.cooldown_reason),
         )
     plain_console.print(slot_table)
 

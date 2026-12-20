@@ -405,8 +405,8 @@ class ModelCatalog:
             spec = specs_source.get(prov)
             if spec and spec.required_prefix and not requested_model.startswith(spec.required_prefix):
                 candidate_id = f"{spec.required_prefix}{requested_model}"
-                entry = self._models.get(candidate_id)
-                if entry is not None and prov in entry.providers:
+                candidate_entry = self._models.get(candidate_id)
+                if candidate_entry is not None and prov in candidate_entry.providers:
                     return [(prov, candidate_id)]
 
         inferred = self._infer_provider(requested_model, available_providers, providers)

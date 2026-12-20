@@ -1559,6 +1559,9 @@ class GatewayRouter:
                 except Exception:
                     pass
 
+            async def _next_chunk() -> bytes:
+                return await anext(byte_iter)
+
             if self._metrics is not None:
                 self._metrics.active_streams_gauge.labels(provider=lease.account.provider).inc()
                 cleanup_state["gauge_active"] = True
@@ -1566,7 +1569,7 @@ class GatewayRouter:
             try:
                 while True:
                     if next_task is None:
-                        next_task = asyncio.create_task(anext(byte_iter))
+                        next_task = asyncio.create_task(_next_chunk())
 
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:

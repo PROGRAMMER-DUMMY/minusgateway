@@ -88,9 +88,10 @@ def _image_block_to_openai(block: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("base64 image source requires string data")
         url = f"data:{media_type};base64,{data}"
     elif source_type == "url":
-        url = source.get("url")
-        if not isinstance(url, str) or not url:
+        raw_url = source.get("url")
+        if not isinstance(raw_url, str) or not raw_url:
             raise ValueError("url image source requires a non-empty url")
+        url = raw_url
     else:
         raise ValueError(f"unsupported image source type: {source_type!r}")
     return {"type": "image_url", "image_url": {"url": url}}
@@ -359,7 +360,8 @@ def chat_to_anthropic_response(chat_resp: dict[str, Any], requested_model: str) 
 
     choices = chat_resp.get("choices")
     first_choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
-    message = first_choice.get("message") if isinstance(first_choice.get("message"), dict) else {}
+    raw_message = first_choice.get("message")
+    message: dict[str, Any] = raw_message if isinstance(raw_message, dict) else {}
 
     content: list[dict[str, Any]] = []
     reasoning_text = _extract_reasoning_text(message)
@@ -386,7 +388,8 @@ def chat_to_anthropic_response(chat_resp: dict[str, Any], requested_model: str) 
             if not isinstance(tc, dict):
                 continue
             has_tool_calls = True
-            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            raw_fn = tc.get("function")
+            fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
             tc_id = tc.get("id")
             block_id = tc_id if isinstance(tc_id, str) and tc_id else f"toolu_{uuid.uuid4().hex[:24]}"
             name = fn.get("name") if isinstance(fn.get("name"), str) else ""
@@ -399,7 +402,8 @@ def chat_to_anthropic_response(chat_resp: dict[str, Any], requested_model: str) 
                 }
             )
 
-    usage = chat_resp.get("usage") if isinstance(chat_resp.get("usage"), dict) else {}
+    raw_usage = chat_resp.get("usage")
+    usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
     input_tokens = _safe_nonneg_int(
         usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None else usage.get("input_tokens")
     )
@@ -704,7 +708,8 @@ class ChatToAnthropicStreamTranslator:
                             continue
                         raw_idx = tc.get("index")
                         tool_idx = raw_idx if isinstance(raw_idx, int) and not isinstance(raw_idx, bool) else 0
-                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                        raw_fn = tc.get("function")
+                        fn: dict[str, Any] = raw_fn if isinstance(raw_fn, dict) else {}
                         if (
                             self._active_block_kind != "tool_use"
                             or self._active_tool_index != tool_idx

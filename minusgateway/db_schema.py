@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from typing import Any
 
 from minusgateway.providers.registry import NVIDIA_MODEL_PREFIXES
 
@@ -63,7 +64,7 @@ def table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
     return {str(row[1]) for row in rows}
 
 
-def _fetchall_dicts(conn: sqlite3.Connection, sql: str) -> list[dict[str, object]]:
+def _fetchall_dicts(conn: sqlite3.Connection, sql: str) -> list[dict[str, Any]]:
     cursor = conn.execute(sql)
     col_names = [str(desc[0]) for desc in (cursor.description or ())]
     return [dict(zip(col_names, row)) for row in cursor.fetchall()]

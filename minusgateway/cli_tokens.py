@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Callable, Coroutine, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -269,7 +269,7 @@ def register_token_commands(
     get_load_config: Callable[[], Callable[..., GatewayConfig]],
     get_resolve_base_url: Callable[[], Callable[[GatewayConfig, str | None], str]],
     get_resolve_api_key: Callable[[], Callable[..., str | None]],
-    get_http_request: Callable[[], Callable[..., Awaitable[tuple[int, Any]]]] = (
+    get_http_request: Callable[[], Callable[..., Coroutine[Any, Any, tuple[int, Any]]]] = (
         lambda: _tokens_http_request
     ),
     get_ledger_cls: Callable[[], type[QuotaLedger]] = lambda: QuotaLedger,
@@ -510,7 +510,8 @@ def register_token_commands(
             typer.echo(json.dumps(payload, indent=2))
             return
 
-        rows = payload.get("data") if isinstance(payload.get("data"), list) else []
+        raw_rows = payload.get("data")
+        rows: list[Any] = raw_rows if isinstance(raw_rows, list) else []
         table = Table(title=f"Gateway API Tokens ({len(rows)})")
         table.add_column("Token ID", no_wrap=True)
         table.add_column("Name")

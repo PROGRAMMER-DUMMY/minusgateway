@@ -974,16 +974,18 @@ def create_app(
                 if runtime.shutting_down or await request.is_disconnected():
                     return
                 try:
-                    ev = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
+                    live_ev = await asyncio.wait_for(sub.queue.get(), timeout=1.0)
                 except TimeoutError:
                     continue
-                if ev is None:
+                if live_ev is None:
                     return
-                if ev.seq_id <= last_seq:
+                if live_ev.seq_id <= last_seq:
                     continue
-                yield ServerSentEvent(id=str(ev.seq_id), event=ev.event_type, data=ev.to_dict())
+                yield ServerSentEvent(
+                    id=str(live_ev.seq_id), event=live_ev.event_type, data=live_ev.to_dict()
+                )
                 emitted += 1
-                last_seq = ev.seq_id
+                last_seq = live_ev.seq_id
                 if max_events is not None and emitted >= max_events:
                     return
         finally:
@@ -1035,10 +1037,11 @@ def create_app(
     ) -> dict[str, Any]:
         payload = await _parse_json_object(request)
         runtime: GatewayRuntime = request.app.state.runtime
+        raw_provider = payload.get("provider")
         try:
             updated = await runtime.ledger.set_limit_override(
                 config=runtime.config,
-                provider=payload.get("provider"),
+                provider=raw_provider if isinstance(raw_provider, str) else "",
                 model=payload.get("model"),
                 rpm=payload.get("rpm"),
                 tpm=payload.get("tpm"),
@@ -1293,13 +1296,17 @@ def create_app(
                     )
                     return
                 custom_id = str(item.get("custom_id") or f"req-{idx}")
-                body = item.get("body") if isinstance(item.get("body"), dict) else {}
+                raw_body = item.get("body")
+                body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
                 req_payload = {**body, "model": str(body.get("model") or model), "stream": False}
                 try:
+                    resp: JSONResponse | SafeStreamingResponse
                     if endpoint == "/v1/embeddings":
                         resp = await runtime.router.handle_embeddings(req_payload, principal=principal)
                     else:
                         resp = await runtime.router.handle_chat_completions(req_payload, principal=principal)
+                    if not isinstance(resp, JSONResponse):
+                        raise TypeError("Batch request unexpectedly returned a streaming response.")
                     parsed = json.loads(bytes(resp.body).decode("utf-8"))
                     results.append({"custom_id": custom_id, "status_code": resp.status_code, "response": parsed})
                     if 200 <= resp.status_code < 300:
