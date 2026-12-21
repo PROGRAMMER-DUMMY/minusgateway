@@ -76,6 +76,15 @@ def classify_billing_source(
     return "upstream_pooled"
 
 
+def _finite_nonneg_usd(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    converted = float(value)
+    if not math.isfinite(converted) or converted < 0.0:
+        return 0.0
+    return converted
+
+
 def _validate_rate(name: str, value: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name} must be a non-negative finite number.")
@@ -245,22 +254,32 @@ class PricingTable:
         """Resolve a ModelPriceSpec using scoped exact, model exact, then prefix fallback."""
         norm_provider = (provider or "").strip().lower()
         norm_model = (model or "").strip().lower()
-        scoped_key = f"{norm_provider}:{norm_model}" if norm_provider else ""
+        candidates = [norm_model]
+        if norm_provider == "gemini" and norm_model:
+            if norm_model.startswith("models/"):
+                candidates.append(norm_model[7:])
+            else:
+                candidates.append(f"models/{norm_model}")
 
-        if scoped_key and scoped_key in self._exact:
-            return self._exact[scoped_key]
-        if norm_model and norm_model in self._exact:
-            return self._exact[norm_model]
+        for cand_model in candidates:
+            scoped_key = f"{norm_provider}:{cand_model}" if norm_provider else ""
+            if scoped_key and scoped_key in self._exact:
+                return self._exact[scoped_key]
+            if cand_model and cand_model in self._exact:
+                return self._exact[cand_model]
 
-        if scoped_key:
-            for prefix, spec in self._scoped_prefixes:
-                if scoped_key.startswith(prefix):
-                    return spec
+        for cand_model in candidates:
+            scoped_key = f"{norm_provider}:{cand_model}" if norm_provider else ""
+            if scoped_key:
+                for prefix, spec in self._scoped_prefixes:
+                    if scoped_key.startswith(prefix):
+                        return spec
 
-        if norm_model:
-            for prefix, spec in self._model_prefixes:
-                if norm_model.startswith(prefix):
-                    return spec
+        for cand_model in candidates:
+            if cand_model:
+                for prefix, spec in self._model_prefixes:
+                    if cand_model.startswith(prefix):
+                        return spec
 
         return None
 
@@ -457,7 +476,7 @@ def enrich_usage_dict(
         usage["completion_tokens_details"] = comp_details
 
     if cost_result is not None:
-        usage["cost"] = float(cost_result.cost_usd)
+        usage["cost"] = _finite_nonneg_usd(cost_result.cost_usd)
         usage["cost_source"] = cost_result.cost_source
 
     result = dict(data)

@@ -6,6 +6,7 @@ import codecs
 import datetime
 import inspect
 import json
+import math
 import time
 from collections.abc import AsyncIterable, Awaitable, Callable, Iterable, Mapping
 from typing import Any
@@ -309,6 +310,14 @@ class _SSEState:
         created_ts = (
             self.last_chunk_created if self.last_chunk_created is not None else int(time.time())
         )
+        safe_cost = (
+            float(cost_usd)
+            if not isinstance(cost_usd, bool)
+            and isinstance(cost_usd, (int, float))
+            and math.isfinite(float(cost_usd))
+            and float(cost_usd) >= 0.0
+            else 0.0
+        )
         usage_payload: dict[str, Any] = {
             "prompt_tokens": int(self.prompt_tokens),
             "completion_tokens": int(self.completion_tokens),
@@ -316,7 +325,7 @@ class _SSEState:
             "prompt_tokens_details": {
                 "cached_tokens": int(self.cached_tokens),
             },
-            "cost": float(cost_usd),
+            "cost": safe_cost,
         }
         total_cache_creation = self.cache_creation_tokens + self.cache_creation_1h_tokens
         if total_cache_creation > 0:
@@ -335,7 +344,7 @@ class _SSEState:
             "choices": [],
             "usage": usage_payload,
         }
-        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+        return f"data: {json.dumps(payload, ensure_ascii=False, allow_nan=False)}\n\n".encode("utf-8")
 
     def feed_chunk(self, chunk: bytes) -> None:
         """Append incoming bytes, enforce 1 MiB line cap, and process complete lines."""
