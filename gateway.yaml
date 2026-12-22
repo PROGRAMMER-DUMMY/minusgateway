@@ -51,6 +51,21 @@ providers:
   bedrock:
     # Disabled because Bedrock is not in active use; prevents AWS_BEARER_TOKEN_BEDROCK auto-activation.
     env_vars: []
+  zai:
+    protocol: "openai-compat"
+    base_url: "https://api.z.ai/api/paas/v4"
+    url_env_var: "ZAI_BASE_URL"
+    env_vars:
+      - "ZAI_API_KEYS"
+      - "ZAI_API_KEY"
+    infer_prefixes:
+      - "glm-"
+    infer_priority: 50
+    defaults:
+      rpm: 60
+      tpm: 250000
+      rpd: 1000
+      context_window: 200000
 
 # Default per-key rate limits when a catalog model has no explicit entry below.
 provider_defaults:
@@ -137,6 +152,21 @@ model_limits:
     tpm: 250000
     rpd: 1000
     context_window: 2048
+  "glm-4.7-flash":
+    rpm: 60
+    tpm: 250000
+    rpd: 1000
+    context_window: 200000
+  "glm-4.5-flash":
+    rpm: 60
+    tpm: 250000
+    rpd: 1000
+    context_window: 131072
+  "glm-4.6v-flash":
+    rpm: 60
+    tpm: 250000
+    rpd: 1000
+    context_window: 131072
 
 # Optional per-model USD pricing per 1M tokens (used for SSE usage.cost and ledger budgets).
 model_pricing:
@@ -186,3 +216,19 @@ model_pricing:
     output_per_1m: 10.00
     cached_input_per_1m: 0.125
     source: "estimated"
+  "zai:glm-4.7-flash":
+    # Z.ai free tier ($0.00); exact key only so paid variants like glm-4.7-flashx are excluded.
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cached_input_per_1m: 0.0
+    source: "free"
+  "zai:glm-4.5-flash":
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cached_input_per_1m: 0.0
+    source: "free"
+  "zai:glm-4.6v-flash":
+    input_per_1m: 0.0
+    output_per_1m: 0.0
+    cached_input_per_1m: 0.0
+    source: "free"
