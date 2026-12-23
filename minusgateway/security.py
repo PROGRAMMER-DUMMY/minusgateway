@@ -483,6 +483,43 @@ def _validate_resolved_addresses(
     return validated_ips
 
 
+_DNS_MAX_ATTEMPTS = 3
+_DNS_RETRY_BASE_BACKOFFS: tuple[float, ...] = (0.5, 1.5)
+_DNS_JITTER_MAX_RATIO = 0.2
+_TRANSIENT_DNS_ERRNOS = frozenset(
+    errno_val
+    for name in (
+        "EAI_AGAIN",
+        "EAI_FAIL",
+        "EAI_NONAME",
+        "EAI_NODATA",
+        "EAI_SYSTEM",
+        "WSATRY_AGAIN",
+        "WSAHOST_NOT_FOUND",
+        "WSANO_DATA",
+        "WSANO_RECOVERY",
+    )
+    if (errno_val := getattr(socket, name, None)) is not None
+)
+
+
+def _is_transient_dns_error(exc: BaseException) -> bool:
+    """Return True for socket.gaierror and transient OS DNS resolution failures."""
+    if isinstance(exc, (socket.gaierror, TimeoutError)):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno in _TRANSIENT_DNS_ERRNOS
+    return False
+
+
+def _dns_backoff_seconds(attempt_index: int) -> float:
+    """Compute bounded jittered backoff delay (0.5s, 1.5s plus 0-20% jitter)."""
+    idx = min(max(0, attempt_index), len(_DNS_RETRY_BASE_BACKOFFS) - 1)
+    base = _DNS_RETRY_BASE_BACKOFFS[idx]
+    jitter = (secrets.randbelow(int(_DNS_JITTER_MAX_RATIO * 1000) + 1) / 1000.0) * base
+    return base + jitter
+
+
 class PinnedSSRFNetworkBackend(httpcore.AsyncNetworkBackend):
     """Async httpcore network backend that pins DNS resolution and blocks private/metadata IPs."""
 
@@ -509,12 +546,30 @@ class PinnedSSRFNetworkBackend(httpcore.AsyncNetworkBackend):
     ) -> httpcore.AsyncNetworkStream:
         clean_host = _check_gateway_self_host(host, port, self._gateway_port)
         loop = asyncio.get_running_loop()
-        infos = await loop.getaddrinfo(
-            clean_host,
-            port,
-            family=socket.AF_UNSPEC,
-            type=socket.SOCK_STREAM,
-        )
+        infos: list[Any] | None = None
+        last_dns_exc: OSError | None = None
+        for attempt in range(_DNS_MAX_ATTEMPTS):
+            try:
+                infos = await loop.getaddrinfo(
+                    clean_host,
+                    port,
+                    family=socket.AF_UNSPEC,
+                    type=socket.SOCK_STREAM,
+                )
+                break
+            except OSError as exc:
+                if not _is_transient_dns_error(exc):
+                    raise
+                last_dns_exc = exc
+                if attempt + 1 < _DNS_MAX_ATTEMPTS:
+                    await self.sleep(_dns_backoff_seconds(attempt))
+        if infos is None:
+            # Rationale: Raise httpcore.ConnectError so httpx maps exhausted DNS
+            # resolution to httpx.ConnectError (caught by router as retryable 503)
+            # instead of leaking an unhandled socket.gaierror as ASGI HTTP 500.
+            raise httpcore.ConnectError(
+                f"DNS resolution failed for {clean_host}: {last_dns_exc}"
+            ) from last_dns_exc
         validated_ips = _validate_resolved_addresses(
             clean_host,
             port,
@@ -578,12 +633,27 @@ class PinnedSyncSSRFNetworkBackend(httpcore.NetworkBackend):
         socket_options: Iterable[Any] | None = None,
     ) -> httpcore.NetworkStream:
         clean_host = _check_gateway_self_host(host, port, self._gateway_port)
-        infos = socket.getaddrinfo(
-            clean_host,
-            port,
-            family=socket.AF_UNSPEC,
-            type=socket.SOCK_STREAM,
-        )
+        infos: list[Any] | None = None
+        last_dns_exc: OSError | None = None
+        for attempt in range(_DNS_MAX_ATTEMPTS):
+            try:
+                infos = socket.getaddrinfo(
+                    clean_host,
+                    port,
+                    family=socket.AF_UNSPEC,
+                    type=socket.SOCK_STREAM,
+                )
+                break
+            except OSError as exc:
+                if not _is_transient_dns_error(exc):
+                    raise
+                last_dns_exc = exc
+                if attempt + 1 < _DNS_MAX_ATTEMPTS:
+                    time.sleep(_dns_backoff_seconds(attempt))
+        if infos is None:
+            raise httpcore.ConnectError(
+                f"DNS resolution failed for {clean_host}: {last_dns_exc}"
+            ) from last_dns_exc
         validated_ips = _validate_resolved_addresses(
             clean_host,
             port,
